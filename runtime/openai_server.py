@@ -922,10 +922,11 @@ class TensorMMUEngine:
             p_mask = torch.ones_like(prompt_ids, dtype=torch.long, device=dev)
             base_trunk = getattr(self.model, "model", None)
             lm_head_mod = getattr(self.model, "lm_head", None)
+            mtp_active = self.native_mtp is not None and use_greedy_spec and eff_draft_mode in ("two_tier", "mtp_only")
             prefill_cancelled = False
             if base_trunk is not None and lm_head_mod is not None:
                 seq_len_p = int(prompt_ids.shape[1])
-                prefill_chunk = 4096
+                prefill_chunk = 1024 if seq_len_p > 32768 else (2048 if seq_len_p > 20480 else 4096)
                 cpu_dev = torch.device("cpu")
                 hit_entry = self._find_best_prefix_entry(prompt_list)
                 start_offset = 0
@@ -940,13 +941,41 @@ class TensorMMUEngine:
                     h_prev_tail_gpu = hit_entry.h_tail_cpu.to(device=dev)
                     hit_mtp_kv_cpu = hit_entry.mtp_kv_cpu
 
+                # If this prompt exceeds the pre-allocated CUDA-Graph KV slab (or free VRAM is tight before a large cold prefill),
+                # release the stale static KV slab BEFORE `base_trunk` runs (`bind_prefill_cache` reallocates it afterward anyway!).
+                runner_pre = (
+                    None
+                    if getattr(self.model, "_disable_cuda_graphs", False)
+                    else getattr(self.model, "_nvm_graph_runner", None)
+                )
+                if runner_pre is not None and runner_pre.max_seq_cap > 0 and dev.type == "cuda":
+                    need_pre_release = (seq_len_p + 256) > runner_pre.max_seq_cap
+                    if not need_pre_release and (seq_len_p - start_offset) >= 4096:
+                        try:
+                            free_vram_b, _ = torch.cuda.mem_get_info(dev)
+                            need_pre_release = int(free_vram_b) < 2200 * (1024 ** 2)
+                        except Exception:
+                            pass
+                    if need_pre_release:
+                        runner_pre.release()
+                        torch.cuda.empty_cache()
+
+                if mtp_active:
+                    assert self.native_mtp is not None
+                    self.native_mtp.prepare_streaming_prefill(
+                        total_prompt_len=seq_len_p,
+                        start_offset=start_offset,
+                        kv_cpu_snap=hit_mtp_kv_cpu,
+                    )
+
                 block_ckpt_pos = 0
                 if start_offset == 0 and seq_len_p >= prefill_chunk + 64:
                     block_ckpt_pos = ((seq_len_p - 64) // prefill_chunk) * prefill_chunk
                 block_pkv_cpu: Any = None
                 block_h_tail_cpu: Optional[torch.Tensor] = None
 
-                h_chunks: List[torch.Tensor] = []
+                rolling_tail: Optional[torch.Tensor] = h_prev_tail_gpu
+                use_unpadded_causal = int(prompt_ids.shape[0]) == 1
                 for p_start in range(start_offset, seq_len_p, prefill_chunk):
                     if cancel_event is not None and cancel_event.is_set():
                         prefill_cancelled = True
@@ -954,20 +983,39 @@ class TensorMMUEngine:
                     p_end = min(seq_len_p, p_start + prefill_chunk)
                     c_out = base_trunk(
                         input_ids=prompt_ids[:, p_start:p_end],
-                        attention_mask=p_mask[:, :p_end],
+                        attention_mask=None if use_unpadded_causal else p_mask[:, :p_end],
                         past_key_values=pkv,
                         use_cache=True,
                     )
                     pkv = c_out.past_key_values
-                    h_chunks.append(c_out.last_hidden_state)
+                    c_h = c_out.last_hidden_state
                     del c_out
-                    if block_ckpt_pos > 0 and p_end == block_ckpt_pos and pkv is not None:
-                        cur_h_last = h_chunks[-1][:, -min(8, int(h_chunks[-1].shape[1])) :, :]
+
+                    if mtp_active:
+                        assert self.native_mtp is not None
+                        prev_last_1 = rolling_tail[:, -1:, :] if rolling_tail is not None else None
+                        self.native_mtp.append_streaming_prefill_chunk(
+                            full_input_ids=prompt_ids,
+                            h_prev_last_gpu=prev_last_1,
+                            h_chunk_gpu=c_h,
+                            p_start=p_start,
+                            p_end=p_end,
+                        )
+
+                    if rolling_tail is None or int(c_h.shape[1]) >= 8:
+                        rolling_tail = c_h[:, -min(8, int(c_h.shape[1])) :, :].clone()
+                    else:
+                        cat_t = torch.cat([rolling_tail, c_h], dim=1)
+                        rolling_tail = cat_t[:, -min(8, int(cat_t.shape[1])) :, :].clone()
+                        del cat_t
+                    del c_h
+
+                    if block_ckpt_pos > 0 and p_end == block_ckpt_pos and pkv is not None and rolling_tail is not None:
                         block_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
-                        block_h_tail_cpu = cur_h_last.detach().to(device=cpu_dev, copy=True)
+                        block_h_tail_cpu = rolling_tail.detach().to(device=cpu_dev, copy=True)
 
                 if prefill_cancelled:
-                    del h_chunks, pkv
+                    del rolling_tail, pkv
                     stats_c = SpeculativeDecodeStats(
                         generated_ids=[], emitted_tokens=0, forward_steps=0,
                         draft_proposed=0, draft_accepted=0, pld_proposed=0, pld_accepted=0,
@@ -977,9 +1025,10 @@ class TensorMMUEngine:
                     )
                     return stats_c, "cancelled"
 
-                h_suffix = h_chunks[0] if len(h_chunks) == 1 else torch.cat(h_chunks, dim=1)
-                del h_chunks
-                last_logits = lm_head_mod(h_suffix[:, -1:, :])[0, -1]
+                assert rolling_tail is not None
+                ctx_tail = rolling_tail
+                last_logits = lm_head_mod(ctx_tail[:, -1:, :])[0, -1]
+                h_verified = ctx_tail[:, -1:, :].clone()
             else:
                 start_offset = 0
                 h_prev_tail_gpu = None
@@ -993,6 +1042,12 @@ class TensorMMUEngine:
                 assert hook.last_hidden is not None
                 h_suffix = hook.last_hidden
                 del out
+                h_verified = h_suffix[:, -1:, :].clone()
+                ctx_tail = h_suffix[:, -min(8, int(h_suffix.shape[1])) :, :].clone()
+                if mtp_active:
+                    assert self.native_mtp is not None
+                    self.native_mtp.prefill_from_hidden(prompt_ids, h_suffix)
+                del h_suffix
 
             if use_greedy_spec:
                 first_tok = int(last_logits.argmax(dim=-1).item())
@@ -1007,29 +1062,7 @@ class TensorMMUEngine:
                     gen_rng=gen_rng,
                 )
             del last_logits
-
-            h_verified = h_suffix[:, -1:, :].clone()
-            if h_prev_tail_gpu is not None and int(h_suffix.shape[1]) < 8:
-                tail_cat = torch.cat([h_prev_tail_gpu, h_suffix], dim=1)
-                ctx_tail = tail_cat[:, -min(8, int(tail_cat.shape[1])) :, :].clone()
-                del tail_cat
-            else:
-                ctx_tail = h_suffix[:, -min(8, int(h_suffix.shape[1])) :, :].clone()
             c_ema = ctx_tail.mean(dim=1, keepdim=True).clone()
-
-            mtp_active = self.native_mtp is not None and use_greedy_spec and eff_draft_mode in ("two_tier", "mtp_only")
-            if mtp_active:
-                assert self.native_mtp is not None
-                if start_offset > 0 and h_prev_tail_gpu is not None:
-                    self.native_mtp.prefill_suffix_from_cpu_snapshot(
-                        kv_cpu_snap=hit_mtp_kv_cpu,
-                        full_input_ids=prompt_ids,
-                        h_prev_last_gpu=h_prev_tail_gpu[:, -1:, :],
-                        h_suffix_gpu=h_suffix,
-                        prefix_tok_len=start_offset,
-                    )
-                else:
-                    self.native_mtp.prefill_from_hidden(prompt_ids, h_suffix)
 
             # Save 4K-aligned system-prefix checkpoint AND full-prompt checkpoint into 4-slot CPU RAM LRU (`0` GPU VRAM!)
             if base_trunk is not None and pkv is not None and int(prompt_ids.shape[1]) >= _PREFIX_CACHE_MIN_TOKENS:
@@ -1042,7 +1075,7 @@ class TensorMMUEngine:
                 full_mtp_cpu = self.native_mtp.snapshot_kv_cpu() if mtp_active and self.native_mtp is not None else None
                 self._store_prefix_entry(prompt_list, full_pkv_cpu, full_h_tail_cpu, full_mtp_cpu)
 
-            del h_suffix, ctx_tail, h_prev_tail_gpu, block_pkv_cpu, block_h_tail_cpu
+            del ctx_tail, h_prev_tail_gpu, block_pkv_cpu, block_h_tail_cpu
             # Release oversized prefill scratch buffer (`~320 MiB` at 4096 chunk) before KV/graph binding
             if dev.type == "cuda":
                 from runtime.moe_tlb_kernels import get_shared_moe_workspace
@@ -1425,6 +1458,16 @@ class TensorMMUEngine:
             decode_elapsed_s = time.perf_counter() - t_decode_start
             elapsed_s = time.perf_counter() - t_start
             del pkv
+        except torch.cuda.OutOfMemoryError:
+            gc.collect()
+            if torch.cuda.is_available() and dev.type == "cuda":
+                from runtime.moe_tlb_kernels import get_shared_moe_workspace
+
+                ws_oom = get_shared_moe_workspace(dev)
+                ws_oom.prefill_out_f32 = torch.empty((0,), dtype=torch.float32, device=dev)
+                ws_oom.prefill_wina_stage = torch.empty((0,), dtype=torch.uint8, device=dev)
+                torch.cuda.empty_cache()
+            raise
         finally:
             hook.close()
 

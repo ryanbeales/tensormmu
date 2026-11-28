@@ -50,6 +50,8 @@ COPY docs ./docs
 RUN pip install --no-build-isolation --no-deps -e . \
     && mkdir -p /models/hf_cache /models/cartridges
 
+ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \

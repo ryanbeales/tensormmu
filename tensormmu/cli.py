@@ -25,6 +25,9 @@ import os
 import sys
 from typing import List, Optional
 
+if os.name != "nt":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 from aiohttp import web
 
 from runtime.openai_server import (

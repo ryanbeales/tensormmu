@@ -426,6 +426,87 @@ class NativeMTPModule(nn.Module):
         self.cur_seq_len = L - 1
 
     @torch.no_grad()
+    def prepare_streaming_prefill(
+        self,
+        total_prompt_len: int,
+        start_offset: int = 0,
+        kv_cpu_snap: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> None:
+        """Allocates MTP KV capacity up front and restores cached prefix `[0 .. start_offset - 1)` if present."""
+        L = int(total_prompt_len)
+        P = int(start_offset)
+        self.ensure_kv_capacity(L + 256)
+        assert self.k_buf is not None and self.v_buf is not None
+        base_idx = max(0, P - 1)
+        if P > 0 and kv_cpu_snap is not None and base_idx > 0:
+            k_cpu, v_cpu = kv_cpu_snap
+            copy_n = min(base_idx, int(k_cpu.shape[2]))
+            if copy_n > 0:
+                self.k_buf[:, :, :copy_n, :].copy_(k_cpu[:, :, :copy_n, :], non_blocking=True)
+                self.v_buf[:, :, :copy_n, :].copy_(v_cpu[:, :, :copy_n, :], non_blocking=True)
+            self.cur_seq_len = copy_n
+        else:
+            self.cur_seq_len = 0
+
+    @torch.no_grad()
+    def append_streaming_prefill_chunk(
+        self,
+        full_input_ids: torch.Tensor,            # [1, L]
+        h_prev_last_gpu: Optional[torch.Tensor], # [1, 1, D] at `p_start - 1` when `p_start > 0`
+        h_chunk_gpu: torch.Tensor,               # [1, p_end - p_start, D]
+        p_start: int,
+        p_end: int,
+    ) -> None:
+        """Streams one `base_trunk` chunk `[p_start .. p_end)` into MTP KV (`[max(0,p_start-1) .. p_end-1)`) with `O(chunk)` VRAM."""
+        assert self.k_buf is not None and self.v_buf is not None
+        ps = int(p_start)
+        pe = int(p_end)
+        if ps == 0:
+            if pe <= 1:
+                self.cur_seq_len = 0
+                return
+            tok_slice = full_input_ids[:, 1:pe]
+            h_slice = h_chunk_gpu[:, : pe - 1, :]
+            kv_base = 0
+        else:
+            assert h_prev_last_gpu is not None
+            n_c = pe - ps
+            if n_c <= 0:
+                return
+            tok_slice = full_input_ids[:, ps:pe]
+            h_slice = h_prev_last_gpu if n_c == 1 else torch.cat([h_prev_last_gpu, h_chunk_gpu[:, :-1, :]], dim=1)
+            kv_base = ps - 1
+
+        n_write = int(tok_slice.shape[1])
+        lyr = self.layer
+        sa = lyr.self_attn
+        rot = self._get_rotary_emb()
+        embed_fn = self._get_embed_tokens()
+        sub_sz = 2048
+        for s_off in range(0, n_write, sub_sz):
+            e_off = min(n_write, s_off + sub_sz)
+            c_len = e_off - s_off
+            emb_s = embed_fn(tok_slice[:, s_off:e_off])
+            h_s = h_slice[:, s_off:e_off, :]
+            fused = self.fc(torch.cat([self.pre_fc_norm_embedding(emb_s), self.pre_fc_norm_hidden(h_s)], dim=-1))
+            normed = lyr.input_layernorm(fused)
+            k_states = sa.k_proj(normed).view(1, c_len, self.num_kv_heads, self.head_dim)
+            v_states = sa.v_proj(normed).view(1, c_len, self.num_kv_heads, self.head_dim)
+            if hasattr(sa, "k_norm") and sa.k_norm is not None:
+                k_states = sa.k_norm(k_states)
+            k_states = k_states.transpose(1, 2)
+            v_states = v_states.transpose(1, 2)
+            abs_s = kv_base + s_off
+            abs_e = kv_base + e_off
+            if rot is not None:
+                pos_ids = torch.arange(abs_s, abs_e, device=self.device, dtype=torch.long).unsqueeze(0)
+                cos, sin = rot(v_states, pos_ids)
+                _, k_states = _apply_rotary_pos_emb_static(k_states, k_states, cos, sin)
+            self.k_buf[:, :, abs_s:abs_e, :].copy_(k_states)
+            self.v_buf[:, :, abs_s:abs_e, :].copy_(v_states)
+        self.cur_seq_len = pe - 1
+
+    @torch.no_grad()
     def _ensure_cuda_graph(self) -> bool:
         if not torch.cuda.is_available() or self.device.type != "cuda":
             return False
