@@ -817,6 +817,25 @@ class TensorMMUEngine:
         lines.append("Assistant:")
         return self.tokenizer("\n".join(lines), return_tensors="pt").input_ids.to(self.device), False
 
+    def _resolve_thought_open_token_ids(self) -> Set[int]:
+        """Returns token IDs that explicitly open a thinking block (`<think>`, `<|channel>thought`)."""
+        out: Set[int] = set()
+        if self.tokenizer is not None and hasattr(self.tokenizer, "convert_tokens_to_ids"):
+            unk = getattr(self.tokenizer, "unk_token_id", -1)
+            for tok_str in ("<think>", "<|channel>thought"):
+                tid = self.tokenizer.convert_tokens_to_ids(tok_str)
+                if isinstance(tid, int) and tid >= 0 and tid != unk:
+                    out.add(int(tid))
+        return out
+
+    def _prompt_opens_thought_block(self, prompt_ids: torch.Tensor) -> bool:
+        """True iff the rendered prompt suffix actually ends inside an open `<think>` or `<|channel>thought` block."""
+        if self.tokenizer is None or prompt_ids.numel() == 0:
+            return False
+        tail_ids = prompt_ids.reshape(-1)[-8:].tolist()
+        tail_txt = self.tokenizer.decode(tail_ids, skip_special_tokens=False).rstrip()
+        return tail_txt.endswith("<think>") or tail_txt.endswith("<|channel>thought")
+
     def _resolve_thought_close_spec(self, enable_thinking: bool) -> Tuple[Optional[int], List[int]]:
         """Returns `(thought_end_token_id, force_close_token_ids)` for Gemma 4 or Qwen3-Next thinking budgets."""
         if not enable_thinking or self.tokenizer is None:
@@ -873,12 +892,18 @@ class TensorMMUEngine:
         eos_ids = set(eos_ids) | self._resolve_tool_stop_token_ids(tools_active)
 
         thought_end_id, force_close_ids = self._resolve_thought_close_spec(enable_thinking)
+        thought_open_ids = self._resolve_thought_open_token_ids() if enable_thinking else set()
         eff_think_budget = (
             int(thinking_token_budget)
             if thinking_token_budget is not None
             else (self.default_thinking_budget if enable_thinking else 0)
         )
-        still_thinking = bool(enable_thinking and thought_end_id is not None and eff_think_budget > 0)
+        still_thinking = bool(
+            enable_thinking
+            and thought_end_id is not None
+            and eff_think_budget > 0
+            and self._prompt_opens_thought_block(prompt_ids)
+        )
 
         use_greedy_spec = (float(temperature) <= 1e-5) and (float(repetition_penalty) == 1.0)
         eff_draft_mode = self.draft_mode if use_greedy_spec else "none"
@@ -1116,7 +1141,15 @@ class TensorMMUEngine:
             if first_tok in eos_ids:
                 finish_reason = "stop"
             else:
-                if still_thinking and first_tok == thought_end_id:
+                if (
+                    not still_thinking
+                    and enable_thinking
+                    and thought_end_id is not None
+                    and eff_think_budget > 0
+                    and first_tok in thought_open_ids
+                ):
+                    still_thinking = True
+                elif still_thinking and first_tok == thought_end_id:
                     still_thinking = False
                 gen_ids.append(first_tok)
                 if on_step_tokens is not None:
@@ -2155,7 +2188,13 @@ def create_openai_web_app(
             tool_filter = ToolAwareStreamFilter(active=tools_active)
 
             thought_end_id, _ = engine._resolve_thought_close_spec(enable_thinking)
-            in_thought = thought_end_id is not None and enable_thinking
+            thought_open_ids = engine._resolve_thought_open_token_ids() if enable_thinking else set()
+            in_thought = (
+                thought_end_id is not None
+                and enable_thinking
+                and engine._prompt_opens_thought_block(prompt_ids)
+            )
+            saw_first_tok = False
 
             def _push_cb(step_toks: List[int]) -> None:
                 loop.call_soon_threadsafe(tok_queue.put_nowait, list(step_toks))
@@ -2191,6 +2230,10 @@ def create_openai_web_app(
                         continue
                     if item is None:
                         break
+                    if not saw_first_tok and item:
+                        saw_first_tok = True
+                        if not in_thought and enable_thinking and thought_end_id is not None and item[0] in thought_open_ids:
+                            in_thought = True
                     ans_toks: List[int] = []
                     if in_thought:
                         if thought_end_id in item:
@@ -2461,7 +2504,13 @@ def create_openai_web_app(
             tool_filter = ToolAwareStreamFilter(active=tools_active)
 
             thought_end_id, _ = engine._resolve_thought_close_spec(enable_thinking)
-            in_thought = thought_end_id is not None and enable_thinking
+            thought_open_ids = engine._resolve_thought_open_token_ids() if enable_thinking else set()
+            in_thought = (
+                thought_end_id is not None
+                and enable_thinking
+                and engine._prompt_opens_thought_block(prompt_ids)
+            )
+            saw_first_tok = False
             cur_block_idx = 0
             thought_block_open = False
             text_block_open = False
@@ -2499,6 +2548,10 @@ def create_openai_web_app(
                         continue
                     if item is None:
                         break
+                    if not saw_first_tok and item:
+                        saw_first_tok = True
+                        if not in_thought and enable_thinking and thought_end_id is not None and item[0] in thought_open_ids:
+                            in_thought = True
                     ans_toks: List[int] = []
                     if in_thought:
                         if thought_end_id in item:
