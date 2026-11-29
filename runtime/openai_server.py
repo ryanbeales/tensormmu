@@ -52,6 +52,8 @@ from tensormmu.tool_parser import (
     ParsedToolCall,
     ToolAwareStreamFilter,
     anthropic_messages_to_openai,
+    extract_allowed_tool_names,
+    inject_post_tools_format_guard,
     normalize_chat_messages_with_tools,
     normalize_openai_tools,
     parse_tool_calls_from_output,
@@ -119,7 +121,7 @@ def _estimate_cache_tree_bytes(obj: Any) -> int:
 
 
 class _PrefixCacheEntry:
-    __slots__ = ("token_ids", "pkv_cpu", "h_tail_cpu", "mtp_kv_cpu", "nbytes")
+    __slots__ = ("token_ids", "pkv_cpu", "h_tail_cpu", "mtp_kv_cpu", "nbytes", "pinned_system")
 
     def __init__(
         self,
@@ -128,12 +130,14 @@ class _PrefixCacheEntry:
         h_tail_cpu: torch.Tensor,
         mtp_kv_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]],
         nbytes: int,
+        pinned_system: bool = False,
     ) -> None:
         self.token_ids = token_ids
         self.pkv_cpu = pkv_cpu
         self.h_tail_cpu = h_tail_cpu
         self.mtp_kv_cpu = mtp_kv_cpu
         self.nbytes = int(nbytes)
+        self.pinned_system = bool(pinned_system)
 
 
 def _has_eagle_draft_head(nvm_dir: str) -> bool:
@@ -336,6 +340,7 @@ class TensorMMUEngine:
         self.total_emitted_tokens: int = 0
         self.last_request_telemetry: Optional[Dict[str, Any]] = None
         self._prefix_cache_lru: List[_PrefixCacheEntry] = []
+        self._last_shared_prefix_len: int = 0
 
         # Async lifecycle state for Docker / Kubernetes startup (`initializing` -> `downloading` -> `compiling` -> `loading` -> `ready` | `failed`)
         self._state_lock = threading.Lock()
@@ -475,23 +480,43 @@ class TensorMMUEngine:
         pkv_cpu: Any,
         h_tail_cpu: torch.Tensor,
         mtp_kv_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        pinned_system: bool = False,
+        replace_entry: Optional[_PrefixCacheEntry] = None,
     ) -> None:
         if os.environ.get("TMMU_DISABLE_PREFIX_CACHE", "").strip() == "1":
             return
         if len(token_ids) < _PREFIX_CACHE_MIN_TOKENS:
             return
-        # Replace existing entry of identical length/tokens if present
+        prev_pinned = any(
+            e.pinned_system and len(e.token_ids) == len(token_ids) and e.token_ids == token_ids
+            for e in self._prefix_cache_lru
+        )
+        eff_pinned = bool(pinned_system or prev_pinned)
+        # Drop exact-match duplicates and any superseded previous-turn tip (`replace_entry`) of the same session
         self._prefix_cache_lru = [
-            e for e in self._prefix_cache_lru if not (len(e.token_ids) == len(token_ids) and e.token_ids == token_ids)
+            e
+            for e in self._prefix_cache_lru
+            if e is not replace_entry and not (len(e.token_ids) == len(token_ids) and e.token_ids == token_ids)
         ]
         nb = _estimate_cache_tree_bytes(pkv_cpu) + _estimate_cache_tree_bytes(h_tail_cpu) + _estimate_cache_tree_bytes(mtp_kv_cpu)
-        entry = _PrefixCacheEntry(list(token_ids), pkv_cpu, h_tail_cpu, mtp_kv_cpu, nb)
+        entry = _PrefixCacheEntry(
+            list(token_ids),
+            pkv_cpu,
+            h_tail_cpu,
+            mtp_kv_cpu,
+            nb,
+            pinned_system=eff_pinned,
+        )
         self._prefix_cache_lru.append(entry)
         while len(self._prefix_cache_lru) > _PREFIX_CACHE_MAX_ENTRIES or (
             len(self._prefix_cache_lru) > 1
             and sum(e.nbytes for e in self._prefix_cache_lru) > _PREFIX_CACHE_MAX_CPU_BYTES
         ):
-            self._prefix_cache_lru.pop(0)
+            evict_idx = next(
+                (i for i, e in enumerate(self._prefix_cache_lru[:-1]) if not e.pinned_system),
+                0,
+            )
+            self._prefix_cache_lru.pop(evict_idx)
 
     def _unload_current(self) -> None:
         self.clear_prefix_cache()
@@ -786,6 +811,7 @@ class TensorMMUEngine:
         enable_thinking: bool = False,
     ) -> Tuple[torch.Tensor, bool]:
         """Formats `messages` + optional `tools` into token IDs; returns `(prompt_ids_gpu, tools_active)`."""
+        self._last_shared_prefix_len = 0
         norm_tools, forced_instr = normalize_openai_tools(tools, tool_choice=tool_choice)
         norm_msgs = normalize_chat_messages_with_tools(messages, forced_tool_instruction=forced_instr)
 
@@ -808,10 +834,23 @@ class TensorMMUEngine:
                     tpl_kwargs.pop("tools", None)
                     prompt_str = self.tokenizer.apply_chat_template(norm_msgs, **tpl_kwargs)
 
-            return (
-                self.tokenizer(prompt_str, return_tensors="pt", add_special_tokens=False).input_ids.to(self.device),
-                bool(norm_tools),
+            if norm_tools:
+                prompt_str = inject_post_tools_format_guard(prompt_str)
+
+            prompt_ids_gpu = self.tokenizer(prompt_str, return_tensors="pt", add_special_tokens=False).input_ids.to(
+                self.device
             )
+
+            u_pos = prompt_str.find("<|im_start|>user")
+            if u_pos == -1:
+                u_pos = prompt_str.find("<|turn>user")
+            if u_pos > 0:
+                sys_ids = self.tokenizer(prompt_str[:u_pos], add_special_tokens=False).input_ids
+                if len(sys_ids) >= _PREFIX_CACHE_MIN_TOKENS and int(prompt_ids_gpu.shape[1]) > len(sys_ids):
+                    if prompt_ids_gpu[0, : len(sys_ids)].tolist() == sys_ids:
+                        self._last_shared_prefix_len = len(sys_ids)
+
+            return prompt_ids_gpu, bool(norm_tools)
 
         lines = [f"{m['role'].capitalize()}: {m.get('content', '')}" for m in norm_msgs]
         lines.append("Assistant:")
@@ -878,6 +917,7 @@ class TensorMMUEngine:
         enable_thinking: bool = False,
         thinking_token_budget: Optional[int] = None,
         tools_active: bool = False,
+        shared_prefix_len: Optional[int] = None,
         on_step_tokens: Optional[Callable[[List[int]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[SpeculativeDecodeStats, str]:
@@ -993,19 +1033,27 @@ class TensorMMUEngine:
                         kv_cpu_snap=hit_mtp_kv_cpu,
                     )
 
+                eff_shared_len = self._last_shared_prefix_len if shared_prefix_len is None else int(shared_prefix_len)
                 block_ckpt_pos = 0
-                if start_offset == 0 and seq_len_p >= prefill_chunk + 64:
+                block_is_pinned_sys = False
+                if eff_shared_len >= _PREFIX_CACHE_MIN_TOKENS and start_offset < eff_shared_len < seq_len_p:
+                    block_ckpt_pos = eff_shared_len
+                    block_is_pinned_sys = True
+                elif start_offset == 0 and seq_len_p >= prefill_chunk + 64:
                     block_ckpt_pos = ((seq_len_p - 64) // prefill_chunk) * prefill_chunk
                 block_pkv_cpu: Any = None
                 block_h_tail_cpu: Optional[torch.Tensor] = None
 
                 rolling_tail: Optional[torch.Tensor] = h_prev_tail_gpu
                 use_unpadded_causal = int(prompt_ids.shape[0]) == 1
-                for p_start in range(start_offset, seq_len_p, prefill_chunk):
+                p_start = start_offset
+                while p_start < seq_len_p:
                     if cancel_event is not None and cancel_event.is_set():
                         prefill_cancelled = True
                         break
                     p_end = min(seq_len_p, p_start + prefill_chunk)
+                    if block_ckpt_pos > p_start and block_ckpt_pos < p_end:
+                        p_end = block_ckpt_pos
                     c_out = base_trunk(
                         input_ids=prompt_ids[:, p_start:p_end],
                         attention_mask=None if use_unpadded_causal else p_mask[:, :p_end],
@@ -1039,6 +1087,8 @@ class TensorMMUEngine:
                         block_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
                         block_h_tail_cpu = rolling_tail.detach().to(device=cpu_dev, copy=True)
 
+                    p_start = p_end
+
                 if prefill_cancelled:
                     del rolling_tail, pkv
                     stats_c = SpeculativeDecodeStats(
@@ -1055,10 +1105,12 @@ class TensorMMUEngine:
                 last_logits = lm_head_mod(ctx_tail[:, -1:, :])[0, -1]
                 h_verified = ctx_tail[:, -1:, :].clone()
             else:
+                hit_entry = None
                 start_offset = 0
                 h_prev_tail_gpu = None
                 hit_mtp_kv_cpu = None
                 block_ckpt_pos = 0
+                block_is_pinned_sys = False
                 block_pkv_cpu = None
                 block_h_tail_cpu = None
                 out = self.model(input_ids=prompt_ids, attention_mask=p_mask, use_cache=True)
@@ -1089,16 +1141,30 @@ class TensorMMUEngine:
             del last_logits
             c_ema = ctx_tail.mean(dim=1, keepdim=True).clone()
 
-            # Save 4K-aligned system-prefix checkpoint AND full-prompt checkpoint into 4-slot CPU RAM LRU (`0` GPU VRAM!)
+            # Save pinned system+tools prefix checkpoint AND session-tip checkpoint into CPU RAM LRU (`0` GPU VRAM!)
             if base_trunk is not None and pkv is not None and int(prompt_ids.shape[1]) >= _PREFIX_CACHE_MIN_TOKENS:
                 cpu_dev = torch.device("cpu")
                 if block_ckpt_pos >= _PREFIX_CACHE_MIN_TOKENS and block_pkv_cpu is not None and block_h_tail_cpu is not None:
                     b_mtp = self.native_mtp.snapshot_kv_cpu(block_ckpt_pos - 1) if mtp_active and self.native_mtp is not None else None
-                    self._store_prefix_entry(prompt_list[:block_ckpt_pos], block_pkv_cpu, block_h_tail_cpu, b_mtp)
+                    self._store_prefix_entry(
+                        prompt_list[:block_ckpt_pos],
+                        block_pkv_cpu,
+                        block_h_tail_cpu,
+                        b_mtp,
+                        pinned_system=block_is_pinned_sys,
+                    )
                 full_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
                 full_h_tail_cpu = ctx_tail.detach().to(device=cpu_dev, copy=True)
                 full_mtp_cpu = self.native_mtp.snapshot_kv_cpu() if mtp_active and self.native_mtp is not None else None
-                self._store_prefix_entry(prompt_list, full_pkv_cpu, full_h_tail_cpu, full_mtp_cpu)
+                superseded = hit_entry if (hit_entry is not None and not hit_entry.pinned_system) else None
+                self._store_prefix_entry(
+                    prompt_list,
+                    full_pkv_cpu,
+                    full_h_tail_cpu,
+                    full_mtp_cpu,
+                    pinned_system=False,
+                    replace_entry=superseded,
+                )
 
             del ctx_tail, h_prev_tail_gpu, block_pkv_cpu, block_h_tail_cpu
             # Release oversized prefill scratch buffer (`~320 MiB` at 4096 chunk) before KV/graph binding
@@ -2075,6 +2141,7 @@ def create_openai_web_app(
         stop_strings = [raw_stop] if isinstance(raw_stop, str) else (list(raw_stop) if isinstance(raw_stop, list) else [])
         raw_tools = body.get("tools")
         tool_choice = body.get("tool_choice")
+        allowed_tool_names = extract_allowed_tool_names(raw_tools, tool_choice=tool_choice)
         enable_thinking, thinking_budget = _resolve_thinking_options(body, engine.default_thinking_budget)
         include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
 
@@ -2112,7 +2179,11 @@ def create_openai_web_app(
             answer_txt, _ = _trim_at_stop_strings(answer_txt, stop_strings)
             parsed_tools: List[ParsedToolCall] = []
             if tools_active:
-                answer_txt, parsed_tools = parse_tool_calls_from_output(answer_txt, raw_with_special=raw_ans_spec)
+                answer_txt, parsed_tools = parse_tool_calls_from_output(
+                    answer_txt,
+                    raw_with_special=raw_ans_spec,
+                    allowed_tool_names=allowed_tool_names,
+                )
 
             msg_obj: Dict[str, Any] = {
                 "role": "assistant",
@@ -2291,7 +2362,11 @@ def create_openai_web_app(
                 parsed_tools = []
                 if tools_active:
                     _, full_ans, raw_ans_spec = _split_thinking_and_answer(stats.generated_ids, engine.tokenizer)
-                    _, parsed_tools = parse_tool_calls_from_output(full_ans, raw_with_special=raw_ans_spec)
+                    _, parsed_tools = parse_tool_calls_from_output(
+                        full_ans,
+                        raw_with_special=raw_ans_spec,
+                        allowed_tool_names=allowed_tool_names if tool_filter.suppressed else None,
+                    )
 
                 if parsed_tools:
                     tc_deltas = [
@@ -2387,6 +2462,7 @@ def create_openai_web_app(
         stop_strings = list(body.get("stop_sequences") or [])
         raw_tools = body.get("tools")
         tool_choice = body.get("tool_choice")
+        allowed_tool_names = extract_allowed_tool_names(raw_tools, tool_choice=tool_choice)
         enable_thinking, thinking_budget = _resolve_thinking_options(body, engine.default_thinking_budget)
 
         canon_msgs = anthropic_messages_to_openai(body.get("system"), anth_msgs)
@@ -2421,7 +2497,11 @@ def create_openai_web_app(
             answer_txt, matched_stop = _trim_at_stop_strings(answer_txt, stop_strings)
             parsed_tools = []
             if tools_active:
-                answer_txt, parsed_tools = parse_tool_calls_from_output(answer_txt, raw_with_special=raw_ans_spec)
+                answer_txt, parsed_tools = parse_tool_calls_from_output(
+                    answer_txt,
+                    raw_with_special=raw_ans_spec,
+                    allowed_tool_names=allowed_tool_names,
+                )
 
             content_blocks: List[Dict[str, Any]] = []
             if reasoning_txt:
@@ -2709,7 +2789,11 @@ def create_openai_web_app(
                 parsed_tools = []
                 if tools_active:
                     _, full_ans, raw_ans_spec = _split_thinking_and_answer(stats.generated_ids, engine.tokenizer)
-                    _, parsed_tools = parse_tool_calls_from_output(full_ans, raw_with_special=raw_ans_spec)
+                    _, parsed_tools = parse_tool_calls_from_output(
+                        full_ans,
+                        raw_with_special=raw_ans_spec,
+                        allowed_tool_names=allowed_tool_names if tool_filter.suppressed else None,
+                    )
 
                 if parsed_tools:
                     for tc in parsed_tools:
@@ -2834,6 +2918,7 @@ def create_openai_web_app(
                         repetition_penalty=repetition_penalty,
                         stop_strings=stop_strings,
                         seed=seed,
+                        shared_prefix_len=0,
                     ),
                 )
             text_out, _ = _trim_at_stop_strings(
@@ -2898,6 +2983,7 @@ def create_openai_web_app(
                         repetition_penalty=repetition_penalty,
                         stop_strings=stop_strings,
                         seed=seed,
+                        shared_prefix_len=0,
                         on_step_tokens=_push_cb,
                         cancel_event=cancel_ev,
                     )

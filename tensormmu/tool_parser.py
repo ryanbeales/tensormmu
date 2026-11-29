@@ -13,10 +13,11 @@ Handles:
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 
 @dataclass
@@ -156,6 +157,47 @@ def normalize_openai_tools(
         forced_instruction = f"You MUST call the `{forced_name}` tool in this response."
 
     return norm_tools, forced_instruction
+
+
+def extract_allowed_tool_names(
+    raw_tools: Optional[Sequence[Dict[str, Any]]],
+    tool_choice: Any = None,
+) -> List[str]:
+    """Returns canonical tool names active for the current request."""
+    norm_tools, _ = normalize_openai_tools(raw_tools, tool_choice=tool_choice)
+    if not norm_tools:
+        return []
+    return [str(t["function"]["name"]) for t in norm_tools if t.get("function", {}).get("name")]
+
+
+_QWEN_POST_TOOLS_FORMAT_GUARD = (
+    "IMPORTANT TOOL CALLING FORMAT: Any plain-text or no-markdown formatting instructions above apply ONLY "
+    "to final user-facing answers, NEVER to tool calls. Whenever you execute a command, inspect files, or "
+    "invoke any tool, you MUST emit a structured XML tool call block:\n"
+    "<tool_call>\n{\"name\": \"<tool-name>\", \"arguments\": {<args-json>}}\n</tool_call>\n"
+    "NEVER output raw shell commands (like `ls ...`) or bare tool names/JSON as plain text."
+)
+
+
+def inject_post_tools_format_guard(prompt_str: str) -> str:
+    """Injects a static post-`<tools>` system block so plain-text/no-markdown agent persona prompts
+    (e.g. Hermes `PLATFORM_HINTS['api_server']` + `SOUL.md`) never suppress `<tool_call>` XML tags.
+    Placed statically before the first user turn to preserve 100% of multi-turn & cross-session prefix caching.
+    """
+    if os.environ.get("TMMU_DISABLE_TOOL_FORMAT_GUARD", "").strip() == "1":
+        return prompt_str
+    tools_end = prompt_str.find("</tools>")
+    if tools_end == -1:
+        return prompt_str
+    anchor = "</tool_call><|im_end|>\n"
+    anchor_pos = prompt_str.find(anchor, tools_end)
+    if anchor_pos == -1:
+        return prompt_str
+    first_user = prompt_str.find("<|im_start|>user")
+    if first_user != -1 and anchor_pos > first_user:
+        return prompt_str
+    replacement = f"{anchor}<|im_start|>system\n{_QWEN_POST_TOOLS_FORMAT_GUARD}<|im_end|>\n"
+    return prompt_str[:anchor_pos] + replacement + prompt_str[anchor_pos + len(anchor) :]
 
 
 def normalize_chat_messages_with_tools(
@@ -444,6 +486,8 @@ class _Gemma4ArgCursor:
 
 
 _QWEN_TOOL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_QWEN_XML_FN_RE = re.compile(r"<function=([A-Za-z0-9_.\-]+)\s*>(.*?)</function>", re.DOTALL)
+_QWEN_XML_PARAM_RE = re.compile(r"<parameter=([A-Za-z0-9_.\-]+)\s*>(.*?)</parameter>", re.DOTALL)
 _GEMMA_TOOL_RE = re.compile(r"<\|tool_call>call:([A-Za-z0-9_.\-]+)\{(.*?)\}<tool_call\|>", re.DOTALL)
 
 
@@ -458,12 +502,43 @@ def _make_parsed_call(name: str, args_dict: Dict[str, Any]) -> ParsedToolCall:
     )
 
 
+def _parse_qwen_xml_function_calls(src: str) -> List[ParsedToolCall]:
+    out: List[ParsedToolCall] = []
+    for fm in _QWEN_XML_FN_RE.finditer(src):
+        fn_name = fm.group(1).strip()
+        fn_body = fm.group(2)
+        if not fn_name:
+            continue
+        args: Dict[str, Any] = {}
+        for pm in _QWEN_XML_PARAM_RE.finditer(fn_body):
+            pk = pm.group(1).strip()
+            pv_raw = pm.group(2)
+            if pv_raw.startswith("\n"):
+                pv_raw = pv_raw[1:]
+            if pv_raw.endswith("\n"):
+                pv_raw = pv_raw[:-1]
+            pv_strip = pv_raw.strip()
+            if pv_strip and pv_strip[0] in "[{\"0123456789-tfn":
+                try:
+                    parsed_v = json.loads(pv_strip)
+                    if not isinstance(parsed_v, str):
+                        args[pk] = parsed_v
+                        continue
+                except Exception:
+                    pass
+            args[pk] = pv_raw
+        out.append(_make_parsed_call(fn_name, args))
+    return out
+
+
 def parse_tool_calls_from_output(
     answer_text: str,
     raw_with_special: Optional[str] = None,
+    allowed_tool_names: Optional[Sequence[str]] = None,
 ) -> Tuple[str, List[ParsedToolCall]]:
     """Extracts structured tool calls (`Qwen3-Next` or `Gemma 4`) and returns `(cleaned_text, tool_calls)`."""
     calls: List[ParsedToolCall] = []
+    allowed_set: Set[str] = {str(x).strip() for x in (allowed_tool_names or []) if str(x).strip()}
 
     # 1. Check Gemma 4 `<|tool_call>call:name{...}<tool_call|>` in `raw_with_special` (or `answer_text`)
     gemma_src = raw_with_special if (raw_with_special and "<|tool_call>" in raw_with_special) else answer_text
@@ -478,7 +553,7 @@ def parse_tool_calls_from_output(
         if calls:
             return cleaned, calls
 
-    # 2. Check Qwen3-Next `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`
+    # 2. Check Qwen3-Next `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>` (or `<function=...>` XML)
     if "<tool_call>" in answer_text:
         for m in _QWEN_TOOL_RE.finditer(answer_text):
             body = m.group(1).strip()
@@ -486,21 +561,30 @@ def parse_tool_calls_from_output(
                 j = json.loads(body)
                 if isinstance(j, dict) and j.get("name"):
                     fn_name = str(j["name"]).strip()
-                    args_dict = _coerce_args_to_dict(j.get("arguments", {}))
+                    args_dict = _coerce_args_to_dict(j.get("arguments", j.get("parameters", {})))
                     calls.append(_make_parsed_call(fn_name, args_dict))
+                    continue
             except Exception:
                 pass
+            if "<function=" in body:
+                calls.extend(_parse_qwen_xml_function_calls(body))
 
-        # Handle edge case where `max_tokens` or stop cut right after JSON before `</tool_call>`
+        # Handle edge case where `max_tokens` or stop cut right after JSON/XML before `</tool_call>`
         if not calls and "</tool_call>" not in answer_text:
             _, tail = answer_text.split("<tool_call>", 1)
             tail = tail.strip()
             try:
                 j = json.loads(tail)
                 if isinstance(j, dict) and j.get("name"):
-                    calls.append(_make_parsed_call(str(j["name"]).strip(), _coerce_args_to_dict(j.get("arguments", {}))))
+                    calls.append(
+                        _make_parsed_call(
+                            str(j["name"]).strip(),
+                            _coerce_args_to_dict(j.get("arguments", j.get("parameters", {}))),
+                        )
+                    )
             except Exception:
-                pass
+                if "<function=" in tail:
+                    calls.extend(_parse_qwen_xml_function_calls(tail))
 
         if calls:
             cleaned = _QWEN_TOOL_RE.sub("", answer_text)
@@ -508,13 +592,50 @@ def parse_tool_calls_from_output(
                 cleaned = cleaned.split("<tool_call>", 1)[0]
             return cleaned.strip(), calls
 
+    # 3. Check standalone Qwen3-Coder `<function=name><parameter=k>v</parameter></function>`
+    if "<function=" in answer_text and "</function>" in answer_text:
+        xml_calls = _parse_qwen_xml_function_calls(answer_text)
+        if xml_calls and (not allowed_set or all(c.name in allowed_set for c in xml_calls)):
+            cleaned = _QWEN_XML_FN_RE.sub("", answer_text).strip()
+            return cleaned, xml_calls
+
+    # 4. Strict unwrapped tool-call recovery when `allowed_tool_names` is active
+    #    Recovers bare `{"name": "<tool>", "arguments": {...}}` or `<tool>\n{...}` when XML tags were omitted.
+    if allowed_set:
+        stripped = answer_text.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                j = json.loads(stripped)
+                if (
+                    isinstance(j, dict)
+                    and set(j.keys()).issubset({"name", "arguments", "parameters", "type"})
+                    and isinstance(j.get("name"), str)
+                    and j["name"].strip() in allowed_set
+                ):
+                    raw_a = j.get("arguments", j.get("parameters", {}))
+                    if isinstance(raw_a, (dict, str)):
+                        return "", [_make_parsed_call(j["name"].strip(), _coerce_args_to_dict(raw_a))]
+            except Exception:
+                pass
+        elif "\n" in stripped:
+            first_line, rest = stripped.split("\n", 1)
+            cand_name = first_line.strip()
+            rest_strip = rest.strip()
+            if cand_name in allowed_set and rest_strip.startswith("{") and rest_strip.endswith("}"):
+                try:
+                    j_args = json.loads(rest_strip)
+                    if isinstance(j_args, dict):
+                        return "", [_make_parsed_call(cand_name, j_args)]
+                except Exception:
+                    pass
+
     return answer_text, []
 
 
 class ToolAwareStreamFilter:
-    """Streams visible text deltas while holding back `<tool_call>` / `<|tool_call>` markup."""
+    """Streams visible text deltas while holding back `<tool_call>` / `<|tool_call>` / `<function=` markup."""
 
-    _MARKERS = ("<tool_call>", "<|tool_call>")
+    _MARKERS = ("<tool_call>", "<|tool_call>", "<function=")
 
     def __init__(self, active: bool = True) -> None:
         self.active = bool(active)
