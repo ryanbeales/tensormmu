@@ -38,6 +38,7 @@ import torch.nn.functional as F
 from aiohttp import web
 
 from decompiler.nvm_serializer import load_nvm_cartridge
+from runtime.cuda_graph_decode import get_kv_cache_dtype
 from runtime.moe_expert_tlb import SparseMoETLBExperts, auto_configure_moe_l2_zero_copy
 from runtime.moe_lookahead_router import LookaheadRouterBank
 from runtime.native_mtp import NativeMTPModule
@@ -81,26 +82,111 @@ _PREFIX_CACHE_MAX_ENTRIES = 4
 _PREFIX_CACHE_MAX_CPU_BYTES = 2 * (1024 ** 3)
 
 
-def _clone_cache_tree_to_device(obj: Any, target_dev: torch.device) -> Any:
-    """Recursively clones a HF `DynamicCache` (GQA KV + GatedDeltaNet conv/recurrent states) between GPU and CPU RAM."""
+_KV_QUANT_ATTRS = frozenset(("keys", "values", "key_cache", "value_cache"))
+
+
+class _QuantizedKVTensor:
+    """Symmetric per-(head, token) INT8 CPU snapshot of a 4D GQA KV tensor `[B, H_kv, L, D]`."""
+
+    __slots__ = ("q_i8", "scale_f32", "orig_dtype")
+
+    def __init__(self, q_i8: torch.Tensor, scale_f32: torch.Tensor, orig_dtype: torch.dtype) -> None:
+        self.q_i8 = q_i8
+        self.scale_f32 = scale_f32
+        self.orig_dtype = orig_dtype
+
+    @property
+    def nbytes(self) -> int:
+        return int(
+            self.q_i8.numel() * self.q_i8.element_size()
+            + self.scale_f32.numel() * self.scale_f32.element_size()
+        )
+
+
+def _quantize_kv_to_device(t: torch.Tensor, target_dev: torch.device) -> _QuantizedKVTensor:
+    """Quantizes a 4D BF16/FP16 KV tensor on its source device before moving INT8 + FP32 scales to `target_dev`."""
+    orig_dtype = t.dtype
+    tf = t.detach().float()
+    sc = (tf.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
+    q = torch.round(tf / sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    del tf
+    q_dst = q.clone() if q.device == target_dev else q.to(device=target_dev, copy=True)
+    sc_dst = sc.clone() if sc.device == target_dev else sc.to(device=target_dev, copy=True)
+    return _QuantizedKVTensor(q_dst, sc_dst, orig_dtype)
+
+
+def _dequantize_kv_to_device(qkv: _QuantizedKVTensor, target_dev: torch.device) -> torch.Tensor:
+    """Transfers compact INT8 + FP32 scales to `target_dev` (2x faster H2D) and dequantizes on-device."""
+    q_dst = qkv.q_i8.to(device=target_dev, copy=False)
+    sc_dst = qkv.scale_f32.to(device=target_dev, copy=False)
+    return (q_dst.float() * sc_dst.unsqueeze(-1)).to(dtype=qkv.orig_dtype)
+
+
+def _clone_cache_tree_to_device(
+    obj: Any,
+    target_dev: torch.device,
+    quantize_kv: Optional[bool] = None,
+    _attr_name: str = "",
+) -> Any:
+    """Recursively clones a HF `DynamicCache` (GQA KV + GatedDeltaNet conv/recurrent states) between GPU and CPU RAM.
+
+    When `target_dev` is CPU and `TMMU_KV_CACHE_DTYPE=int8` (default), GQA `keys`/`values` 4D BF16/FP16 tensors are
+    quantized to symmetric per-(head, token) INT8 + FP32 scales (~2x smaller CPU RAM and PCIe transfer) while
+    GatedDeltaNet `conv_states`/`recurrent_states` remain bit-exact in BF16/FP32. On restore to GPU, quantized KV
+    tensors are transferred in INT8 and dequantized on-GPU back to their original dtype.
+    """
+    if quantize_kv is None:
+        quantize_kv = target_dev.type == "cpu" and get_kv_cache_dtype() == "int8"
+
     if obj is None or isinstance(obj, (bool, int, float, str, bytes, torch.dtype, torch.device)):
         return obj
+    if isinstance(obj, _QuantizedKVTensor):
+        if target_dev.type == "cpu":
+            return _QuantizedKVTensor(obj.q_i8.clone(), obj.scale_f32.clone(), obj.orig_dtype)
+        return _dequantize_kv_to_device(obj, target_dev)
     if isinstance(obj, torch.Tensor):
+        if (
+            quantize_kv
+            and _attr_name in _KV_QUANT_ATTRS
+            and obj.ndim == 4
+            and obj.dtype in (torch.bfloat16, torch.float16)
+            and obj.numel() > 0
+        ):
+            return _quantize_kv_to_device(obj, target_dev)
         t = obj.detach()
         return t.clone() if t.device == target_dev else t.to(device=target_dev, copy=True)
     if isinstance(obj, list):
-        return [_clone_cache_tree_to_device(x, target_dev) for x in obj]
+        return [_clone_cache_tree_to_device(x, target_dev, quantize_kv=quantize_kv, _attr_name=_attr_name) for x in obj]
     if isinstance(obj, tuple):
-        return tuple(_clone_cache_tree_to_device(x, target_dev) for x in obj)
+        return tuple(
+            _clone_cache_tree_to_device(x, target_dev, quantize_kv=quantize_kv, _attr_name=_attr_name) for x in obj
+        )
     if isinstance(obj, dict):
-        return {k: _clone_cache_tree_to_device(v, target_dev) for k, v in obj.items()}
+        return {
+            k: _clone_cache_tree_to_device(
+                v,
+                target_dev,
+                quantize_kv=quantize_kv,
+                _attr_name=(k if isinstance(k, str) and k in _KV_QUANT_ATTRS else ""),
+            )
+            for k, v in obj.items()
+        }
     if isinstance(obj, set):
-        return {_clone_cache_tree_to_device(x, target_dev) for x in obj}
+        return {_clone_cache_tree_to_device(x, target_dev, quantize_kv=quantize_kv, _attr_name=_attr_name) for x in obj}
     if hasattr(obj, "__dict__") and not isinstance(obj, torch.nn.Module):
         cls = type(obj)
         out_obj = cls.__new__(cls)
         out_obj.__dict__ = {
-            k: (v if k in ("config", "_config") else _clone_cache_tree_to_device(v, target_dev))
+            k: (
+                v
+                if k in ("config", "_config")
+                else _clone_cache_tree_to_device(
+                    v,
+                    target_dev,
+                    quantize_kv=quantize_kv,
+                    _attr_name=(k if k in _KV_QUANT_ATTRS else ""),
+                )
+            )
             for k, v in obj.__dict__.items()
         }
         return out_obj
@@ -108,6 +194,8 @@ def _clone_cache_tree_to_device(obj: Any, target_dev: torch.device) -> Any:
 
 
 def _estimate_cache_tree_bytes(obj: Any) -> int:
+    if isinstance(obj, _QuantizedKVTensor):
+        return obj.nbytes
     if isinstance(obj, torch.Tensor):
         return int(obj.numel() * obj.element_size())
     if isinstance(obj, (list, tuple, set)):
@@ -793,6 +881,7 @@ class TensorMMUEngine:
             "l2_ram_gb": l2_ram_gb,
             "all_experts_mapped": all_mapped,
             "cuda_graph_mode": graph_mode,
+            "kv_cache_dtype": get_kv_cache_dtype(),
             "max_pages_per_layer": max_pages,
             "tlb_strategy": self.tlb_strategy,
             "page_storage": self.page_storage,

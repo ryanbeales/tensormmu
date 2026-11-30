@@ -20,6 +20,7 @@ Eliminates the ~70-76 ms/token Windows WDDM Python/ATen/`ctypes` kernel launch w
 from __future__ import annotations
 
 import ctypes
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -30,6 +31,14 @@ from decompiler.hooks import resolve_decoder_layers
 from runtime.moe_expert_tlb import MAX_FUSED_DECODE_TOKENS, SparseMoETLBExperts
 
 NUM_KV_SPLITS = 16
+
+
+def get_kv_cache_dtype() -> str:
+    """Returns active GPU KV cache dtype: `'int8'` (default, ~2x VRAM savings) or `'bf16'` (opt-out)."""
+    raw = os.environ.get("TMMU_KV_CACHE_DTYPE", "int8").strip().lower()
+    if raw in ("bf16", "bfloat16", "fp16", "float16"):
+        return "bf16"
+    return "int8"
 
 _STATIC_ATTN_CUDA_SRC = r"""
 typedef unsigned short bf16_t;
@@ -274,6 +283,242 @@ extern "C" __global__ void static_gqa_decode_reduce_kernel(
         out_bf16[o_base + d] = f32_to_bf16(acc * inv_sum);
     }
 }
+
+// Symmetric per-(head, token) INT8 KV write (`D <= 512`, `D % 32 == 0`)
+// Grid: `(H_kv * M, 1, 1)`, Block: `32` (1 warp per `(kh, m)` vector)
+extern "C" __global__ void static_kv_write_int8_kernel(
+    const bf16_t* __restrict__ k_new,     // [1, H_kv, M, D] contiguous
+    const bf16_t* __restrict__ v_new,     // [1, H_kv, M, D] contiguous
+    signed char* __restrict__ k_buf,      // [1, H_kv, max_seq, D] contiguous int8
+    signed char* __restrict__ v_buf,      // [1, H_kv, max_seq, D] contiguous int8
+    float* __restrict__ k_scale,          // [1, H_kv, max_seq] contiguous fp32
+    float* __restrict__ v_scale,          // [1, H_kv, max_seq] contiguous fp32
+    const int* __restrict__ past_len_ptr, // [1] GPU int32
+    int H_kv,
+    int M,
+    int D,
+    int max_seq
+) {
+    const int vec_idx = blockIdx.x;
+    if (vec_idx >= H_kv * M) return;
+    const int lane = threadIdx.x;
+    const int m = vec_idx % M;
+    const int kh = vec_idx / M;
+
+    const int dst_pos = (*past_len_ptr) + m;
+    if (dst_pos < 0 || dst_pos >= max_seq) return;
+
+    const int e_per_lane = D >> 5;
+    const long long src_base = (long long)vec_idx * (long long)D;
+    const long long dst_base = ((long long)kh * (long long)max_seq + (long long)dst_pos) * (long long)D;
+
+    float k_vals[16];
+    float v_vals[16];
+    float k_amax = 0.0f;
+    float v_amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            int d = lane + (i << 5);
+            float kv = bf16_to_f32(k_new[src_base + d]);
+            float vv = bf16_to_f32(v_new[src_base + d]);
+            k_vals[i] = kv;
+            v_vals[i] = vv;
+            float ak = fabsf(kv);
+            float av = fabsf(vv);
+            if (ak > k_amax) k_amax = ak;
+            if (av > v_amax) v_amax = av;
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        float ok = __shfl_xor_sync(0xffffffffu, k_amax, mask);
+        float ov = __shfl_xor_sync(0xffffffffu, v_amax, mask);
+        if (ok > k_amax) k_amax = ok;
+        if (ov > v_amax) v_amax = ov;
+    }
+
+    const float k_sc = fmaxf(k_amax * (1.0f / 127.0f), 1e-8f);
+    const float v_sc = fmaxf(v_amax * (1.0f / 127.0f), 1e-8f);
+    const float k_inv = 1.0f / k_sc;
+    const float v_inv = 1.0f / v_sc;
+
+    if (lane == 0) {
+        const long long sc_off = (long long)kh * (long long)max_seq + (long long)dst_pos;
+        k_scale[sc_off] = k_sc;
+        v_scale[sc_off] = v_sc;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            int d = lane + (i << 5);
+            int qk = __float2int_rn(fminf(fmaxf(k_vals[i] * k_inv, -127.0f), 127.0f));
+            int qv = __float2int_rn(fminf(fmaxf(v_vals[i] * v_inv, -127.0f), 127.0f));
+            k_buf[dst_base + d] = (signed char)qk;
+            v_buf[dst_base + d] = (signed char)qv;
+        }
+    }
+}
+
+// Split-K Online-Softmax GQA Flash-Decoding with on-the-fly INT8 KV dequantization
+// Grid: `(M * H_q, NUM_SPLITS, 1)`, Block: `128` (4 warps of 32 lanes)
+extern "C" __global__ void static_gqa_decode_split_int8_kernel(
+    const bf16_t* __restrict__ q_bf16,      // [1, H_q, M, D] contiguous
+    const signed char* __restrict__ k_buf,  // [1, H_kv, max_seq, D] contiguous int8
+    const signed char* __restrict__ v_buf,  // [1, H_kv, max_seq, D] contiguous int8
+    const float* __restrict__ k_scale,      // [1, H_kv, max_seq] contiguous fp32
+    const float* __restrict__ v_scale,      // [1, H_kv, max_seq] contiguous fp32
+    const int* __restrict__ past_len_ptr,   // [1] GPU int32
+    float* __restrict__ partial_lse,        // [M * H_q, NUM_SPLITS]
+    float* __restrict__ partial_out,        // [M * H_q, NUM_SPLITS, D]
+    int H_q,
+    int H_kv,
+    int M,
+    int D,
+    int max_seq,
+    int num_splits,
+    int sliding_window,
+    float scaling
+) {
+    const int qm_idx = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int m = qm_idx / H_q;
+    const int qh = qm_idx % H_q;
+    const int n_rep = H_q / H_kv;
+    const int kh = qh / n_rep;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int e_per_lane = D >> 5;
+
+    const int past_len = *past_len_ptr;
+    const int end_k = past_len + m + 1;
+    int start_k = 0;
+    if (sliding_window > 0 && end_k > sliding_window) {
+        start_k = end_k - sliding_window;
+    }
+    const int total_k = end_k - start_k;
+    const int chunk = (total_k + num_splits - 1) / num_splits;
+    const int k_begin = start_k + split_id * chunk;
+    const int k_end = (k_begin + chunk < end_k) ? (k_begin + chunk) : end_k;
+
+    const int split_linear = qm_idx * num_splits + split_id;
+    if (chunk <= 0 || k_begin >= k_end) {
+        if (tid == 0) {
+            partial_lse[split_linear] = -1e30f;
+        }
+        return;
+    }
+
+    float q_reg[16];
+    const long long q_base = ((long long)qh * (long long)M + (long long)m) * (long long)D;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            q_reg[i] = bf16_to_f32(q_bf16[q_base + lane + (i << 5)]) * scaling;
+        } else {
+            q_reg[i] = 0.0f;
+        }
+    }
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float acc_w[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        acc_w[i] = 0.0f;
+    }
+
+    const long long kv_head_base = (long long)kh * (long long)max_seq * (long long)D;
+    const long long sc_head_base = (long long)kh * (long long)max_seq;
+    for (int kp = k_begin + warp_id; kp < k_end; kp += 4) {
+        const long long kp_base = kv_head_base + (long long)kp * (long long)D;
+        const float ks = __ldg(&k_scale[sc_head_base + kp]);
+        const float vs = __ldg(&v_scale[sc_head_base + kp]);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < e_per_lane) {
+                float kv = (float)(__ldg(&k_buf[kp_base + lane + (i << 5)]));
+                dot += q_reg[i] * kv;
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+        }
+        dot *= ks;
+
+        const float m_new = fmaxf(m_w, dot);
+        const float exp_old = (m_w <= -1e29f) ? 0.0f : expf(m_w - m_new);
+        const float exp_cur = expf(dot - m_new);
+        const float exp_cur_v = exp_cur * vs;
+        l_w = l_w * exp_old + exp_cur;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < e_per_lane) {
+                float vv = (float)(__ldg(&v_buf[kp_base + lane + (i << 5)]));
+                acc_w[i] = acc_w[i] * exp_old + exp_cur_v * vv;
+            }
+        }
+        m_w = m_new;
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_acc[4][512];
+    __shared__ float s_m_blk;
+    __shared__ float s_w[4];
+    __shared__ float s_inv_l;
+
+    if (lane == 0) {
+        s_m[warp_id] = m_w;
+        s_l[warp_id] = l_w;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            s_acc[warp_id][lane + (i << 5)] = acc_w[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float m_blk = -1e30f;
+        for (int w = 0; w < 4; ++w) {
+            if (s_l[w] > 0.0f && s_m[w] > m_blk) {
+                m_blk = s_m[w];
+            }
+        }
+        s_m_blk = m_blk;
+        if (m_blk <= -1e29f) {
+            partial_lse[split_linear] = -1e30f;
+            s_inv_l = 0.0f;
+            for (int w = 0; w < 4; ++w) s_w[w] = 0.0f;
+        } else {
+            float l_tot = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                float sc = (s_l[w] > 0.0f) ? expf(s_m[w] - m_blk) : 0.0f;
+                s_w[w] = sc;
+                l_tot += s_l[w] * sc;
+            }
+            partial_lse[split_linear] = m_blk + logf(fmaxf(l_tot, 1e-30f));
+            s_inv_l = 1.0f / fmaxf(l_tot, 1e-30f);
+        }
+    }
+    __syncthreads();
+
+    const float inv_l = s_inv_l;
+    if (inv_l > 0.0f) {
+        const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+        const long long out_base = (long long)split_linear * (long long)D;
+        for (int d = tid; d < D; d += 128) {
+            float sum_v = w0 * s_acc[0][d] + w1 * s_acc[1][d] + w2 * s_acc[2][d] + w3 * s_acc[3][d];
+            partial_out[out_base + d] = sum_v * inv_l;
+        }
+    }
+}
 """
 
 _COMPILED_STATIC_ATTN: Dict[int, Dict[str, Any]] = {}
@@ -321,6 +566,8 @@ def _get_static_attn_kernels(device: torch.device) -> Dict[str, Any]:
                 "static_kv_write_bf16_kernel",
                 "static_gqa_decode_split_kernel",
                 "static_gqa_decode_reduce_kernel",
+                "static_kv_write_int8_kernel",
+                "static_gqa_decode_split_int8_kernel",
             ],
         )
         kd["libcuda"] = libcuda
@@ -357,8 +604,14 @@ def static_kv_write_and_gqa_decode_cuda(
     past_len_gpu_i32: torch.Tensor,
     scaling: float,
     sliding_window: int = 0,
+    k_scale: Optional[torch.Tensor] = None,
+    v_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Writes `(key_states, value_states)` into `(k_buf, v_buf)` and computes GQA `[1, M, H_q, D]`."""
+    """Writes `(key_states, value_states)` into `(k_buf, v_buf)` and computes GQA `[1, M, H_q, D]`.
+
+    When `k_buf.dtype == torch.int8` (and `k_scale`/`v_scale` FP32 buffers are provided), quantizes
+    new KV vectors symmetrically per `(head, token)` into INT8 and dequantizes on-the-fly during Split-K GQA.
+    """
     dev = query_states.device
     q_c = query_states if query_states.is_contiguous() else query_states.contiguous()
     k_c = key_states if key_states.is_contiguous() else key_states.contiguous()
@@ -368,6 +621,7 @@ def static_kv_write_and_gqa_decode_cuda(
     H_kv = int(k_c.shape[1])
     max_seq = int(k_buf.shape[2])
     total_qm = M * H_q
+    use_int8 = (k_buf.dtype == torch.int8)
 
     ws = _get_static_attn_workspace(dev, max_qm=total_qm, max_d=D)
     kd = _get_static_attn_kernels(dev)
@@ -385,29 +639,58 @@ def static_kv_write_and_gqa_decode_cuda(
     c_D = ctypes.c_int(D)
     c_mseq = ctypes.c_int(max_seq)
 
-    w_args = (ctypes.c_void_p * 9)(
-        ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
-    )
-    tot_kv = H_kv * M * D
-    res = libcuda.cuLaunchKernel(
-        kd["static_kv_write_bf16_kernel"].func,
-        (tot_kv + 255) // 256, 1, 1,
-        256, 1, 1,
-        0,
-        stream_h,
-        w_args,
-        None,
-    )
-    if res != 0:
-        raise RuntimeError(f"static_kv_write_bf16_kernel failed with CUDA error {res}")
+    if use_int8:
+        assert k_scale is not None and v_scale is not None
+        p_ks = ctypes.c_void_p(k_scale.data_ptr())
+        p_vs = ctypes.c_void_p(v_scale.data_ptr())
+        w_args = (ctypes.c_void_p * 11)(
+            ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_ks), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vs), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+        )
+        res = libcuda.cuLaunchKernel(
+            kd["static_kv_write_int8_kernel"].func,
+            H_kv * M, 1, 1,
+            32, 1, 1,
+            0,
+            stream_h,
+            w_args,
+            None,
+        )
+        if res != 0:
+            raise RuntimeError(f"static_kv_write_int8_kernel failed with CUDA error {res}")
+    else:
+        w_args = (ctypes.c_void_p * 9)(
+            ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+        )
+        tot_kv = H_kv * M * D
+        res = libcuda.cuLaunchKernel(
+            kd["static_kv_write_bf16_kernel"].func,
+            (tot_kv + 255) // 256, 1, 1,
+            256, 1, 1,
+            0,
+            stream_h,
+            w_args,
+            None,
+        )
+        if res != 0:
+            raise RuntimeError(f"static_kv_write_bf16_kernel failed with CUDA error {res}")
 
     # 2. Split-K Online-Softmax GQA
     p_q = ctypes.c_void_p(q_c.data_ptr())
@@ -418,33 +701,64 @@ def static_kv_write_and_gqa_decode_cuda(
     c_sw = ctypes.c_int(int(sliding_window) if sliding_window else 0)
     c_sc = ctypes.c_float(float(scaling))
 
-    s_args = (ctypes.c_void_p * 14)(
-        ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_lse), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(p_pout), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_Hq), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_splits), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_sw), ctypes.c_void_p),
-        ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
-    )
-    res = libcuda.cuLaunchKernel(
-        kd["static_gqa_decode_split_kernel"].func,
-        total_qm, NUM_KV_SPLITS, 1,
-        128, 1, 1,
-        0,
-        stream_h,
-        s_args,
-        None,
-    )
-    if res != 0:
-        raise RuntimeError(f"static_gqa_decode_split_kernel failed with CUDA error {res}")
+    if use_int8:
+        s_args = (ctypes.c_void_p * 16)(
+            ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_ks), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vs), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_lse), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pout), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_splits), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_sw), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+        )
+        res = libcuda.cuLaunchKernel(
+            kd["static_gqa_decode_split_int8_kernel"].func,
+            total_qm, NUM_KV_SPLITS, 1,
+            128, 1, 1,
+            0,
+            stream_h,
+            s_args,
+            None,
+        )
+        if res != 0:
+            raise RuntimeError(f"static_gqa_decode_split_int8_kernel failed with CUDA error {res}")
+    else:
+        s_args = (ctypes.c_void_p * 14)(
+            ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_lse), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pout), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_splits), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_sw), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+        )
+        res = libcuda.cuLaunchKernel(
+            kd["static_gqa_decode_split_kernel"].func,
+            total_qm, NUM_KV_SPLITS, 1,
+            128, 1, 1,
+            0,
+            stream_h,
+            s_args,
+            None,
+        )
+        if res != 0:
+            raise RuntimeError(f"static_gqa_decode_split_kernel failed with CUDA error {res}")
 
     # 3. Reduce splits -> `[1, M, H_q, D]` BF16
     out_bf16 = torch.empty((1, M, H_q, D), dtype=torch.bfloat16, device=dev)
@@ -597,11 +911,15 @@ class CUDAGraphDecodeRunner:
         )
 
         # Static KV & GDN state slabs (allocated lazily on `bind_prefill_cache`, grown on demand)
+        self.kv_cache_dtype: str = get_kv_cache_dtype()
+        self.use_int8_kv: bool = self.kv_cache_dtype == "int8"
         self.max_seq_cap: int = 0
         self.requested_max_total_len: int = 0
         self.cur_seq_len: int = 0
         self.k_bufs: Dict[int, torch.Tensor] = {}
         self.v_bufs: Dict[int, torch.Tensor] = {}
+        self.k_scales: Dict[int, torch.Tensor] = {}
+        self.v_scales: Dict[int, torch.Tensor] = {}
 
         self.gdn_layer_indices: List[int] = []
         self.conv_slab: Optional[torch.Tensor] = None
@@ -700,6 +1018,8 @@ class CUDAGraphDecodeRunner:
         self.invalidate_graphs()
         self.k_bufs.clear()
         self.v_bufs.clear()
+        self.k_scales.clear()
+        self.v_scales.clear()
         self.conv_slab = None
         self.step_conv_slab = None
         self.rec_slab = None
@@ -712,8 +1032,11 @@ class CUDAGraphDecodeRunner:
     def _kv_bytes_per_token(self) -> int:
         if self.k_bufs:
             total_alloc = 0
-            for k_t in self.k_bufs.values():
+            for idx, k_t in self.k_bufs.items():
                 total_alloc += 2 * int(k_t.shape[1]) * int(k_t.shape[3]) * int(k_t.element_size())
+                if idx in self.k_scales:
+                    ks_t = self.k_scales[idx]
+                    total_alloc += 2 * int(ks_t.shape[1]) * int(ks_t.element_size())
             return max(1, total_alloc)
 
         total = 0
@@ -733,7 +1056,10 @@ class CUDAGraphDecodeRunner:
                             h_kv_attr = getattr(sa.config, "num_key_value_heads", 2)
                         except Exception:
                             h_kv_attr = 2
-                total += 2 * int(h_kv_attr) * d_h * 2  # K + V in bf16
+                if self.use_int8_kv:
+                    total += 2 * int(h_kv_attr) * (d_h + 4)  # K + V in int8 + fp32 scale per head
+                else:
+                    total += 2 * int(h_kv_attr) * d_h * 2  # K + V in bf16
         return max(1, total)
 
     def _safe_allocatable_seq_cap(self, desired_cap: int, min_cap: int) -> int:
@@ -743,7 +1069,13 @@ class CUDAGraphDecodeRunner:
         try:
             free_b, _ = torch.cuda.mem_get_info(self.device)
             cur_kv_b = sum(
-                int(t.numel() * t.element_size()) for t in (*self.k_bufs.values(), *self.v_bufs.values())
+                int(t.numel() * t.element_size())
+                for t in (
+                    *self.k_bufs.values(),
+                    *self.v_bufs.values(),
+                    *self.k_scales.values(),
+                    *self.v_scales.values(),
+                )
             )
             usable_b = max(0, int(free_b) + cur_kv_b - 512 * (1024 ** 2))
             max_by_vram = (usable_b // self._kv_bytes_per_token() // 512) * 512
@@ -793,6 +1125,21 @@ class CUDAGraphDecodeRunner:
             self.v_bufs[idx] = new_v
             del old_v
 
+            if idx in self.k_scales:
+                old_ks = self.k_scales[idx]
+                new_ks = torch.ones((1, h_kv, new_cap), dtype=old_ks.dtype, device=self.device)
+                if valid > 0:
+                    new_ks[:, :, :valid].copy_(old_ks[:, :, :valid])
+                self.k_scales[idx] = new_ks
+                del old_ks
+
+                old_vs = self.v_scales[idx]
+                new_vs = torch.ones((1, h_kv, new_cap), dtype=old_vs.dtype, device=self.device)
+                if valid > 0:
+                    new_vs[:, :, :valid].copy_(old_vs[:, :, :valid])
+                self.v_scales[idx] = new_vs
+                del old_vs
+
         self.max_seq_cap = new_cap
         return self.cur_seq_len + int(M) < self.max_seq_cap
 
@@ -820,6 +1167,8 @@ class CUDAGraphDecodeRunner:
             self.invalidate_graphs()
             self.k_bufs.clear()
             self.v_bufs.clear()
+            self.k_scales.clear()
+            self.v_scales.clear()
             self.max_seq_cap = req_cap
 
         pkv_layers = getattr(past_key_values, "layers", None)
@@ -837,16 +1186,39 @@ class CUDAGraphDecodeRunner:
                     return False
                 _, H_kv, L_kept, D = k_src.shape
                 if idx not in self.k_bufs:
+                    kv_dtype = torch.int8 if self.use_int8_kv else torch.bfloat16
                     self.k_bufs[idx] = torch.zeros(
-                        (1, H_kv, self.max_seq_cap, D), dtype=torch.bfloat16, device=self.device
+                        (1, H_kv, self.max_seq_cap, D), dtype=kv_dtype, device=self.device
                     )
                     self.v_bufs[idx] = torch.zeros(
-                        (1, H_kv, self.max_seq_cap, D), dtype=torch.bfloat16, device=self.device
+                        (1, H_kv, self.max_seq_cap, D), dtype=kv_dtype, device=self.device
                     )
+                    if self.use_int8_kv:
+                        self.k_scales[idx] = torch.ones(
+                            (1, H_kv, self.max_seq_cap), dtype=torch.float32, device=self.device
+                        )
+                        self.v_scales[idx] = torch.ones(
+                            (1, H_kv, self.max_seq_cap), dtype=torch.float32, device=self.device
+                        )
                 start_pos = max(0, int(seq_len) - int(L_kept))
                 end_pos = start_pos + int(L_kept)
-                self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_src)
-                self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_src)
+                if self.use_int8_kv:
+                    k_f = k_src.float()
+                    k_sc = (k_f.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
+                    k_q = torch.round(k_f / k_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+                    self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_q)
+                    self.k_scales[idx][:, :, start_pos:end_pos].copy_(k_sc)
+                    del k_f, k_sc, k_q
+
+                    v_f = v_src.float()
+                    v_sc = (v_f.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
+                    v_q = torch.round(v_f / v_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+                    self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_q)
+                    self.v_scales[idx][:, :, start_pos:end_pos].copy_(v_sc)
+                    del v_f, v_sc, v_q
+                else:
+                    self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_src)
+                    self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_src)
             elif hasattr(lyr, "linear_attn") and lyr.linear_attn is not None:
                 gdn_indices.append(idx)
 
@@ -960,6 +1332,8 @@ class CUDAGraphDecodeRunner:
                     past_len_gpu_i32=self._past_len_gpu,
                     scaling=float(sa.scaling),
                     sliding_window=0,
+                    k_scale=self.k_scales.get(layer_idx),
+                    v_scale=self.v_scales.get(layer_idx),
                 )
                 attn_raw = attn_raw.reshape(*in_shape, -1)
                 attn_out = sa.o_proj(attn_raw * torch.sigmoid(gate))
@@ -993,6 +1367,8 @@ class CUDAGraphDecodeRunner:
             past_len_gpu_i32=self._past_len_gpu,
             scaling=float(sa.scaling),
             sliding_window=sw,
+            k_scale=self.k_scales.get(layer_idx),
+            v_scale=self.v_scales.get(layer_idx),
         )
         attn_out = sa.o_proj(attn_raw.reshape(*in_shape, -1))
         attn_out = lyr.post_attention_layernorm(attn_out)
@@ -1110,11 +1486,17 @@ class CUDAGraphDecodeRunner:
         saved_past = int(self.cur_seq_len)
         safe_past = min(saved_past, max(0, self.max_seq_cap - M - 1))
         kv_snap: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        kv_scale_snap: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         for idx in self.k_bufs:
             kv_snap[idx] = (
                 self.k_bufs[idx][:, :, safe_past : safe_past + M, :].clone(),
                 self.v_bufs[idx][:, :, safe_past : safe_past + M, :].clone(),
             )
+            if idx in self.k_scales:
+                kv_scale_snap[idx] = (
+                    self.k_scales[idx][:, :, safe_past : safe_past + M].clone(),
+                    self.v_scales[idx][:, :, safe_past : safe_past + M].clone(),
+                )
         conv_snap = self.conv_slab.clone() if self.conv_slab is not None else None
         rec_snap = self.rec_slab.clone() if self.rec_slab is not None else None
 
@@ -1306,6 +1688,9 @@ class CUDAGraphDecodeRunner:
         for idx, (ks, vs) in kv_snap.items():
             self.k_bufs[idx][:, :, safe_past : safe_past + M, :].copy_(ks)
             self.v_bufs[idx][:, :, safe_past : safe_past + M, :].copy_(vs)
+        for idx, (ksc, vsc) in kv_scale_snap.items():
+            self.k_scales[idx][:, :, safe_past : safe_past + M].copy_(ksc)
+            self.v_scales[idx][:, :, safe_past : safe_past + M].copy_(vsc)
         if conv_snap is not None and self.conv_slab is not None:
             self.conv_slab.copy_(conv_snap)
         if rec_snap is not None and self.rec_slab is not None:

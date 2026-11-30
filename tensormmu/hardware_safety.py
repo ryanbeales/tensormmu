@@ -197,16 +197,26 @@ def _estimate_kv_and_gdn_from_config(cfg: Dict[str, Any]) -> Tuple[float, float]
     # Gemma 4 uses `global_head_dim` (e.g. 512) + `num_global_key_value_heads` on global attention layers
     glob_head_dim = int(tc.get("global_head_dim") or head_dim)
     glob_h_kv = int(tc.get("num_global_key_value_heads") or h_kv)
+    kv_dtype = os.environ.get("TMMU_KV_CACHE_DTYPE", "int8").strip().lower()
+    use_int8_kv = kv_dtype not in ("bf16", "bfloat16", "fp16", "float16")
+
+    def _per_layer_kv_bytes(hk: int, dh: int) -> int:
+        # INT8 KV stores 1 byte/elem + 4-byte FP32 scale per (head, token); BF16 stores 2 bytes/elem.
+        return 2 * hk * (dh + 4) if use_int8_kv else 2 * hk * dh * 2
+
     if isinstance(layer_types, list) and layer_types:
         kv_bytes_per_tok = 0
         non_shared = max(1, len(layer_types) - num_kv_shared)
         for lt in layer_types[:non_shared]:
-            if "full" in str(lt) or "global" in str(lt):
-                kv_bytes_per_tok += 2 * glob_h_kv * glob_head_dim * 2
+            lt_s = str(lt).lower()
+            if "linear" in lt_s:
+                continue
+            if "full" in lt_s or "global" in lt_s:
+                kv_bytes_per_tok += _per_layer_kv_bytes(glob_h_kv, glob_head_dim)
             else:
-                kv_bytes_per_tok += 2 * h_kv * head_dim * 2
+                kv_bytes_per_tok += _per_layer_kv_bytes(h_kv, head_dim)
     else:
-        kv_bytes_per_tok = n_attn_layers * 2 * h_kv * head_dim * 2
+        kv_bytes_per_tok = n_attn_layers * _per_layer_kv_bytes(h_kv, head_dim)
 
     kv_per_1k_mb = (kv_bytes_per_tok * 1024) / float(1024 ** 2)
 
