@@ -26,7 +26,11 @@ import sys
 from typing import List, Optional
 
 if os.name != "nt":
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if os.path.exists("/dev/dxg"):
+        # Avoid CUDA VMM `cuMemAddressReserve` (`dxgkio_reserve_gpu_va: Ioctl failed: -75`) under WSL2 `dxgkrnl`.
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:256")
+    else:
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from aiohttp import web
 
