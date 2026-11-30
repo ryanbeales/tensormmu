@@ -505,6 +505,7 @@ class GPUExpertTLBCache(nn.Module):
         self._expert_l2_home: List[int] = [-1] * self.num_experts
         self._l2_slot_to_expert: List[int] = []
         self._l2_hit_counts: List[int] = [0] * self.num_experts
+        self._freeze_l1_promotion: bool = False
         self.all_experts_mapped: bool = False
         self.layout_version: int = 0
 
@@ -528,6 +529,10 @@ class GPUExpertTLBCache(nn.Module):
         self.clear_cache()
         self.reset_telemetry()
         self.seed_default_experts()
+
+    def set_freeze_l1_promotion(self, freeze: bool) -> None:
+        """Freezes L2->L1 promotions and marks L3 demand misses immediately recyclable during one-shot side calls."""
+        self._freeze_l1_promotion = bool(freeze)
 
     @property
     def total_gpu_vram_bytes(self) -> int:
@@ -1060,6 +1065,7 @@ class GPUExpertTLBCache(nn.Module):
             and self.tlb_slots > 0
             and not self._l2_aliases_host_pages
             and self.l2_pinned_pages is not None
+            and not self._freeze_l1_promotion
         )
         l2_promotions_this_step = 0
         misses: List[int] = []
@@ -1098,7 +1104,7 @@ class GPUExpertTLBCache(nn.Module):
                 # Serve transient hits (1..3) directly over Zero-Copy PCIe (zero L1 churn, zero DMA wait);
                 # on sustained usage (`>= 4` verified hits), perform an Exclusive L1 <-> L2 Swap so `e`
                 # promotes into 1 TB/s L1 VRAM while the evicted L1 expert demotes into `e`'s vacated L2 slot!
-                if is_ver:
+                if is_ver and not self._freeze_l1_promotion:
                     self._l2_hit_counts[e] += 1
                 if (
                     is_ver
@@ -1201,11 +1207,19 @@ class GPUExpertTLBCache(nn.Module):
             self._slot_to_expert[victim] = e
             self._expert_to_slot[e] = victim
             self._cpu_slot_map[e] = victim
-            self._access_clock += 1
-            self._slot_last_used[victim] = self._access_clock
-            if e in verified_set:
-                self._slot_probationary[victim] = False
+            if self._freeze_l1_promotion:
+                # One-shot auxiliary call: keep L3 demand misses immediately recyclable without churning L1 working set.
+                self._slot_probationary[victim] = True
+                self._slot_last_used[victim] = 0
+            elif e in verified_set:
+                self._access_clock += 1
+                self._slot_last_used[victim] = self._access_clock
+                # 2-hit scan-resistant L1 admission: cold L3 demand misses enter as probationary (graduate to
+                # protected on their 2nd hit), while L2-swapped experts already earned >=4 verified hits.
+                self._slot_probationary[victim] = not is_exclusive_l2_swap
             else:
+                self._access_clock += 1
+                self._slot_last_used[victim] = self._access_clock
                 self._slot_probationary[victim] = True
                 self._step_spec_touched.append((victim, min_draft_tok[e], True, 0))
             if victim >= self._num_valid:

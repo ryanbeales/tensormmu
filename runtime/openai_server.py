@@ -23,7 +23,9 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
+import heapq
 import json
 import os
 import threading
@@ -512,10 +514,14 @@ class TensorMMUEngine:
             len(self._prefix_cache_lru) > 1
             and sum(e.nbytes for e in self._prefix_cache_lru) > _PREFIX_CACHE_MAX_CPU_BYTES
         ):
-            evict_idx = next(
-                (i for i, e in enumerate(self._prefix_cache_lru[:-1]) if not e.pinned_system),
-                0,
-            )
+            # Cost-aware eviction: protect `pinned_system` entries and evict the smallest non-pinned entry
+            # (lowest recompute cost, oldest on tie) so a short side call never evicts a 20K+ active session.
+            non_pinned = [
+                (len(e.token_ids), i)
+                for i, e in enumerate(self._prefix_cache_lru[:-1])
+                if not e.pinned_system
+            ]
+            evict_idx = min(non_pinned)[1] if non_pinned else 0
             self._prefix_cache_lru.pop(evict_idx)
 
     def _unload_current(self) -> None:
@@ -918,6 +924,8 @@ class TensorMMUEngine:
         thinking_token_budget: Optional[int] = None,
         tools_active: bool = False,
         shared_prefix_len: Optional[int] = None,
+        admit_prefix_cache: bool = True,
+        freeze_l1_promotion: bool = False,
         on_step_tokens: Optional[Callable[[List[int]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[SpeculativeDecodeStats, str]:
@@ -981,6 +989,11 @@ class TensorMMUEngine:
 
         prompt_list = prompt_ids[0].tolist()
         prefix_reused_tokens = 0
+
+        if freeze_l1_promotion:
+            for mlp in self.paged_layers.values():
+                if hasattr(mlp.tlb_cache, "set_freeze_l1_promotion"):
+                    mlp.tlb_cache.set_freeze_l1_promotion(True)
 
         try:
             t_start = time.perf_counter()
@@ -1142,7 +1155,12 @@ class TensorMMUEngine:
             c_ema = ctx_tail.mean(dim=1, keepdim=True).clone()
 
             # Save pinned system+tools prefix checkpoint AND session-tip checkpoint into CPU RAM LRU (`0` GPU VRAM!)
-            if base_trunk is not None and pkv is not None and int(prompt_ids.shape[1]) >= _PREFIX_CACHE_MIN_TOKENS:
+            if (
+                admit_prefix_cache
+                and base_trunk is not None
+                and pkv is not None
+                and int(prompt_ids.shape[1]) >= _PREFIX_CACHE_MIN_TOKENS
+            ):
                 cpu_dev = torch.device("cpu")
                 if block_ckpt_pos >= _PREFIX_CACHE_MIN_TOKENS and block_pkv_cpu is not None and block_h_tail_cpu is not None:
                     b_mtp = self.native_mtp.snapshot_kv_cpu(block_ckpt_pos - 1) if mtp_active and self.native_mtp is not None else None
@@ -1568,6 +1586,10 @@ class TensorMMUEngine:
                 torch.cuda.empty_cache()
             raise
         finally:
+            if freeze_l1_promotion:
+                for mlp in self.paged_layers.values():
+                    if hasattr(mlp.tlb_cache, "set_freeze_l1_promotion"):
+                        mlp.tlb_cache.set_freeze_l1_promotion(False)
             hook.close()
 
         tot_pcie_bytes = 0.0
@@ -1883,12 +1905,54 @@ def _format_sse_event(event_name: str, payload: Dict[str, Any]) -> bytes:
     return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
 
+class _PriorityAsyncLock:
+    """Two-lane asyncio GPU lock (`priority=0` interactive/streaming/tools, `priority=1` background one-shots).
+    Waiters acquire in `(priority, fifo_seq)` order so interactive turns jump ahead of queued background
+    auxiliary calls (`title_generation`, `compression`, `session_search`) on single-GPU deployments.
+    """
+
+    def __init__(self) -> None:
+        self._locked: bool = False
+        self._seq: int = 0
+        self._waiters: List[Tuple[int, int, asyncio.Future[None]]] = []
+
+    @contextlib.asynccontextmanager
+    async def acquire(self, priority: int = 0):
+        if not self._locked and not self._waiters:
+            self._locked = True
+        else:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[None] = loop.create_future()
+            self._seq += 1
+            heapq.heappush(self._waiters, (int(priority), self._seq, fut))
+            try:
+                await fut
+            except BaseException:
+                if not fut.done():
+                    fut.cancel()
+                else:
+                    self._release()
+                raise
+        try:
+            yield
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if not fut.done():
+                fut.set_result(None)
+                return
+        self._locked = False
+
+
 def create_openai_web_app(
     engine: TensorMMUEngine,
     api_key: Optional[str] = None,
     fail_livez_on_error: bool = False,
 ) -> web.Application:
-    gpu_lock = asyncio.Lock()
+    gpu_lock = _PriorityAsyncLock()
     auth_protected_prefixes = ("/v1/", "/chat/", "/completions", "/messages", "/models")
 
     @web.middleware
@@ -2068,7 +2132,7 @@ def create_openai_web_app(
 
     async def handle_nvm_config(request: web.Request) -> web.Response:
         body = await request.json()
-        async with gpu_lock:
+        async with gpu_lock.acquire(priority=0):
             loop = asyncio.get_running_loop()
             if "nvm_dir" in body and body["nvm_dir"]:
                 st = await loop.run_in_executor(
@@ -2147,9 +2211,10 @@ def create_openai_web_app(
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
+        req_priority = 1 if (not allowed_tool_names and not stream and len(messages) <= 2) else 0
 
         if not stream:
-            async with gpu_lock:
+            async with gpu_lock.acquire(priority=req_priority):
                 if not engine.is_ready:
                     return _not_ready_response(anthropic_format=False)
                 model_id = await _maybe_swap_model_locked(req_model)
@@ -2157,6 +2222,7 @@ def create_openai_web_app(
                     messages, tools=raw_tools, tool_choice=tool_choice, enable_thinking=enable_thinking
                 )
                 prompt_tok_cnt = int(prompt_ids.shape[-1])
+                is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (prompt_tok_cnt < 4096)
                 loop = asyncio.get_running_loop()
                 stats, finish_reason = await loop.run_in_executor(
                     None,
@@ -2172,6 +2238,8 @@ def create_openai_web_app(
                         enable_thinking=enable_thinking,
                         thinking_token_budget=thinking_budget,
                         tools_active=tools_active,
+                        admit_prefix_cache=not is_oneshot_aux,
+                        freeze_l1_promotion=is_oneshot_aux,
                     ),
                 )
 
@@ -2235,12 +2303,13 @@ def create_openai_web_app(
         )
         await resp.prepare(request)
 
-        async with gpu_lock:
+        async with gpu_lock.acquire(priority=req_priority):
             model_id = await _maybe_swap_model_locked(req_model)
             prompt_ids, tools_active = engine.format_chat_prompt_ids(
                 messages, tools=raw_tools, tool_choice=tool_choice, enable_thinking=enable_thinking
             )
             prompt_tok_cnt = int(prompt_ids.shape[-1])
+            is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (prompt_tok_cnt < 4096)
 
             init_chunk = {
                 "id": req_id,
@@ -2284,6 +2353,8 @@ def create_openai_web_app(
                         enable_thinking=enable_thinking,
                         thinking_token_budget=thinking_budget,
                         tools_active=tools_active,
+                        admit_prefix_cache=not is_oneshot_aux,
+                        freeze_l1_promotion=is_oneshot_aux,
                         on_step_tokens=_push_cb,
                         cancel_event=cancel_ev,
                     )
@@ -2430,7 +2501,7 @@ def create_openai_web_app(
         anth_msgs = body.get("messages") or []
         canon_msgs = anthropic_messages_to_openai(body.get("system"), anth_msgs)
         enable_thinking, _ = _resolve_thinking_options(body, engine.default_thinking_budget)
-        async with gpu_lock:
+        async with gpu_lock.acquire(priority=0):
             if not engine.is_ready:
                 return _not_ready_response(anthropic_format=True)
             prompt_ids, _ = engine.format_chat_prompt_ids(
@@ -2467,9 +2538,10 @@ def create_openai_web_app(
 
         canon_msgs = anthropic_messages_to_openai(body.get("system"), anth_msgs)
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        req_priority = 1 if (not allowed_tool_names and not stream and len(canon_msgs) <= 2) else 0
 
         if not stream:
-            async with gpu_lock:
+            async with gpu_lock.acquire(priority=req_priority):
                 if not engine.is_ready:
                     return _not_ready_response(anthropic_format=True)
                 model_id = await _maybe_swap_model_locked(req_model)
@@ -2477,6 +2549,7 @@ def create_openai_web_app(
                     canon_msgs, tools=raw_tools, tool_choice=tool_choice, enable_thinking=enable_thinking
                 )
                 in_toks = int(prompt_ids.shape[-1])
+                is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (in_toks < 4096)
                 loop = asyncio.get_running_loop()
                 stats, finish_reason = await loop.run_in_executor(
                     None,
@@ -2490,6 +2563,8 @@ def create_openai_web_app(
                         enable_thinking=enable_thinking,
                         thinking_token_budget=thinking_budget,
                         tools_active=tools_active,
+                        admit_prefix_cache=not is_oneshot_aux,
+                        freeze_l1_promotion=is_oneshot_aux,
                     ),
                 )
 
@@ -2549,12 +2624,13 @@ def create_openai_web_app(
         )
         await resp.prepare(request)
 
-        async with gpu_lock:
+        async with gpu_lock.acquire(priority=req_priority):
             model_id = await _maybe_swap_model_locked(req_model)
             prompt_ids, tools_active = engine.format_chat_prompt_ids(
                 canon_msgs, tools=raw_tools, tool_choice=tool_choice, enable_thinking=enable_thinking
             )
             in_toks = int(prompt_ids.shape[-1])
+            is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (in_toks < 4096)
             eff_model_name = req_model or model_id
 
             await resp.write(
@@ -2611,6 +2687,8 @@ def create_openai_web_app(
                         enable_thinking=enable_thinking,
                         thinking_token_budget=thinking_budget,
                         tools_active=tools_active,
+                        admit_prefix_cache=not is_oneshot_aux,
+                        freeze_l1_promotion=is_oneshot_aux,
                         on_step_tokens=_push_cb,
                         cancel_event=cancel_ev,
                     )
@@ -2900,7 +2978,7 @@ def create_openai_web_app(
         created = int(time.time())
 
         if not stream:
-            async with gpu_lock:
+            async with gpu_lock.acquire(priority=1):
                 if not engine.is_ready:
                     return _not_ready_response(anthropic_format=False)
                 model_id = await _maybe_swap_model_locked(req_model)
@@ -2919,6 +2997,8 @@ def create_openai_web_app(
                         stop_strings=stop_strings,
                         seed=seed,
                         shared_prefix_len=0,
+                        admit_prefix_cache=False,
+                        freeze_l1_promotion=(prompt_tok_cnt < 4096),
                     ),
                 )
             text_out, _ = _trim_at_stop_strings(
@@ -2961,7 +3041,7 @@ def create_openai_web_app(
         )
         await resp.prepare(request)
 
-        async with gpu_lock:
+        async with gpu_lock.acquire(priority=0):
             model_id = await _maybe_swap_model_locked(req_model)
             prompt_ids = engine.tokenizer(prompt_str, return_tensors="pt").input_ids.to(engine.device)
             loop = asyncio.get_running_loop()
