@@ -528,6 +528,17 @@ def assess_compile_fit(
     est_dl_gb = (total_params * 2) / float(1024 ** 3) + ngram_ple_disk_gb
     est_cart_gb = est_cart_gb + ngram_ple_disk_gb
     is_local_src = os.path.isdir(model_id_or_path)
+    if not is_local_src:
+        # Also detect an already-completed local HF snapshot in HF_HUB_CACHE so restarts don't double-count download disk!
+        try:
+            from huggingface_hub import snapshot_download
+            from decompiler.nvm_serializer import _is_complete_hf_snapshot
+
+            cached_snap = snapshot_download(repo_id=model_id_or_path, local_files_only=True)
+            if cached_snap and _is_complete_hf_snapshot(cached_snap):
+                is_local_src = True
+        except Exception:
+            pass
     needed_disk_gb = est_cart_gb + (0.0 if is_local_src else est_dl_gb) + 5.0
 
     if hw.free_disk_gb > 0 and hw.free_disk_gb < needed_disk_gb:

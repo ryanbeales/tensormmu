@@ -408,8 +408,23 @@ def _create_empty_skeleton(
     except Exception:
         config = AutoConfig.from_pretrained(config_dir)
 
-    with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+    archs = getattr(config, "architectures", None) or []
+    is_cond_gen = any("ForConditionalGeneration" in str(a) for a in archs)
+
+    model = None
+    if is_cond_gen:
+        try:
+            from transformers import AutoModelForImageTextToText
+
+            if type(config) in getattr(AutoModelForImageTextToText, "_model_mapping", {}):
+                with init_empty_weights(include_buffers=False):
+                    model = AutoModelForImageTextToText.from_config(config, dtype=dtype)
+        except Exception:
+            model = None
+
+    if model is None:
+        with init_empty_weights(include_buffers=False):
+            model = AutoModelForCausalLM.from_config(config, dtype=dtype)
 
     stripped = _strip_unused_multimodal_towers(model) if skip_multimodal else []
     return model, stripped
