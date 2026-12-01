@@ -1593,7 +1593,8 @@ class CUDAGraphDecodeRunner:
         # Precompute Layer-1 NVMe-mmap N-gram PLE lookup on CPU (`~0.03 ms`) before CUDA Graph replay!
         if self.arch_kind == "qwen4_exp" and self.ple_layer_idx is not None and plan.ple_embed_gpu is not None:
             ple_emb_mod = self.layers[self.ple_layer_idx].ple.ple_embedding
-            hist = self.ple_token_history
+            ids_dev = ple_emb_mod.layer_multipliers.device
+            hist = self.ple_token_history.to(ids_dev) if self.ple_token_history is not None else None
 
             class _ReadOnlyPleHistCache:
                 def get_conv_state(self_c, _l_idx: int, state_idx: int = 2):
@@ -1602,10 +1603,8 @@ class CUDAGraphDecodeRunner:
                 def update_conv_state(self_c, x, _l_idx: int, state_idx: int = 2, conv_kernel_size: int = 2):
                     return x
 
-            ids_cpu = torch.tensor([self._last_step_tokens], dtype=torch.long, device="cpu")
-            # Ensure `ple_embedding` runs on CPU (matching `MmapNGramEmbedding`) then copies tiny `[1, M, D]` to GPU
-            ids_dev = ple_emb_mod.layer_multipliers.device
-            emb_out = ple_emb_mod(ids_cpu.to(ids_dev), _ReadOnlyPleHistCache())
+            ids_t = torch.tensor([self._last_step_tokens], dtype=torch.long, device=ids_dev)
+            emb_out = ple_emb_mod(ids_t, _ReadOnlyPleHistCache())
             plan.ple_embed_gpu.copy_(emb_out.to(device=self.device, dtype=torch.bfloat16), non_blocking=True)
             self._active_ple_embed_gpu = plan.ple_embed_gpu
 
