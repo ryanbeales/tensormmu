@@ -1147,49 +1147,86 @@ class TensorMMUEngine:
                 block_h_tail_cpu: Optional[torch.Tensor] = None
 
                 rolling_tail: Optional[torch.Tensor] = h_prev_tail_gpu
+                # For Qwen4Exp MTP, capture 4-stream pre-mixer hidden states (`[1, T, hc*D]`) via a lightweight pre-hook!
+                mtp_is_q4 = bool(mtp_active and self.native_mtp is not None and getattr(self.native_mtp, "is_qwen4_exp", False))
+                rolling_mtp_tail: Optional[torch.Tensor] = None
+                _q4_mixer_cap: List[Optional[torch.Tensor]] = [None]
+                _q4_mixer_hook: Any = None
+                if mtp_is_q4:
+                    lm_inner = getattr(base_trunk, "language_model", base_trunk)
+                    hc_mixer_mod = getattr(lm_inner, "hyper_connection_mixer", None)
+                    if hc_mixer_mod is not None:
+                        def _cap_pre_mixer(_m: Any, args: Tuple[Any, ...]) -> None:
+                            if args and isinstance(args[0], torch.Tensor):
+                                _q4_mixer_cap[0] = args[0].detach()
+                        _q4_mixer_hook = hc_mixer_mod.register_forward_pre_hook(_cap_pre_mixer)
+
                 use_unpadded_causal = int(prompt_ids.shape[0]) == 1
                 p_start = start_offset
-                while p_start < seq_len_p:
-                    if cancel_event is not None and cancel_event.is_set():
-                        prefill_cancelled = True
-                        break
-                    p_end = min(seq_len_p, p_start + prefill_chunk)
-                    if block_ckpt_pos > p_start and block_ckpt_pos < p_end:
-                        p_end = block_ckpt_pos
-                    c_out = base_trunk(
-                        input_ids=prompt_ids[:, p_start:p_end],
-                        attention_mask=None if use_unpadded_causal else p_mask[:, :p_end],
-                        past_key_values=pkv,
-                        use_cache=True,
-                    )
-                    pkv = c_out.past_key_values
-                    c_h = c_out.last_hidden_state
-                    del c_out
-
-                    if mtp_active:
-                        assert self.native_mtp is not None
-                        prev_last_1 = rolling_tail[:, -1:, :] if rolling_tail is not None else None
-                        self.native_mtp.append_streaming_prefill_chunk(
-                            full_input_ids=prompt_ids,
-                            h_prev_last_gpu=prev_last_1,
-                            h_chunk_gpu=c_h,
-                            p_start=p_start,
-                            p_end=p_end,
+                try:
+                    while p_start < seq_len_p:
+                        if cancel_event is not None and cancel_event.is_set():
+                            prefill_cancelled = True
+                            break
+                        p_end = min(seq_len_p, p_start + prefill_chunk)
+                        if block_ckpt_pos > p_start and block_ckpt_pos < p_end:
+                            p_end = block_ckpt_pos
+                        _q4_mixer_cap[0] = None
+                        c_out = base_trunk(
+                            input_ids=prompt_ids[:, p_start:p_end],
+                            attention_mask=None if use_unpadded_causal else p_mask[:, :p_end],
+                            past_key_values=pkv,
+                            use_cache=True,
                         )
+                        pkv = c_out.past_key_values
+                        c_h = c_out.last_hidden_state
+                        del c_out
 
-                    if rolling_tail is None or int(c_h.shape[1]) >= 8:
-                        rolling_tail = c_h[:, -min(8, int(c_h.shape[1])) :, :].clone()
-                    else:
-                        cat_t = torch.cat([rolling_tail, c_h], dim=1)
-                        rolling_tail = cat_t[:, -min(8, int(cat_t.shape[1])) :, :].clone()
-                        del cat_t
-                    del c_h
+                        c_h_mtp = _q4_mixer_cap[0] if (mtp_is_q4 and _q4_mixer_cap[0] is not None) else c_h
+                        _q4_mixer_cap[0] = None
 
-                    if block_ckpt_pos > 0 and p_end == block_ckpt_pos and pkv is not None and rolling_tail is not None:
-                        block_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
-                        block_h_tail_cpu = rolling_tail.detach().to(device=cpu_dev, copy=True)
+                        if mtp_active:
+                            assert self.native_mtp is not None
+                            if mtp_is_q4:
+                                prev_last_1 = (
+                                    rolling_mtp_tail[:, -1:, :]
+                                    if rolling_mtp_tail is not None
+                                    else (c_h_mtp[:, :1, :] if p_start > 0 else None)
+                                )
+                                self.native_mtp.append_streaming_prefill_chunk(
+                                    full_input_ids=prompt_ids,
+                                    h_prev_last_gpu=prev_last_1,
+                                    h_chunk_gpu=c_h_mtp,
+                                    p_start=p_start,
+                                    p_end=p_end,
+                                )
+                                rolling_mtp_tail = c_h_mtp[:, -1:, :].clone()
+                            else:
+                                prev_last_1 = rolling_tail[:, -1:, :] if rolling_tail is not None else None
+                                self.native_mtp.append_streaming_prefill_chunk(
+                                    full_input_ids=prompt_ids,
+                                    h_prev_last_gpu=prev_last_1,
+                                    h_chunk_gpu=c_h,
+                                    p_start=p_start,
+                                    p_end=p_end,
+                                )
 
-                    p_start = p_end
+                        if rolling_tail is None or int(c_h.shape[1]) >= 8:
+                            rolling_tail = c_h[:, -min(8, int(c_h.shape[1])) :, :].clone()
+                        else:
+                            cat_t = torch.cat([rolling_tail, c_h], dim=1)
+                            rolling_tail = cat_t[:, -min(8, int(cat_t.shape[1])) :, :].clone()
+                            del cat_t
+                        del c_h, c_h_mtp
+
+                        if block_ckpt_pos > 0 and p_end == block_ckpt_pos and pkv is not None and rolling_tail is not None:
+                            block_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
+                            block_h_tail_cpu = rolling_tail.detach().to(device=cpu_dev, copy=True)
+
+                        p_start = p_end
+                finally:
+                    if _q4_mixer_hook is not None:
+                        _q4_mixer_hook.remove()
 
                 if prefill_cancelled:
                     del rolling_tail, pkv
@@ -1205,7 +1242,11 @@ class TensorMMUEngine:
                 assert rolling_tail is not None
                 ctx_tail = rolling_tail
                 last_logits = lm_head_mod(ctx_tail[:, -1:, :])[0, -1]
-                h_verified = ctx_tail[:, -1:, :].clone()
+                h_verified = (
+                    rolling_mtp_tail[:, -1:, :].clone()
+                    if (mtp_is_q4 and rolling_mtp_tail is not None)
+                    else ctx_tail[:, -1:, :].clone()
+                )
             else:
                 hit_entry = None
                 start_offset = 0

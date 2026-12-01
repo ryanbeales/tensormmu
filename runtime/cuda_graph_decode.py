@@ -856,6 +856,7 @@ class _CapturedGraphPlan:
         self.pos_ids_gpu: Optional[torch.Tensor] = None
         self.ple_embed_gpu: Optional[torch.Tensor] = None
         self.last_hidden_gpu: Optional[torch.Tensor] = None
+        self.last_pre_mixer_gpu: Optional[torch.Tensor] = None
         self.logits_gpu: Optional[torch.Tensor] = None
         self.pred_ids_gpu: Optional[torch.Tensor] = None
         self.pred_ids_pinned_cpu: Optional[torch.Tensor] = None
@@ -1564,6 +1565,8 @@ class CUDAGraphDecodeRunner:
         assert plan.pred_ids_pinned_cpu is not None
 
         if self.arch_kind == "qwen4_exp":
+            if plan.last_pre_mixer_gpu is not None:
+                plan.last_pre_mixer_gpu.copy_(hidden_states)
             normed_h = self.text_model.hyper_connection_mixer(hidden_states)
         else:
             normed_h = self.text_model.norm(hidden_states)
@@ -1623,6 +1626,8 @@ class CUDAGraphDecodeRunner:
             plan.ple_embed_gpu = torch.zeros((1, M, ple_dim), dtype=torch.bfloat16, device=self.device)
             self._active_ple_embed_gpu = plan.ple_embed_gpu
         plan.last_hidden_gpu = torch.zeros((1, M, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+        if self.arch_kind == "qwen4_exp":
+            plan.last_pre_mixer_gpu = torch.zeros((1, M, self.stream_hidden_size), dtype=torch.bfloat16, device=self.device)
         plan.pred_ids_gpu = torch.zeros((M,), dtype=torch.long, device=self.device)
         plan.pred_ids_pinned_cpu = torch.zeros((M,), dtype=torch.long, device="cpu").pin_memory()
 
@@ -1937,7 +1942,8 @@ class CUDAGraphDecodeRunner:
             self._done_event.record(comp_stream)
             self._done_event.synchronize()
             preds = plan.pred_ids_pinned_cpu.tolist()
-            return preds, plan.last_hidden_gpu, (plan.logits_gpu if return_logits else None)
+            h_ret = plan.last_pre_mixer_gpu if (self.arch_kind == "qwen4_exp" and plan.last_pre_mixer_gpu is not None) else plan.last_hidden_gpu
+            return preds, h_ret, (plan.logits_gpu if return_logits else None)
 
         # Piecewise Layer-Fused Graph Execution (`SharedMLP_r` GPU overlapped with CPU TLB + 22.9 GB/s DMA!)
         assert plan.entry_graph is not None
@@ -1986,7 +1992,8 @@ class CUDAGraphDecodeRunner:
         self._done_event.record(comp_stream)
         self._done_event.synchronize()
         preds = plan.pred_ids_pinned_cpu.tolist()
-        return preds, plan.last_hidden_gpu, (plan.logits_gpu if return_logits else None)
+        h_ret = plan.last_pre_mixer_gpu if (self.arch_kind == "qwen4_exp" and plan.last_pre_mixer_gpu is not None) else plan.last_hidden_gpu
+        return preds, h_ret, (plan.logits_gpu if return_logits else None)
 
     @torch.no_grad()
     def finalize_step(self, total_step_tokens: int, valid_kv_added: int) -> None:

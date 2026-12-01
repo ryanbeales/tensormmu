@@ -69,20 +69,32 @@ def _repeat_kv_static(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 class _MTPRMSNorm(nn.Module):
-    """Exact RMSNorm supporting both Qwen3-Next `(1 + weight)` offset and standard DeepSeek `weight`."""
+    """Exact RMSNorm supporting both Qwen3-Next/Qwen4Exp `(1 + weight)` offset (with optional `group_size`) and DeepSeek `weight`."""
 
-    def __init__(self, dim: int, eps: float = 1e-6, unit_offset: bool = True) -> None:
+    def __init__(
+        self,
+        dim: int,
+        eps: float = 1e-6,
+        unit_offset: bool = True,
+        group_size: Optional[int] = None,
+    ) -> None:
         super().__init__()
         self.eps = float(eps)
         self.unit_offset = bool(unit_offset)
+        self.group_size = int(group_size) if group_size is not None else None
         self.weight = nn.Parameter(torch.zeros(dim) if unit_offset else torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dt = x.dtype
         xf = x.float()
-        inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        if self.group_size is not None:
+            xf = xf.reshape(*xf.shape[:-1], -1, self.group_size)
+            xf = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            xf = xf.flatten(-2)
+        else:
+            xf = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         w = (1.0 + self.weight.float()) if self.unit_offset else self.weight.float()
-        return (xf * inv_rms * w).to(orig_dt)
+        return (xf * w).to(orig_dt)
 
 
 def _norm_weight_to_f32_scale(norm_mod: nn.Module) -> torch.Tensor:
@@ -109,22 +121,40 @@ class NativeMTPModule(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         moe_experts: Optional[SparseMoETLBExperts] = None,
         arch_kind: str = "qwen3_next",
+        hc_count: int = 1,
+        hyper_connection_mixer: Optional[nn.Module] = None,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.num_q_heads = int(num_q_heads)
         self.num_kv_heads = int(num_kv_heads)
         self.head_dim = int(head_dim)
-        self.arch_kind = arch_kind
+        self.arch_kind = str(arch_kind)
+        self.is_qwen4_exp = "qwen4_exp" in self.arch_kind.lower()
+        self.hc_count = int(hc_count) if self.is_qwen4_exp else 1
+        self.input_hidden_dim = self.d_model * self.hc_count
         self.device = device
         self.dtype = dtype
 
         self.pre_fc_norm_embedding = _MTPRMSNorm(d_model, eps=eps, unit_offset=unit_offset_norm).to(device=device, dtype=dtype)
-        self.pre_fc_norm_hidden = _MTPRMSNorm(d_model, eps=eps, unit_offset=unit_offset_norm).to(device=device, dtype=dtype)
-        # Keep `fc` strictly unquantized BF16 (per Qwen3-Next / DeepSeek-V3 MTP best practices!)
-        self.fc = nn.Linear(2 * d_model, d_model, bias=False, device=device, dtype=dtype)
+        if self.is_qwen4_exp:
+            self.pre_fc_norm_hidden = _MTPRMSNorm(
+                self.input_hidden_dim, eps=eps, unit_offset=unit_offset_norm, group_size=d_model
+            ).to(device=device, dtype=dtype)
+            self.fc_embedding = nn.Linear(d_model, d_model, bias=False, device=device, dtype=dtype)
+            self.fc_hidden = nn.Linear(d_model, d_model, bias=False, device=device, dtype=dtype)
+            self.fc = None
+            self.hyper_connection_mixer = hyper_connection_mixer
+            self.norm = None
+        else:
+            self.pre_fc_norm_hidden = _MTPRMSNorm(d_model, eps=eps, unit_offset=unit_offset_norm).to(device=device, dtype=dtype)
+            # Keep `fc` strictly unquantized BF16 (per Qwen3-Next / DeepSeek-V3 MTP best practices!)
+            self.fc = nn.Linear(2 * d_model, d_model, bias=False, device=device, dtype=dtype)
+            self.fc_embedding = None
+            self.fc_hidden = None
+            self.hyper_connection_mixer = None
+            self.norm = _MTPRMSNorm(d_model, eps=eps, unit_offset=unit_offset_norm).to(device=device, dtype=dtype)
         self.layer = decoder_layer
-        self.norm = _MTPRMSNorm(d_model, eps=eps, unit_offset=unit_offset_norm).to(device=device, dtype=dtype)
 
         # Non-registered references to main model components (avoids duplicate state_dict / VRAM!)
         self._refs: Dict[str, Any] = {
@@ -216,21 +246,45 @@ class NativeMTPModule(nn.Module):
         self.v_buf = new_v
         self.max_seq_cap = req
 
+    def _fuse_mtp_input(self, emb: torch.Tensor, prev_hidden: torch.Tensor) -> torch.Tensor:
+        e_norm = self.pre_fc_norm_embedding(emb)
+        h_norm = self.pre_fc_norm_hidden(prev_hidden)
+        if self.is_qwen4_exp:
+            assert self.fc_embedding is not None and self.fc_hidden is not None
+            e_proj = self.fc_embedding(e_norm).unsqueeze(-2)  # [B, T, 1, D]
+            h_proj = self.fc_hidden(h_norm.unflatten(-1, (self.hc_count, self.d_model)))  # [B, T, hc, D]
+            return (h_proj + e_proj).flatten(-2)  # [B, T, hc * D]
+        assert self.fc is not None
+        return self.fc(torch.cat([e_norm, h_norm], dim=-1))
+
+    def _compute_rotary_cos_sin(self, v_states: torch.Tensor, pos_ids: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        rot = self._get_rotary_emb()
+        if rot is None:
+            return None
+        if self.is_qwen4_exp:
+            pos_3d = pos_ids.unsqueeze(0).expand(3, -1, -1)
+            return rot(v_states, pos_3d)
+        return rot(v_states, pos_ids)
+
     def _forward_layer_single_token(
         self,
-        x_in: torch.Tensor,  # [1, 1, D]
+        x_in: torch.Tensor,  # [1, 1, D] or [1, 1, hc * D]
         pos_ids: torch.Tensor,  # [1, 1]
         past_len_gpu: torch.Tensor,  # [1] int32
     ) -> torch.Tensor:
         """Executes MTP's 1 full-attention + MoE/MLP layer on static KV buffers (100% CUDA Graph safe)."""
         assert self.k_buf is not None and self.v_buf is not None
         lyr = self.layer
-        residual = x_in
-        normed = lyr.input_layernorm(x_in)
+        if self.is_qwen4_exp:
+            normed, hyper_in_attn, inj_w_attn = lyr.attn_hyper_connection(x_in)
+            residual = None
+        else:
+            residual = x_in
+            normed = lyr.input_layernorm(x_in)
 
         sa = lyr.self_attn
         B, T, _ = normed.shape
-        # Handle Qwen3-Next gated attention (`q_proj` outputs 2x for query + sigmoid gate) vs standard GQA
+        # Handle Qwen3-Next/Qwen4Exp gated attention (`q_proj` outputs 2x for query + sigmoid gate) vs standard GQA
         q_raw = sa.q_proj(normed)
         k_proj = sa.k_proj(normed)
         v_proj = sa.v_proj(normed)
@@ -255,9 +309,9 @@ class NativeMTPModule(nn.Module):
         k_states = k_states.transpose(1, 2)  # [1, H_kv, 1, D_h]
         v_states = v_states.transpose(1, 2)
 
-        rot = self._get_rotary_emb()
-        if rot is not None:
-            cos, sin = rot(v_states, pos_ids)
+        cs = self._compute_rotary_cos_sin(v_states, pos_ids)
+        if cs is not None:
+            cos, sin = cs
             q_states, k_states = _apply_rotary_pos_emb_static(q_states, k_states, cos, sin)
 
         # Write K, V into static KV slot `past_len_gpu` and run masked SDPA (100% CUDA Graph safe!)
@@ -277,6 +331,15 @@ class NativeMTPModule(nn.Module):
             attn_out = attn_out * torch.sigmoid(q_gate)
         attn_out = sa.o_proj(attn_out)
 
+        if self.is_qwen4_exp:
+            hidden = hyper_in_attn + (attn_out.unsqueeze(-2) * inj_w_attn.unsqueeze(-1)).flatten(-2)
+            mlp_in, hyper_in_mlp, inj_w_mlp = lyr.mlp_hyper_connection(hidden)
+            mlp_out = lyr.mlp(mlp_in)
+            if isinstance(mlp_out, tuple):
+                mlp_out = mlp_out[0]
+            return hyper_in_mlp + (mlp_out.unsqueeze(-2) * inj_w_mlp.unsqueeze(-1)).flatten(-2)
+
+        assert residual is not None
         hidden = residual + attn_out
         residual = hidden
         mlp_in = lyr.post_attention_layernorm(hidden)
@@ -288,22 +351,28 @@ class NativeMTPModule(nn.Module):
     def _forward_step_body(
         self,
         tok_id: torch.Tensor,  # [1, 1] int64
-        prev_hidden: torch.Tensor,  # [1, 1, D] bf16
+        prev_hidden: torch.Tensor,  # [1, 1, input_hidden_dim] bf16
         pos_id: torch.Tensor,  # [1, 1] int64
         past_len_gpu: torch.Tensor,  # [1] int32
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Single MTP draft step: `(tok_id, prev_hidden) -> (next_hidden, pred_tok_id, pred_conf)`."""
         emb = self._get_embed_tokens()(tok_id)
-        e_norm = self.pre_fc_norm_embedding(emb)
-        h_norm = self.pre_fc_norm_hidden(prev_hidden)
-        fused = self.fc(torch.cat([e_norm, h_norm], dim=-1))
+        fused = self._fuse_mtp_input(emb, prev_hidden)
         out_h = self._forward_layer_single_token(fused, pos_id, past_len_gpu)
-        normed_h = self.norm(out_h)
-        logits = self._get_lm_head()(normed_h).float().squeeze(0).squeeze(0)  # [V]
+        if self.is_qwen4_exp:
+            assert self.hyper_connection_mixer is not None
+            mixed_h = self.hyper_connection_mixer(out_h)
+            logits = self._get_lm_head()(mixed_h).float().squeeze(0).squeeze(0)  # [V]
+            next_h_state = out_h  # 4-stream [1, 1, hc * D] feeds next draft step!
+        else:
+            assert self.norm is not None
+            normed_h = self.norm(out_h)
+            logits = self._get_lm_head()(normed_h).float().squeeze(0).squeeze(0)  # [V]
+            next_h_state = normed_h
         max_logit, pred_tok = logits.max(dim=-1)
         # Exact top-1 softmax probability without materializing a full float32 softmax tensor
         conf = torch.exp(max_logit - torch.logsumexp(logits, dim=-1))
-        return normed_h, pred_tok.to(torch.int64), conf.to(torch.float32)
+        return next_h_state, pred_tok.to(torch.int64), conf.to(torch.float32)
 
     @torch.no_grad()
     def prefill_from_hidden(
@@ -331,17 +400,18 @@ class NativeMTPModule(nn.Module):
             c_len = end - start
             emb_shift = embed_fn(input_ids[:, start + 1 : end + 1])
             h_shift = hidden_states[:, start:end, :]
-            fused = self.fc(torch.cat([self.pre_fc_norm_embedding(emb_shift), self.pre_fc_norm_hidden(h_shift)], dim=-1))
-            normed = lyr.input_layernorm(fused)
+            fused = self._fuse_mtp_input(emb_shift, h_shift)
+            normed = lyr.attn_hyper_connection(fused)[0] if self.is_qwen4_exp else lyr.input_layernorm(fused)
             k_states = sa.k_proj(normed).view(1, c_len, self.num_kv_heads, self.head_dim)
             v_states = sa.v_proj(normed).view(1, c_len, self.num_kv_heads, self.head_dim)
             if hasattr(sa, "k_norm") and sa.k_norm is not None:
                 k_states = sa.k_norm(k_states)
             k_states = k_states.transpose(1, 2)
             v_states = v_states.transpose(1, 2)
-            if rot is not None:
-                pos_ids = torch.arange(start, end, device=self.device, dtype=torch.long).unsqueeze(0)
-                cos, sin = rot(v_states, pos_ids)
+            pos_ids = torch.arange(start, end, device=self.device, dtype=torch.long).unsqueeze(0)
+            cs = self._compute_rotary_cos_sin(v_states, pos_ids)
+            if cs is not None:
+                cos, sin = cs
                 _, k_states = _apply_rotary_pos_emb_static(k_states, k_states, cos, sin)
             self.k_buf[:, :, start:end, :].copy_(k_states)
             self.v_buf[:, :, start:end, :].copy_(v_states)
@@ -407,8 +477,8 @@ class NativeMTPModule(nn.Module):
             c_len = e_off - s_off
             emb_shift = embed_fn(new_ids[:, s_off:e_off])
             h_shift = new_h_shift[:, s_off:e_off, :]
-            fused = self.fc(torch.cat([self.pre_fc_norm_embedding(emb_shift), self.pre_fc_norm_hidden(h_shift)], dim=-1))
-            normed = lyr.input_layernorm(fused)
+            fused = self._fuse_mtp_input(emb_shift, h_shift)
+            normed = lyr.attn_hyper_connection(fused)[0] if self.is_qwen4_exp else lyr.input_layernorm(fused)
             k_states = sa.k_proj(normed).view(1, c_len, self.num_kv_heads, self.head_dim)
             v_states = sa.v_proj(normed).view(1, c_len, self.num_kv_heads, self.head_dim)
             if hasattr(sa, "k_norm") and sa.k_norm is not None:
@@ -417,9 +487,10 @@ class NativeMTPModule(nn.Module):
             v_states = v_states.transpose(1, 2)
             abs_s = base_idx + s_off
             abs_e = base_idx + e_off
-            if rot is not None:
-                pos_ids = torch.arange(abs_s, abs_e, device=self.device, dtype=torch.long).unsqueeze(0)
-                cos, sin = rot(v_states, pos_ids)
+            pos_ids = torch.arange(abs_s, abs_e, device=self.device, dtype=torch.long).unsqueeze(0)
+            cs = self._compute_rotary_cos_sin(v_states, pos_ids)
+            if cs is not None:
+                cos, sin = cs
                 _, k_states = _apply_rotary_pos_emb_static(k_states, k_states, cos, sin)
             self.k_buf[:, :, abs_s:abs_e, :].copy_(k_states)
             self.v_buf[:, :, abs_s:abs_e, :].copy_(v_states)
@@ -488,8 +559,8 @@ class NativeMTPModule(nn.Module):
             c_len = e_off - s_off
             emb_s = embed_fn(tok_slice[:, s_off:e_off])
             h_s = h_slice[:, s_off:e_off, :]
-            fused = self.fc(torch.cat([self.pre_fc_norm_embedding(emb_s), self.pre_fc_norm_hidden(h_s)], dim=-1))
-            normed = lyr.input_layernorm(fused)
+            fused = self._fuse_mtp_input(emb_s, h_s)
+            normed = lyr.attn_hyper_connection(fused)[0] if self.is_qwen4_exp else lyr.input_layernorm(fused)
             k_states = sa.k_proj(normed).view(1, c_len, self.num_kv_heads, self.head_dim)
             v_states = sa.v_proj(normed).view(1, c_len, self.num_kv_heads, self.head_dim)
             if hasattr(sa, "k_norm") and sa.k_norm is not None:
@@ -498,9 +569,10 @@ class NativeMTPModule(nn.Module):
             v_states = v_states.transpose(1, 2)
             abs_s = kv_base + s_off
             abs_e = kv_base + e_off
-            if rot is not None:
-                pos_ids = torch.arange(abs_s, abs_e, device=self.device, dtype=torch.long).unsqueeze(0)
-                cos, sin = rot(v_states, pos_ids)
+            pos_ids = torch.arange(abs_s, abs_e, device=self.device, dtype=torch.long).unsqueeze(0)
+            cs = self._compute_rotary_cos_sin(v_states, pos_ids)
+            if cs is not None:
+                cos, sin = cs
                 _, k_states = _apply_rotary_pos_emb_static(k_states, k_states, cos, sin)
             self.k_buf[:, :, abs_s:abs_e, :].copy_(k_states)
             self.v_buf[:, :, abs_s:abs_e, :].copy_(v_states)
@@ -519,10 +591,10 @@ class NativeMTPModule(nn.Module):
 
         self.ensure_kv_capacity(max(4096, self.cur_seq_len + 64))
         self._stat_tok_id = torch.zeros((1, 1), dtype=torch.int64, device=self.device)
-        self._stat_hidden = torch.zeros((1, 1, self.d_model), dtype=self.dtype, device=self.device)
+        self._stat_hidden = torch.zeros((1, 1, self.input_hidden_dim), dtype=self.dtype, device=self.device)
         self._stat_pos_id = torch.zeros((1, 1), dtype=torch.int64, device=self.device)
         self._stat_past_len = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        self._stat_out_hidden = torch.zeros((1, 1, self.d_model), dtype=self.dtype, device=self.device)
+        self._stat_out_hidden = torch.zeros((1, 1, self.input_hidden_dim), dtype=self.dtype, device=self.device)
         self._stat_out_tok = torch.zeros((1,), dtype=torch.int64, device=self.device)
         self._stat_out_conf = torch.zeros((1,), dtype=torch.float32, device=self.device)
         self._stat_tok_pin = torch.zeros((1,), dtype=torch.int64, device="cpu").pin_memory()
@@ -580,7 +652,7 @@ class NativeMTPModule(nn.Module):
         self.ensure_kv_capacity(self.cur_seq_len + K + 8)
         use_graph = self._ensure_cuda_graph()
 
-        h_cur = last_hidden.reshape(1, 1, self.d_model).to(device=self.device, dtype=self.dtype)
+        h_cur = last_hidden.reshape(1, 1, self.input_hidden_dim).to(device=self.device, dtype=self.dtype)
         tok_cur = int(last_tok_id)
         draft_ids: List[int] = []
         confs: List[float] = []
@@ -724,6 +796,20 @@ class NativeMTPModule(nn.Module):
             setattr(e_parent, e_attr, moe_experts)
 
         mtp_layer.eval()
+        arch_kind = str(meta.get("arch_kind", "qwen3_next"))
+        is_q4 = "qwen4_exp" in arch_kind.lower()
+        hc_count = int(meta.get("hc_count", getattr(text_cfg, "hc_count", 4) if is_q4 else 1))
+        hc_mixer: Optional[nn.Module] = None
+        if is_q4:
+            from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
+
+            hc_mixer = Qwen4ExpTextGatedResidual(text_cfg, use_combine=False).to(device=dev, dtype=dtype)
+            for k_m, t_m in core_sd.items():
+                if k_m.startswith("hyper_connection_mixer."):
+                    rel_m = k_m[len("hyper_connection_mixer.") :]
+                    _set_tensor_by_qualname(hc_mixer, rel_m, t_m.to(device=dev, dtype=dtype).contiguous())
+            hc_mixer.eval()
+
         mod = cls(
             d_model=int(meta["d_model"]),
             num_q_heads=int(meta["num_q_heads"]),
@@ -736,11 +822,160 @@ class NativeMTPModule(nn.Module):
             device=dev,
             dtype=dtype,
             moe_experts=moe_experts,
-            arch_kind=str(meta.get("arch_kind", "qwen3_next")),
+            arch_kind=arch_kind,
+            hc_count=hc_count,
+            hyper_connection_mixer=hc_mixer,
         )
         mod.pre_fc_norm_embedding.weight.data.copy_(core_sd["pre_fc_norm_embedding.weight"].to(device=dev, dtype=dtype))
         mod.pre_fc_norm_hidden.weight.data.copy_(core_sd["pre_fc_norm_hidden.weight"].to(device=dev, dtype=dtype))
-        mod.fc.weight.data.copy_(core_sd["fc.weight"].to(device=dev, dtype=dtype))
-        mod.norm.weight.data.copy_(core_sd["norm.weight"].to(device=dev, dtype=dtype))
+        if is_q4:
+            assert mod.fc_embedding is not None and mod.fc_hidden is not None
+            mod.fc_embedding.weight.data.copy_(core_sd["fc_embedding.weight"].to(device=dev, dtype=dtype))
+            mod.fc_hidden.weight.data.copy_(core_sd["fc_hidden.weight"].to(device=dev, dtype=dtype))
+        else:
+            assert mod.fc is not None and mod.norm is not None
+            mod.fc.weight.data.copy_(core_sd["fc.weight"].to(device=dev, dtype=dtype))
+            mod.norm.weight.data.copy_(core_sd["norm.weight"].to(device=dev, dtype=dtype))
         mod.eval()
         return mod
+
+
+@torch.no_grad()
+def compile_qwen4_exp_mtp_from_hf_range(
+    repo_id: str,
+    cartridge_dir: str,
+    expert_group_size: int = 64,
+    expert_chunk_size: int = 16,
+    tlb_slots: int = 48,
+    device: str = "cuda:0",
+    dtype: torch.dtype = torch.bfloat16,
+) -> Dict[str, Any]:
+    """Fetches ONLY the 31 `mtp.*` tensors (~4.8 GiB) via HTTP Range requests and compiles them into `cartridge_dir`."""
+    import struct
+    import urllib.request
+    import numpy as np
+
+    out_dir = os.path.abspath(cartridge_dir)
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+    base_headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
+
+    def _http_get(url: str, byte_range: Optional[Tuple[int, int]] = None) -> bytes:
+        hdrs = dict(base_headers)
+        if byte_range is not None:
+            hdrs["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            return resp.read()
+
+    idx_url = f"https://huggingface.co/{repo_id}/raw/main/model.safetensors.index.json"
+    idx_data = json.loads(_http_get(idx_url).decode("utf-8"))
+    wm: Dict[str, str] = idx_data["weight_map"]
+    mtp_keys = sorted(k for k in wm if k.startswith("mtp."))
+    if not mtp_keys:
+        raise RuntimeError(f"No `mtp.*` keys found in {repo_id}")
+
+    # Fetch 8-byte header sizes + JSON headers for ONLY the shards containing `mtp.*`
+    shard_headers: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+    needed_shards = sorted({wm[k] for k in mtp_keys})
+    print(f"[MTP-Range] Fetching headers for {len(needed_shards)} shards covering {len(mtp_keys)} MTP tensors...", flush=True)
+    for sh in needed_shards:
+        sh_url = f"https://huggingface.co/{repo_id}/resolve/main/{sh}"
+        h_len = struct.unpack("<Q", _http_get(sh_url, (0, 7)))[0]
+        h_bytes = _http_get(sh_url, (8, 8 + h_len - 1))
+        shard_headers[sh] = (8 + h_len, json.loads(h_bytes.decode("utf-8")))
+
+    _ST_DTYPE = {
+        "BF16": (np.uint16, torch.bfloat16),
+        "F16": (np.uint16, torch.float16),
+        "F32": (np.uint32, torch.float32),
+    }
+
+    def _fetch_tensor(key: str, row_slice: Optional[Tuple[int, int]] = None) -> torch.Tensor:
+        sh = wm[key]
+        sh_url = f"https://huggingface.co/{repo_id}/resolve/main/{sh}"
+        data_base, hdr = shard_headers[sh]
+        info = hdr[key]
+        np_dt, th_dt = _ST_DTYPE[info["dtype"]]
+        shape = list(info["shape"])
+        b0, b1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+        if row_slice is not None:
+            r0, r1 = int(row_slice[0]), int(row_slice[1])
+            row_bytes = (b1 - b0) // shape[0]
+            req_b0 = data_base + b0 + r0 * row_bytes
+            req_b1 = data_base + b0 + r1 * row_bytes - 1
+            shape[0] = r1 - r0
+        else:
+            req_b0 = data_base + b0
+            req_b1 = data_base + b1 - 1
+        raw = _http_get(sh_url, (req_b0, req_b1))
+        arr = np.frombuffer(bytearray(raw), dtype=np_dt).reshape(shape)
+        return torch.from_numpy(arr).view(th_dt).to(dtype=dtype).contiguous()
+
+    # 1. Fetch non-expert MTP tensors into `mtp_core.safetensors`
+    core_tensors: Dict[str, torch.Tensor] = {}
+    for k in mtp_keys:
+        if k.endswith(".gate_up_proj") or k.endswith(".down_proj"):
+            if ".experts." in k:
+                continue
+        t = _fetch_tensor(k)
+        if k.startswith("mtp.layers.0."):
+            core_tensors["layer." + k[len("mtp.layers.0.") :]] = t
+        elif k.startswith("mtp."):
+            core_tensors[k[len("mtp.") :]] = t
+    save_file(core_tensors, os.path.join(out_dir, "mtp_core.safetensors"))
+    print(f"[MTP-Range] Saved mtp_core.safetensors ({len(core_tensors)} tensors).", flush=True)
+    del core_tensors
+
+    # 2. Stream-fetch & pack `mtp.layers.0.mlp.experts.{gate_up_proj,down_proj}` in chunks of `expert_chunk_size`!
+    gu_key = "mtp.layers.0.mlp.experts.gate_up_proj"
+    dn_key = "mtp.layers.0.mlp.experts.down_proj"
+    gu_shape = shard_headers[wm[gu_key]][1][gu_key]["shape"]
+    E, two_I, D = int(gu_shape[0]), int(gu_shape[1]), int(gu_shape[2])
+    I = two_I // 2
+    layout = ContiguousExpertPageLayout.compute(d_model=D, d_ffn=I, group_size=expert_group_size)
+    pages_cpu = torch.zeros((E, layout.page_bytes), dtype=torch.uint8, device="cpu")
+    for s_e in range(0, E, expert_chunk_size):
+        e_end = min(E, s_e + expert_chunk_size)
+        w_gu = _fetch_tensor(gu_key, (s_e, e_end)).to(device=device)
+        w_dn = _fetch_tensor(dn_key, (s_e, e_end)).to(device=device)
+        ch_pages, _ = quantize_pack_moe_experts_uint4(
+            w_gu, w_dn, group_size=expert_group_size, compute_device=device, expert_chunk_size=e_end - s_e
+        )
+        pages_cpu[s_e:e_end].copy_(ch_pages)
+        del w_gu, w_dn, ch_pages
+        if e_end % 128 == 0 or e_end == E:
+            print(f"[MTP-Range] Packed {e_end}/{E} MTP experts -> INT4 pages", flush=True)
+
+    save_file(
+        {"pages": pages_cpu, "freq_rank": torch.arange(E, dtype=torch.int32)},
+        os.path.join(out_dir, "mtp_experts.safetensors"),
+    )
+    del pages_cpu
+
+    with open(os.path.join(out_dir, "config.json"), "r", encoding="utf-8") as f:
+        raw_cfg = json.load(f)
+    tc = raw_cfg.get("text_config", raw_cfg)
+    meta: Dict[str, Any] = {
+        "format_version": "tmmu_mtp_v1",
+        "arch_kind": str(tc.get("model_type", "qwen4_exp_text")),
+        "hc_count": int(tc.get("hc_count", 4)),
+        "d_model": D,
+        "num_q_heads": int(tc.get("num_attention_heads", 24)),
+        "num_kv_heads": int(tc.get("num_key_value_heads", 2)),
+        "head_dim": int(tc.get("head_dim", 256)),
+        "rms_norm_eps": float(tc.get("rms_norm_eps", 1e-6)),
+        "unit_offset_norm": True,
+        "act_kind": "silu",
+        "quant_linears": {},
+        "has_moe_experts": True,
+        "experts_file": "mtp_experts.safetensors",
+        "experts_rel": "mlp.experts",
+        "num_experts": E,
+        "moe_d_ffn": I,
+        "expert_layout": layout.to_dict(),
+        "tlb_slots": min(E, max(16, int(tlb_slots))),
+    }
+    with open(os.path.join(out_dir, "mtp_meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+    print(f"[MTP-Range] Saved mtp_meta.json + mtp_experts.safetensors ({E} experts, tlb_slots={meta['tlb_slots']}).", flush=True)
+    return meta
