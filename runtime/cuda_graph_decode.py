@@ -854,6 +854,7 @@ class _CapturedGraphPlan:
         self.mode = mode  # "full_graph" or "piecewise_graph"
         self.input_ids_gpu: Optional[torch.Tensor] = None
         self.pos_ids_gpu: Optional[torch.Tensor] = None
+        self.ple_embed_gpu: Optional[torch.Tensor] = None
         self.last_hidden_gpu: Optional[torch.Tensor] = None
         self.logits_gpu: Optional[torch.Tensor] = None
         self.pred_ids_gpu: Optional[torch.Tensor] = None
@@ -904,6 +905,8 @@ class CUDAGraphDecodeRunner:
             else model.config
         )
         self.hidden_size = int(text_cfg.hidden_size)
+        self.hc_count = int(getattr(text_cfg, "hc_count", 1) or 1) if self.arch_kind == "qwen4_exp" else 1
+        self.stream_hidden_size = self.hidden_size * self.hc_count
         self.final_logit_softcap: Optional[float] = (
             float(text_cfg.final_logit_softcapping)
             if getattr(text_cfg, "final_logit_softcapping", None) is not None
@@ -928,6 +931,14 @@ class CUDAGraphDecodeRunner:
         self.step_rec_slab: Optional[torch.Tensor] = None
         self.gdn_cache_proxy: Optional[_StaticGDNCacheProxy] = None
 
+        # Qwen4Exp Layer-1 N-gram PLE static conv state & CPU token history
+        self.ple_layer_idx: Optional[int] = None
+        self.ple_conv_state: Optional[torch.Tensor] = None
+        self.ple_step_conv_buf: Optional[torch.Tensor] = None
+        self.ple_token_history: Optional[torch.Tensor] = None
+        self._last_step_tokens: List[int] = []
+        self._active_ple_embed_gpu: Optional[torch.Tensor] = None
+
         # Tiny pinned -> GPU step control packet (`past_len_i32` + `input_ids_i64` + `pos_ids_i64`)
         self._past_len_gpu: Optional[torch.Tensor] = None
         self._ctrl_pinned_i64: Optional[torch.Tensor] = None
@@ -948,6 +959,8 @@ class CUDAGraphDecodeRunner:
         cls0 = self.layers[0].__class__.__name__
         if cls0 == "Qwen3NextDecoderLayer":
             return "qwen3_next"
+        if cls0 == "Qwen4ExpTextDecoderLayer":
+            return "qwen4_exp"
         if cls0 == "Gemma4TextDecoderLayer":
             return "gemma4"
         return "unsupported"
@@ -955,7 +968,7 @@ class CUDAGraphDecodeRunner:
     def _check_supported(self) -> bool:
         if not torch.cuda.is_available() or self.device.type != "cuda":
             return False
-        if self.arch_kind not in ("qwen3_next", "gemma4") or self.text_model is None:
+        if self.arch_kind not in ("qwen3_next", "qwen4_exp", "gemma4") or self.text_model is None:
             return False
         if int(getattr(self.text_model, "hidden_size_per_layer_input", 0) or 0) != 0:
             return False
@@ -969,7 +982,7 @@ class CUDAGraphDecodeRunner:
             if self.arch_kind == "gemma4" and getattr(lyr, "enable_moe_block", False):
                 if not isinstance(lyr.experts, SparseMoETLBExperts):
                     return False
-            if self.arch_kind == "qwen3_next" and hasattr(lyr.mlp, "experts"):
+            if self.arch_kind in ("qwen3_next", "qwen4_exp") and hasattr(lyr.mlp, "experts"):
                 if not isinstance(lyr.mlp.experts, SparseMoETLBExperts):
                     return False
         return True
@@ -1025,6 +1038,10 @@ class CUDAGraphDecodeRunner:
         self.rec_slab = None
         self.step_rec_slab = None
         self.gdn_cache_proxy = None
+        self.ple_layer_idx = None
+        self.ple_conv_state = None
+        self.ple_step_conv_buf = None
+        self.ple_token_history = None
         self._graph_pool = None
         self.max_seq_cap = 0
         self.requested_max_total_len = 0
@@ -1273,6 +1290,41 @@ class CUDAGraphDecodeRunner:
                 else:
                     self.rec_slab[g_pos].zero_()
 
+        # Bind Qwen4Exp Layer-1 N-gram PLE static conv state (state_idx=1) & token history (state_idx=2)
+        if self.arch_kind == "qwen4_exp":
+            for idx in range(self.num_layers):
+                ple_mod = getattr(self.layers[idx], "ple", None)
+                if ple_mod is None:
+                    continue
+                self.ple_layer_idx = idx
+                c_layer = pkv_layers[idx]
+                s_len = int(ple_mod.short_conv_state_len)
+                hc_h = int(self.stream_hidden_size)
+                if self.ple_conv_state is None or tuple(self.ple_conv_state.shape) != (1, hc_h, s_len):
+                    self.invalidate_graphs()
+                    self.ple_conv_state = torch.zeros((1, hc_h, s_len), dtype=torch.bfloat16, device=self.device)
+                    self.ple_step_conv_buf = torch.zeros(
+                        (1, hc_h, s_len + MAX_FUSED_DECODE_TOKENS + 4), dtype=torch.bfloat16, device=self.device
+                    )
+                cs1 = c_layer.conv_states.get(1)
+                if cs1 is not None:
+                    if int(cs1.shape[-1]) >= s_len:
+                        self.ple_conv_state.copy_(cs1[..., -s_len:])
+                    else:
+                        self.ple_conv_state.zero_()
+                        self.ple_conv_state[..., -int(cs1.shape[-1]) :].copy_(cs1)
+                else:
+                    self.ple_conv_state.zero_()
+
+                cs2 = c_layer.conv_states.get(2)
+                ctx_len = int(ple_mod.ple_embedding.context_len)
+                eos_id = int(ple_mod.ple_embedding.eos_token_id)
+                if cs2 is not None:
+                    self.ple_token_history = cs2.detach().to(device="cpu", dtype=torch.long).clone()
+                else:
+                    self.ple_token_history = torch.full((1, ctx_len), eos_id, dtype=torch.long, device="cpu")
+                break
+
         self.cur_seq_len = int(seq_len)
         return True
 
@@ -1280,6 +1332,9 @@ class CUDAGraphDecodeRunner:
         assert self.text_model is not None
         if self.arch_kind == "qwen3_next":
             return self.text_model.rotary_emb(hidden_states, pos_ids)
+        if self.arch_kind == "qwen4_exp":
+            pos_ids_3d = pos_ids.unsqueeze(0).expand(3, -1, -1)
+            return self.text_model.rotary_emb(hidden_states, pos_ids_3d)
         pos_embs: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
         for l_type in self.text_model.unique_layer_types:
             pos_embs[l_type] = self.text_model.rotary_emb(hidden_states, pos_ids, l_type)
@@ -1295,6 +1350,69 @@ class CUDAGraphDecodeRunner:
         """Executes Layer `layer_idx`'s exact Norm + Attention/GDN + PostNorm + Residual on static buffers."""
         assert self._past_len_gpu is not None
         lyr = self.layers[layer_idx]
+
+        if self.arch_kind == "qwen4_exp":
+            ple_mod = getattr(lyr, "ple", None)
+            if ple_mod is not None and self._active_ple_embed_gpu is not None and self.ple_conv_state is not None and self.ple_step_conv_buf is not None:
+                embeddings = self._active_ple_embed_gpu
+                key_normed = ple_mod.norm_key(ple_mod.key_proj(embeddings)).unflatten(-1, (ple_mod.hc_count, ple_mod.hidden_size))
+                value = ple_mod.value_proj(embeddings)
+                query_normed = ple_mod.norm_query(hidden_states).unflatten(-1, (ple_mod.hc_count, ple_mod.hidden_size))
+                gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / (ple_mod.hidden_size ** 0.5)
+                gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+                gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
+                gated_value_normed = ple_mod.norm_conv(gated_value.flatten(-2))
+                gated_value = gated_value.flatten(-2)
+
+                s_len = int(ple_mod.short_conv_state_len)
+                self.ple_step_conv_buf[:, :, :s_len].copy_(self.ple_conv_state)
+                self.ple_step_conv_buf[:, :, s_len : s_len + M].copy_(gated_value_normed.transpose(1, 2))
+                conv_out = F.silu(ple_mod.conv1d(self.ple_step_conv_buf[:, :, : s_len + M])).transpose(1, 2)
+                if M == 1:
+                    self.ple_conv_state.copy_(self.ple_step_conv_buf[:, :, 1 : 1 + s_len])
+                hidden_states = hidden_states + gated_value + conv_out
+
+            x_in, hyper_in, inj_w = lyr.attn_hyper_connection(hidden_states)
+            if lyr.layer_type == "linear_attention":
+                assert self.gdn_cache_proxy is not None
+                self.gdn_cache_proxy.record_past_flag = M > 1
+                attn_out = lyr.linear_attn(
+                    hidden_states=x_in,
+                    cache=self.gdn_cache_proxy,
+                    attention_mask=None,
+                )
+            else:
+                from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb as qwen4_rope
+
+                sa = lyr.self_attn
+                in_shape = x_in.shape[:-1]
+                h_shape = (*in_shape, -1, sa.head_dim)
+                q_states, gate = torch.chunk(
+                    sa.q_proj(x_in).view(*in_shape, -1, sa.head_dim * 2), 2, dim=-1
+                )
+                gate = gate.reshape(*in_shape, -1)
+                q_states = sa.q_norm(q_states.view(h_shape)).transpose(1, 2)
+                k_states = sa.k_norm(sa.k_proj(x_in).view(h_shape)).transpose(1, 2)
+                v_states = sa.v_proj(x_in).view(h_shape).transpose(1, 2)
+                cos, sin = pos_embeddings
+                q_states, k_states = qwen4_rope(q_states, k_states, cos, sin)
+
+                attn_raw = static_kv_write_and_gqa_decode_cuda(
+                    query_states=q_states,
+                    key_states=k_states,
+                    value_states=v_states,
+                    k_buf=self.k_bufs[layer_idx],
+                    v_buf=self.v_bufs[layer_idx],
+                    past_len_gpu_i32=self._past_len_gpu,
+                    scaling=float(sa.scaling),
+                    sliding_window=0,
+                    k_scale=self.k_scales.get(layer_idx),
+                    v_scale=self.v_scales.get(layer_idx),
+                )
+                attn_raw = attn_raw.reshape(*in_shape, -1)
+                attn_out = sa.o_proj(attn_raw * torch.sigmoid(gate))
+            return hyper_in + (attn_out.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+
         residual = hidden_states
         normed = lyr.input_layernorm(hidden_states)
 
@@ -1445,7 +1563,10 @@ class CUDAGraphDecodeRunner:
         assert plan.pred_ids_gpu is not None
         assert plan.pred_ids_pinned_cpu is not None
 
-        normed_h = self.text_model.norm(hidden_states)
+        if self.arch_kind == "qwen4_exp":
+            normed_h = self.text_model.hyper_connection_mixer(hidden_states)
+        else:
+            normed_h = self.text_model.norm(hidden_states)
         plan.last_hidden_gpu.copy_(normed_h)
         logits = self.model.lm_head(normed_h)
         if self.final_logit_softcap is not None:
@@ -1467,6 +1588,26 @@ class CUDAGraphDecodeRunner:
         self._past_len_gpu.copy_(self._ctrl_gpu_i64[:1].to(torch.int32))
         plan.input_ids_gpu[0].copy_(self._ctrl_gpu_i64[1 : 1 + M])
         plan.pos_ids_gpu[0].copy_(self._ctrl_gpu_i64[1 + M : 1 + 2 * M])
+        self._last_step_tokens = [int(t) for t in step_tokens]
+
+        # Precompute Layer-1 NVMe-mmap N-gram PLE lookup on CPU (`~0.03 ms`) before CUDA Graph replay!
+        if self.arch_kind == "qwen4_exp" and self.ple_layer_idx is not None and plan.ple_embed_gpu is not None:
+            ple_emb_mod = self.layers[self.ple_layer_idx].ple.ple_embedding
+            hist = self.ple_token_history
+
+            class _ReadOnlyPleHistCache:
+                def get_conv_state(self_c, _l_idx: int, state_idx: int = 2):
+                    return hist
+
+                def update_conv_state(self_c, x, _l_idx: int, state_idx: int = 2, conv_kernel_size: int = 2):
+                    return x
+
+            ids_cpu = torch.tensor([self._last_step_tokens], dtype=torch.long, device="cpu")
+            # Ensure `ple_embedding` runs on CPU (matching `MmapNGramEmbedding`) then copies tiny `[1, M, D]` to GPU
+            ids_dev = ple_emb_mod.layer_multipliers.device
+            emb_out = ple_emb_mod(ids_cpu.to(ids_dev), _ReadOnlyPleHistCache())
+            plan.ple_embed_gpu.copy_(emb_out.to(device=self.device, dtype=torch.bfloat16), non_blocking=True)
+            self._active_ple_embed_gpu = plan.ple_embed_gpu
 
     def _capture_plan(self, M: int) -> _CapturedGraphPlan:
         """Captures `full_graph` or `piecewise_graph` for decode length `M`, preserving KV/GDN states!"""
@@ -1478,6 +1619,10 @@ class CUDAGraphDecodeRunner:
         plan = _CapturedGraphPlan(M=M, mode=mode)
         plan.input_ids_gpu = torch.zeros((1, M), dtype=torch.long, device=self.device)
         plan.pos_ids_gpu = torch.arange(M, dtype=torch.long, device=self.device).unsqueeze(0)
+        if self.arch_kind == "qwen4_exp" and self.ple_layer_idx is not None:
+            ple_dim = int(self.layers[self.ple_layer_idx].ple.key_proj.in_features)
+            plan.ple_embed_gpu = torch.zeros((1, M, ple_dim), dtype=torch.bfloat16, device=self.device)
+            self._active_ple_embed_gpu = plan.ple_embed_gpu
         plan.last_hidden_gpu = torch.zeros((1, M, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         plan.pred_ids_gpu = torch.zeros((M,), dtype=torch.long, device=self.device)
         plan.pred_ids_pinned_cpu = torch.zeros((M,), dtype=torch.long, device="cpu").pin_memory()
@@ -1499,6 +1644,7 @@ class CUDAGraphDecodeRunner:
                 )
         conv_snap = self.conv_slab.clone() if self.conv_slab is not None else None
         rec_snap = self.rec_slab.clone() if self.rec_slab is not None else None
+        ple_conv_snap = self.ple_conv_state.clone() if self.ple_conv_state is not None else None
 
         self._write_step_inputs(plan, [1] * M, safe_past)
         embed_fn = self.model.get_input_embeddings()
@@ -1515,6 +1661,8 @@ class CUDAGraphDecodeRunner:
             def _run_full() -> None:
                 h = embed_fn(plan.input_ids_gpu)
                 pos_emb = self._compute_rotary(h, plan.pos_ids_gpu)
+                if self.arch_kind == "qwen4_exp" and self.hc_count > 1:
+                    h = h.repeat(1, 1, self.hc_count)
                 for l_i in range(self.num_layers):
                     h = self._forward_attention_block(l_i, h, pos_emb, M)
                     h = self._forward_ffn_full_graph(l_i, h)
@@ -1536,7 +1684,12 @@ class CUDAGraphDecodeRunner:
             plan.moe_layer_indices = moe_indices
 
             # Static inter-graph handoff buffers
-            h_res_buf = torch.zeros((1, M, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+            h_res_buf = torch.zeros((1, M, self.stream_hidden_size), dtype=torch.bfloat16, device=self.device)
+            inj_w_buf = (
+                torch.zeros((1, M, self.hc_count), dtype=torch.bfloat16, device=self.device)
+                if self.arch_kind == "qwen4_exp"
+                else None
+            )
             moe_in_buf = torch.zeros((M, self.hidden_size), dtype=torch.bfloat16, device=self.device)
             shared_out_buf = torch.zeros((M, self.hidden_size), dtype=torch.bfloat16, device=self.device)
             pos_emb_holder: List[Any] = [None]
@@ -1545,7 +1698,7 @@ class CUDAGraphDecodeRunner:
                 moe_m = self.moe_experts_by_layer[l_idx]
                 k_top = int(
                     self.layers[l_idx].mlp.gate.top_k
-                    if self.arch_kind == "qwen3_next"
+                    if self.arch_kind in ("qwen3_next", "qwen4_exp")
                     else self.layers[l_idx].router.config.top_k_experts
                 )
                 plan.topk_idx_bufs.append(torch.zeros((M, k_top), dtype=torch.int64, device=self.device))
@@ -1556,15 +1709,24 @@ class CUDAGraphDecodeRunner:
                 lyr = self.layers[l_idx]
                 moe_m = self.moe_experts_by_layer[l_idx]
                 h_after_attn = self._forward_attention_block(l_idx, h_cur, pos_emb_holder[0], M)
-                h_res_buf.copy_(h_after_attn)
 
-                if self.arch_kind == "qwen3_next":
+                if self.arch_kind == "qwen4_exp":
+                    assert inj_w_buf is not None
+                    x_moe, hyper_in, inj_w = lyr.mlp_hyper_connection(h_after_attn)
+                    h_res_buf.copy_(hyper_in)
+                    inj_w_buf.copy_(inj_w)
+                    moe_in_buf.copy_(x_moe.view(M, self.hidden_size))
+                    _, rw, sel_idx = lyr.mlp.gate(moe_in_buf)
+                    router_in = moe_in_buf
+                elif self.arch_kind == "qwen3_next":
+                    h_res_buf.copy_(h_after_attn)
                     h_norm = lyr.post_attention_layernorm(h_res_buf)
                     h_flat = h_norm.view(M, self.hidden_size)
                     moe_in_buf.copy_(h_flat)
                     _, rw, sel_idx = lyr.mlp.gate(moe_in_buf)
                     router_in = moe_in_buf
                 else:
+                    h_res_buf.copy_(h_after_attn)
                     h_flat = h_res_buf.view(M, self.hidden_size)
                     _, rw, sel_idx = lyr.router(h_flat)
                     router_in = h_flat
@@ -1603,6 +1765,8 @@ class CUDAGraphDecodeRunner:
             def _run_entry() -> None:
                 h = embed_fn(plan.input_ids_gpu)
                 pos_emb_holder[0] = self._compute_rotary(h, plan.pos_ids_gpu)
+                if self.arch_kind == "qwen4_exp" and self.hc_count > 1:
+                    h = h.repeat(1, 1, self.hc_count)
                 for pre_l in range(0, moe_indices[0]):
                     h = self._forward_attention_block(pre_l, h, pos_emb_holder[0], M)
                     h = self._forward_ffn_full_graph(pre_l, h)
@@ -1613,7 +1777,7 @@ class CUDAGraphDecodeRunner:
                 lyr = self.layers[l_idx]
 
                 def _fn() -> None:
-                    if self.arch_kind == "qwen3_next":
+                    if self.arch_kind in ("qwen3_next", "qwen4_exp"):
                         moe_blk = lyr.mlp
                         sh = moe_blk.shared_expert(moe_in_buf)
                         if getattr(moe_blk, "shared_expert_gate", None) is not None:
@@ -1637,7 +1801,11 @@ class CUDAGraphDecodeRunner:
                     exp_out = self._launch_moe_direct(
                         moe_m, moe_in_buf, plan.topk_idx_bufs[r_idx], plan.topk_w_bufs[r_idx]
                     )
-                    if self.arch_kind == "qwen3_next":
+                    if self.arch_kind == "qwen4_exp":
+                        assert inj_w_buf is not None
+                        mlp_out = (exp_out + shared_out_buf).view(1, M, self.hidden_size)
+                        h = h_res_buf + (mlp_out.unsqueeze(-2) * inj_w_buf.unsqueeze(-1)).flatten(-2)
+                    elif self.arch_kind == "qwen3_next":
                         h = h_res_buf + (exp_out + shared_out_buf).view(1, M, self.hidden_size)
                     else:
                         h_2 = lyr.post_feedforward_layernorm_2(exp_out.view(1, M, self.hidden_size))
@@ -1695,6 +1863,8 @@ class CUDAGraphDecodeRunner:
             self.conv_slab.copy_(conv_snap)
         if rec_snap is not None and self.rec_slab is not None:
             self.rec_slab.copy_(rec_snap)
+        if ple_conv_snap is not None and self.ple_conv_state is not None:
+            self.ple_conv_state.copy_(ple_conv_snap)
         self.cur_seq_len = saved_past
 
         self._plans_by_m[M] = plan
@@ -1711,7 +1881,7 @@ class CUDAGraphDecodeRunner:
             l_idx0, first = next(iter(self.moe_experts_by_layer.items()))
             k_top = int(
                 self.layers[l_idx0].mlp.gate.top_k
-                if self.arch_kind == "qwen3_next"
+                if self.arch_kind in ("qwen3_next", "qwen4_exp")
                 else self.layers[l_idx0].router.config.top_k_experts
             )
             if first.tlb_cache.tlb_slots < int(M) * k_top and not first.tlb_cache.all_experts_mapped:
@@ -1821,7 +1991,7 @@ class CUDAGraphDecodeRunner:
 
     @torch.no_grad()
     def finalize_step(self, total_step_tokens: int, valid_kv_added: int) -> None:
-        """Advances `cur_seq_len` and rolls back/commits GDN states in `O(1)` (1-2 CUDA copies across all layers)."""
+        """Advances `cur_seq_len` and rolls back/commits GDN & PLE states in `O(1)` (1-2 CUDA copies across all layers)."""
         M = int(total_step_tokens)
         v_add = int(valid_kv_added)
         if M > 1 and self.conv_slab is not None and self.step_conv_slab is not None:
@@ -1829,4 +1999,14 @@ class CUDAGraphDecodeRunner:
             self.conv_slab.copy_(self.step_conv_slab[..., v_add : v_add + ck])
             if v_add < M and v_add >= 1 and self.rec_slab is not None and self.step_rec_slab is not None:
                 self.rec_slab.copy_(self.step_rec_slab[:, v_add - 1])
+        if self.arch_kind == "qwen4_exp":
+            if M > 1 and self.ple_conv_state is not None and self.ple_step_conv_buf is not None:
+                s_len = int(self.ple_conv_state.shape[-1])
+                self.ple_conv_state.copy_(self.ple_step_conv_buf[..., v_add : v_add + s_len])
+            if self.ple_token_history is not None and v_add > 0 and self._last_step_tokens:
+                ctx_len = int(self.ple_token_history.shape[-1])
+                accepted = self._last_step_tokens[:v_add]
+                prev = self.ple_token_history[0].tolist()
+                new_hist = (prev + accepted)[-ctx_len:]
+                self.ple_token_history[0].copy_(torch.tensor(new_hist, dtype=torch.long, device="cpu"))
         self.cur_seq_len += v_add

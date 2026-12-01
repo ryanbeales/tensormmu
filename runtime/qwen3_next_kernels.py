@@ -1522,7 +1522,7 @@ def install_fast_moe_core_kernels(model: nn.Module) -> Dict[str, int]:
         elif cls_name == "Qwen3NextRMSNormGated":
             mod.forward = types.MethodType(_qwen_rmsnorm_gated_forward, mod)
             counts["rmsnorm_gated"] += 1
-        elif cls_name == "Qwen3NextTopKRouter":
+        elif cls_name in ("Qwen3NextTopKRouter", "Qwen4ExpTextTopKRouter"):
             mod.forward = types.MethodType(_qwen_router_forward, mod)
             counts["router"] += 1
         elif cls_name == "Gemma4TextRouter":
@@ -1829,5 +1829,148 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
     for mod in model.modules():
         if isinstance(mod, Qwen3NextGatedDeltaNet):
             mod.forward = _fast_gdn_forward.__get__(mod, mod.__class__)
+            patched += 1
+    return patched
+
+
+def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
+    """Installs fused NVRTC GDN recurrence + GPU depthwise conv1d + Top-K Router kernels on `Qwen4Exp` (`Qwen3.8-Flash-Next`).
+
+    Eliminates HuggingFace's slow pure-Python `chunk_gated_delta_rule` / `causal_conv1d_fn` fallback loops across
+    all 36 GatedDeltaNet layers while preserving `output_gate_type='sigmoid'` and speculative rollback parity.
+    """
+    import torch.nn.functional as F
+
+    install_fast_moe_core_kernels(model)
+    patched = 0
+
+    def _fast_qwen4_gdn_forward(
+        self: nn.Module,
+        hidden_states: torch.Tensor,
+        cache: Any = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        cache_params: Any = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        if cache is None:
+            cache = cache_params
+        batch_size, seq_len, _ = hidden_states.shape
+        if attention_mask is not None and attention_mask.ndim == 2 and attention_mask.shape[1] == seq_len:
+            hidden_states = hidden_states * attention_mask[:, :, None].to(dtype=hidden_states.dtype)
+
+        if cache is not None:
+            conv_state = cache.get_conv_state(self.layer_idx, state_idx=0)
+            recurrent_state = cache.get_recurrent_state(self.layer_idx, state_idx=0)
+            is_rec_past = bool(cache.is_recording_past(self.layer_idx))
+            cache_layer = cache.layers[self.layer_idx]
+        else:
+            conv_state, recurrent_state = None, None
+            is_rec_past = False
+            cache_layer = None
+
+        mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+        z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
+        b = self.in_proj_b(hidden_states)
+        a = self.in_proj_a(hidden_states)
+
+        ck = int(self.conv_kernel_size)
+        if conv_state is not None and seq_len == 1 and not is_rec_past:
+            # Fast in-place single-token causal depthwise conv1d update on GPU (`~0.015 ms`, CUDA-Graph-safe)
+            conv_state[:, :, :-1].copy_(conv_state[:, :, 1:].clone())
+            conv_state[:, :, -1].copy_(mixed_qkv[:, :, 0])
+            cw = self.conv1d.weight.squeeze(1)
+            out_qkv = (conv_state.float() * cw.float().unsqueeze(0)).sum(dim=-1, keepdim=True)
+            if self.conv1d.bias is not None:
+                out_qkv = out_qkv + self.conv1d.bias.float().view(1, -1, 1)
+            mixed_qkv = F.silu(out_qkv).to(dtype=hidden_states.dtype)
+        elif conv_state is not None and is_rec_past and cache_layer is not None and hasattr(cache_layer, "_nvm_step_conv_states"):
+            # Speculative multi-token (`1 <= M <= 8`) CUDA-Graph-safe causal conv1d using static `step_conv_slab`
+            step_cb = cache_layer._nvm_step_conv_states
+            step_cb[:, :, :ck].copy_(conv_state)
+            step_cb[:, :, ck : ck + seq_len].copy_(mixed_qkv)
+            cache_layer._nvm_step_conv_len = seq_len
+            # Window of `ck - 1` previous states + `seq_len` new tokens -> exact `seq_len` causal outputs
+            x_win = step_cb[:, :, 1 : ck + seq_len]
+            mixed_qkv = F.conv1d(x_win, self.conv1d.weight, self.conv1d.bias, groups=self.conv_dim)
+            mixed_qkv = F.silu(mixed_qkv)
+        else:
+            if cache is not None:
+                mixed_qkv = cache.update_conv_state(mixed_qkv, self.layer_idx, conv_kernel_size=ck)
+            x_pad = F.pad(mixed_qkv, (ck - 1, 0))
+            mixed_qkv = F.conv1d(x_pad, self.conv1d.weight, self.conv1d.bias, groups=self.conv_dim)
+            mixed_qkv = F.silu(mixed_qkv)
+            if cache is not None:
+                mixed_qkv = mixed_qkv[:, :, -seq_len:]
+
+        mixed_qkv = mixed_qkv.transpose(1, 2)
+        query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        query = query.reshape(batch_size, seq_len, -1, self.head_k_dim)
+        key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
+        value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
+
+        beta = b.sigmoid()
+        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
+
+        if hidden_states.is_cuda and self.head_k_dim <= 128 and self.head_v_dim <= 256:
+            step_rec_buf: Optional[torch.Tensor] = None
+            if is_rec_past and cache_layer is not None and recurrent_state is not None and seq_len > 1:
+                existing_rb = getattr(cache_layer, "_nvm_step_recurrent_states", None)
+                req_shape = (seq_len, batch_size, self.num_v_heads, self.head_k_dim, self.head_v_dim)
+                if existing_rb is None or existing_rb.shape[0] < seq_len or existing_rb.shape[1:] != req_shape[1:]:
+                    existing_rb = torch.empty(
+                        (max(8, seq_len), batch_size, self.num_v_heads, self.head_k_dim, self.head_v_dim),
+                        dtype=torch.float32,
+                        device=hidden_states.device,
+                    )
+                    cache_layer._nvm_step_recurrent_states = existing_rb
+                step_rec_buf = existing_rb[:seq_len]
+                cache_layer._nvm_step_recurrent_len = seq_len
+
+            core_attn_out, last_recurrent_state = qwen3_next_gated_delta_rule_cuda(
+                query=query,
+                key=key,
+                value=value,
+                g=g,
+                beta=beta,
+                initial_state=recurrent_state,
+                output_final_state=cache is not None,
+                use_qk_l2norm_in_kernel=True,
+                step_states_out=step_rec_buf,
+                z_gate=None,
+                norm_weight=None,
+                inplace_initial_state=True,
+            )
+            if (
+                cache is not None
+                and last_recurrent_state is not None
+                and last_recurrent_state is not recurrent_state
+            ):
+                cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
+        else:
+            from transformers.models.qwen4_exp.modeling_qwen4_exp import torch_recurrent_gated_delta_rule
+
+            core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=recurrent_state,
+                output_final_state=cache is not None,
+                use_qk_l2norm_in_kernel=True,
+            )
+            if cache is not None:
+                cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
+
+        core_attn_out = self.norm(
+            core_attn_out.reshape(-1, self.head_v_dim),
+            z.reshape(-1, self.head_v_dim),
+        )
+        core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
+        return self.out_proj(core_attn_out)
+
+    for mod in model.modules():
+        if mod.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet":
+            mod.forward = _fast_qwen4_gdn_forward.__get__(mod, mod.__class__)
             patched += 1
     return patched

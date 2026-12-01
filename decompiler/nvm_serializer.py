@@ -742,6 +742,10 @@ def compile_streaming_to_nvm(
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
 
             install_qwen3_next_fast_gdn(model)
+        elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+            from runtime.qwen3_next_kernels import install_qwen4_exp_fast_gdn
+
+            install_qwen4_exp_fast_gdn(model)
     decoder_layers = resolve_decoder_layers(model)
     num_total_layers = len(decoder_layers)
     layers_qualname = _find_module_qualname(model, decoder_layers)
@@ -1614,6 +1618,10 @@ def compile_streaming_moe_to_nvm(
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
 
             install_qwen3_next_fast_gdn(model)
+        elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+            from runtime.qwen3_next_kernels import install_qwen4_exp_fast_gdn
+
+            install_qwen4_exp_fast_gdn(model)
     decoder_layers = resolve_decoder_layers(model)
     num_total_layers = len(decoder_layers)
     layers_qualname = _find_module_qualname(model, decoder_layers)
@@ -2439,11 +2447,17 @@ def load_nvm_cartridge(
                     page_bytes=max(m.layout.page_bytes for m in moe_experts_by_layer.values()),
                 )
                 l2_info = auto_configure_moe_l2_zero_copy(moe_experts_by_layer)
-            from runtime.qwen3_next_kernels import install_fast_moe_core_kernels, install_qwen3_next_fast_gdn
+            from runtime.qwen3_next_kernels import (
+                install_fast_moe_core_kernels,
+                install_qwen3_next_fast_gdn,
+                install_qwen4_exp_fast_gdn,
+            )
             from runtime.cuda_graph_decode import CUDAGraphDecodeRunner
 
             if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
                 install_qwen3_next_fast_gdn(model)
+            elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+                install_qwen4_exp_fast_gdn(model)
             else:
                 install_fast_moe_core_kernels(model)
 
@@ -2692,6 +2706,10 @@ def evaluate_streaming_dense_bf16_ppl(
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
 
             install_qwen3_next_fast_gdn(model)
+        elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+            from runtime.qwen3_next_kernels import install_qwen4_exp_fast_gdn
+
+            install_qwen4_exp_fast_gdn(model)
     decoder_layers = resolve_decoder_layers(model)
     num_total_layers = len(decoder_layers)
     layers_qualname = _find_module_qualname(model, decoder_layers)
@@ -2953,6 +2971,10 @@ def measure_layer_offload_kv_decode(
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
 
             install_qwen3_next_fast_gdn(model)
+        elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+            from runtime.qwen3_next_kernels import install_qwen4_exp_fast_gdn
+
+            install_qwen4_exp_fast_gdn(model)
     decoder_layers = resolve_decoder_layers(model)
     num_total_layers = len(decoder_layers)
     layers_qualname = _find_module_qualname(model, decoder_layers)
