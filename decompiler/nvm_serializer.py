@@ -43,6 +43,7 @@ from runtime.gpu_page_tlb import (
 from runtime.mmap_ngram import (
     MmapNGramEmbedding,
     find_sharded_ngram_keys,
+    install_qwen4_exp_patches,
     stream_pack_sharded_ngram_to_bin,
 )
 from runtime.moe_expert_tlb import (
@@ -735,6 +736,7 @@ def compile_streaming_to_nvm(
 
     reader = SafetensorShardReader(src_dir)
     model, stripped_towers = _create_empty_skeleton(src_dir, dtype=dtype, skip_multimodal=skip_multimodal)
+    install_qwen4_exp_patches(model)
     if torch.cuda.is_available() and dev.type == "cuda":
         if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
@@ -1606,6 +1608,7 @@ def compile_streaming_moe_to_nvm(
 
     reader = SafetensorShardReader(src_dir)
     model, stripped_towers = _create_empty_skeleton(src_dir, dtype=dtype, skip_multimodal=skip_multimodal)
+    install_qwen4_exp_patches(model)
     if torch.cuda.is_available() and dev.type == "cuda":
         if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
@@ -2215,6 +2218,7 @@ def load_nvm_cartridge(
         dtype=dtype,
         skip_multimodal=bool(manifest.get("stripped_multimodal_towers")),
     )
+    install_qwen4_exp_patches(model)
     decoder_layers = resolve_decoder_layers(model)
     layers_qualname = manifest["layers_qualname"]
     lut_pool = SharedQuantLUTPool(device=dev, dtype=dtype)
@@ -2682,6 +2686,7 @@ def evaluate_streaming_dense_bf16_ppl(
     src_dir = resolve_hf_snapshot_dir(model_id_or_path)
     reader = SafetensorShardReader(src_dir)
     model, stripped_towers = _create_empty_skeleton(src_dir, dtype=dtype, skip_multimodal=skip_multimodal)
+    install_qwen4_exp_patches(model)
     if torch.cuda.is_available() and dev.type == "cuda":
         if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
@@ -2942,6 +2947,7 @@ def measure_layer_offload_kv_decode(
     src_dir = resolve_hf_snapshot_dir(model_id_or_path)
     reader = SafetensorShardReader(src_dir)
     model, stripped_towers = _create_empty_skeleton(src_dir, dtype=dtype, skip_multimodal=skip_multimodal)
+    install_qwen4_exp_patches(model)
     if torch.cuda.is_available() and dev.type == "cuda":
         if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn

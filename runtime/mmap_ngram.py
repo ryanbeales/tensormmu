@@ -48,11 +48,43 @@ def stream_pack_sharded_ngram_to_bin(
     """Streams `shard_0.weight .. shard_{S-1}.weight` sequentially into a contiguous raw binary file.
 
     Peak RAM is strictly bounded to a single shard (~763 MiB on Qwen3.8-Flash-Next) instead of 95.37 GiB.
+    If `out_bin_path` already exists with the exact expected byte size, reuses it immediately (`0s`).
     Returns `(total_rows, embedding_dim)`.
     """
     shards = find_sharded_ngram_keys(reader, shard_prefix)
     if not shards:
         raise FileNotFoundError(f"No sharded N-gram weights found under prefix '{shard_prefix}'.")
+
+    elem_bytes = torch.empty((), dtype=dtype).element_size()
+
+    # Fast-path: if `out_bin_path` already exists on disk with exact expected byte size, skip 7.5-min re-copy!
+    if os.path.isfile(out_bin_path) and hasattr(reader, "_file_headers") and hasattr(reader, "get_file_for_key"):
+        try:
+            exp_rows = 0
+            exp_dim = 0
+            for _, key in shards:
+                fpath = reader.get_file_for_key(key)
+                _, hdr = reader._file_headers[fpath]
+                shape = hdr[key]["shape"]
+                if len(shape) != 2:
+                    exp_rows = 0
+                    break
+                if exp_dim == 0:
+                    exp_dim = int(shape[1])
+                elif int(shape[1]) != exp_dim:
+                    exp_rows = 0
+                    break
+                exp_rows += int(shape[0])
+            exp_bytes = exp_rows * exp_dim * elem_bytes
+            if exp_bytes > 0 and os.path.getsize(out_bin_path) == exp_bytes:
+                print(
+                    f"[NGramMmap] Reusing existing {os.path.basename(out_bin_path)} "
+                    f"({exp_rows:,} x {exp_dim}, {exp_bytes / (1024 ** 3):.2f} GiB)",
+                    flush=True,
+                )
+                return exp_rows, exp_dim
+        except Exception:
+            pass
 
     os.makedirs(os.path.dirname(os.path.abspath(out_bin_path)), exist_ok=True)
     total_rows = 0
@@ -74,7 +106,7 @@ def stream_pack_sharded_ngram_to_bin(
             total_rows += rows
             del raw_bytes, t_cpu
             if (i + 1) % 32 == 0 or (i + 1) == n_shards:
-                gb_written = (total_rows * emb_dim * torch.empty((), dtype=dtype).element_size()) / (1024 ** 3)
+                gb_written = (total_rows * emb_dim * elem_bytes) / (1024 ** 3)
                 print(
                     f"[NGramMmap] Packed {i + 1}/{n_shards} shards -> {os.path.basename(out_bin_path)} "
                     f"({total_rows:,} x {emb_dim}, {gb_written:.2f} GiB)",
@@ -134,3 +166,102 @@ class MmapNGramEmbedding(nn.Module):
         # Index directly into the read-only OS-mmapped table (only touched 4KB pages fault into OS page cache)
         out = self._mmap_table[flat_idx]
         return out.view(*orig_shape, self.embedding_dim)
+
+
+def install_qwen4_exp_patches(model: nn.Module) -> int:
+    """Patches `Qwen4ExpTextQSAIndexer.forward` to fix upstream HF `scatter()` int32->int64 bug
+    and fast-path `kv_length <= token_budget` (avoids O(B*T) Python loop when all tokens fit in budget).
+    """
+    import math
+    import types
+
+    patched = 0
+    for mod in model.modules():
+        if mod.__class__.__name__ != "Qwen4ExpTextQSAIndexer":
+            continue
+        if getattr(mod, "_tmmu_qsa_patched", False):
+            continue
+
+        def _fixed_qsa_indexer_forward(
+            self: nn.Module,
+            hidden_states: torch.Tensor,
+            position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+            attention_mask: torch.Tensor,
+            cache: Any = None,
+        ) -> torch.Tensor:
+            from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
+
+            batch_size, seq_length, _ = hidden_states.shape
+            hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
+            full_cos, full_sin = position_embeddings
+            current_cos, current_sin = full_cos[:, -seq_length:, :], full_sin[:, -seq_length:, :]
+
+            qk = self.index_qk_proj(hidden_states)
+            q, token_k = torch.split(
+                qk,
+                [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim],
+                dim=-1,
+            )
+            q, raw_keys = q.reshape(*hidden_shape), token_k.reshape(*hidden_shape).squeeze(2)
+            q = self.q_layernorm(q)
+            q = apply_rotary_pos_emb(q, cos=current_cos, sin=current_sin, unsqueeze_dim=2)
+
+            if cache is not None:
+                raw_keys = cache.update_indexer(raw_keys, self.layer_idx)
+
+            visible_token_indices = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+            kv_length = int(attention_mask.shape[-1])
+
+            # Fast path: when kv_length <= token_budget, every visible token is selected!
+            if kv_length <= int(self.token_budget):
+                return visible_token_indices
+
+            selected_token_indices = torch.full(
+                (batch_size, seq_length, self.token_budget + self.compress_ratio - 1),
+                -1,
+                dtype=torch.int64,
+                device=hidden_states.device,
+            )
+            for batch_idx in range(batch_size):
+                for query_idx in range(seq_length):
+                    local_visible_indices = torch.nonzero(
+                        visible_token_indices[batch_idx, 0, query_idx], as_tuple=False
+                    ).flatten()
+                    num_complete_blocks = local_visible_indices.shape[-1] // self.compress_ratio
+                    if num_complete_blocks > 0:
+                        block_token_indices = local_visible_indices[: num_complete_blocks * self.compress_ratio].view(
+                            num_complete_blocks, self.compress_ratio
+                        )
+                        key_groups = raw_keys[batch_idx].index_select(0, block_token_indices.flatten())
+                        key_groups = key_groups.view(*block_token_indices.shape, self.index_head_dim)
+                        pooled_keys = key_groups.float().mean(dim=1).to(raw_keys.dtype)
+                        pooled_keys = self.k_layernorm(pooled_keys)
+                        group_starts = block_token_indices[:, 0]
+                        block_key_states = apply_rotary_pos_emb(
+                            pooled_keys.unsqueeze(1),
+                            cos=full_cos[batch_idx].index_select(0, group_starts),
+                            sin=full_sin[batch_idx].index_select(0, group_starts),
+                        ).squeeze(1)
+                        scores = torch.matmul(
+                            q[batch_idx, query_idx].float(), block_key_states.float().transpose(-1, -2)
+                        ).transpose(-1, -2)
+                        scores = torch.relu(scores).sum(dim=-1) / math.sqrt(self.index_head_dim)
+                        selected_block_indices = scores.topk(min(self.block_topk, num_complete_blocks), dim=0).indices
+                        selected_tokens = block_token_indices.index_select(0, selected_block_indices).flatten()
+                    else:
+                        selected_tokens = torch.empty((0,), dtype=torch.int64, device=hidden_states.device)
+                    tail = local_visible_indices[num_complete_blocks * self.compress_ratio :]
+                    selected_tokens = torch.cat([selected_tokens.to(torch.int64), tail.to(torch.int64)])
+                    selected_token_indices[batch_idx, query_idx, : selected_tokens.numel()] = selected_tokens
+
+            selected_token_mask = torch.zeros(
+                (*selected_token_indices.shape[:-1], kv_length + 1), device=attention_mask.device, dtype=torch.bool
+            )
+            scatter_indices = torch.where(selected_token_indices >= 0, selected_token_indices, kv_length).long()
+            selected_token_mask = selected_token_mask.scatter(-1, scatter_indices, True)[..., :kv_length].unsqueeze(1)
+            return selected_token_mask
+
+        mod.forward = types.MethodType(_fixed_qsa_indexer_forward, mod)
+        mod._tmmu_qsa_patched = True  # type: ignore[attr-defined]
+        patched += 1
+    return patched
