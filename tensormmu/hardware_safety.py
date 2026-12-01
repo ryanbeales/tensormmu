@@ -514,7 +514,19 @@ def assess_compile_fit(
         all_res_gb = (total_params * 0.6) / float(1024 ** 3)
         est_cart_gb = all_res_gb
 
-    est_dl_gb = (total_params * 2) / float(1024 ** 3)
+    # Account for optional huge NVMe-mmap N-gram PLE table (e.g. Qwen3.8-Flash-Next ~95.4 GiB) in disk estimates only!
+    ple_layer_ids = tc.get("ple_layer_ids") or []
+    ngram_base = int(tc.get("ngram_vocab_size_base") or 0)
+    ngram_size = int(tc.get("ngram_size") or 0)
+    ple_dim = int(tc.get("ple_embed_dim") or 0)
+    ngram_ple_disk_gb = 0.0
+    if ple_layer_ids and ngram_base > 0 and ngram_size > 1 and ple_dim > 0:
+        # Total rows across `(ngram_size - 1) * heads_per_ngram` heads with per-head dim `ple_dim / ngram_heads`
+        # equals `ngram_base * ple_dim` elements per PLE layer (~95.37 GiB in BF16 for Qwen3.8-Flash-Next).
+        ngram_ple_disk_gb = (len(ple_layer_ids) * ngram_base * ple_dim * 2) / float(1024 ** 3)
+
+    est_dl_gb = (total_params * 2) / float(1024 ** 3) + ngram_ple_disk_gb
+    est_cart_gb = est_cart_gb + ngram_ple_disk_gb
     is_local_src = os.path.isdir(model_id_or_path)
     needed_disk_gb = est_cart_gb + (0.0 if is_local_src else est_dl_gb) + 5.0
 

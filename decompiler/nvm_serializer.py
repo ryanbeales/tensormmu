@@ -14,6 +14,7 @@ Eliminates the monolithic BF16 `AutoModelForCausalLM.from_pretrained()` RAM/VRAM
 from collections import UserDict
 from dataclasses import asdict
 import gc
+import inspect
 import json
 import math
 import os
@@ -38,6 +39,11 @@ from runtime.gpu_page_tlb import (
     BitTieredTLBMLP,
     SharedBatchTLBController,
     SharedQuantLUTPool,
+)
+from runtime.mmap_ngram import (
+    MmapNGramEmbedding,
+    find_sharded_ngram_keys,
+    stream_pack_sharded_ngram_to_bin,
 )
 from runtime.moe_expert_tlb import (
     SparseMoETLBExperts,
@@ -344,7 +350,7 @@ def _move_cpu_buffers_to_device(
     exclude_prefixes: Tuple[str, ...] = (),
 ) -> None:
     for mod_name, submod in module.named_modules():
-        if isinstance(submod, DeterministicPLEOffloader):
+        if isinstance(submod, (DeterministicPLEOffloader, MmapNGramEmbedding)):
             continue
         if any(mod_name == p or mod_name.startswith(p + ".") for p in exclude_prefixes):
             continue
@@ -354,7 +360,7 @@ def _move_cpu_buffers_to_device(
 
 
 def _strip_unused_multimodal_towers(model: nn.Module) -> List[str]:
-    """Removes unused vision/audio encoder towers on multimodal CausalLM wrappers (saves ~912 MB VRAM on E4B)."""
+    """Removes unused vision/audio encoder towers on multimodal CausalLM wrappers (saves ~912 MB VRAM on E4B/Qwen4Exp)."""
     stripped: List[str] = []
     containers = [model]
     if hasattr(model, "model") and isinstance(model.model, nn.Module):
@@ -362,6 +368,7 @@ def _strip_unused_multimodal_towers(model: nn.Module) -> List[str]:
 
     multimodal_attrs = (
         "vision_tower",
+        "visual",
         "audio_tower",
         "embed_vision",
         "embed_audio",
@@ -411,7 +418,7 @@ def _create_empty_skeleton(
 def _evict_module_to_meta(module: nn.Module) -> None:
     """Replaces all parameters and buffers inside `module` with 0-byte `meta` placeholders."""
     for sub in module.modules():
-        if isinstance(sub, (SharedQuantLUTPool, DeterministicPLEOffloader)):
+        if isinstance(sub, (SharedQuantLUTPool, DeterministicPLEOffloader, MmapNGramEmbedding)):
             continue
         for k, p in list(sub._parameters.items()):
             if p is not None and p.device.type != "meta":
@@ -487,7 +494,7 @@ class _PreambleSpyLayer(nn.Module):
             clean_kwargs = {
                 k: v
                 for k, v in kwargs.items()
-                if k not in ("shared_kv_states", "past_key_values")
+                if k not in ("shared_kv_states", "past_key_values", "cache")
             }
             env.layer_args_cpu[self.layer_idx] = _tree_to_cpu_dedup(args, env._memo)
             env.layer_kwargs_cpu[self.layer_idx] = _tree_to_cpu_dedup(clean_kwargs, env._memo)
@@ -628,7 +635,7 @@ def _export_module_cpu_tensors(
     """Exports all concrete parameters and persistent buffers of `module` to CPU dictionary."""
     out: Dict[str, torch.Tensor] = {}
     for mod_name, sub in module.named_modules():
-        if isinstance(sub, SharedQuantLUTPool):
+        if isinstance(sub, (SharedQuantLUTPool, MmapNGramEmbedding)):
             continue
         if any(mod_name == s or mod_name.startswith(s + ".") for s in skip_submodules):
             continue
@@ -1753,7 +1760,15 @@ def compile_streaming_moe_to_nvm(
     layer_manifest: Dict[str, Any] = {}
     moe_layer_indices: List[int] = []
     moe_layer_stats: List[Dict[str, Any]] = []
+    ngram_ple_entries: List[Dict[str, Any]] = []
     peak_layer_vram_mb = 0.0
+
+    def _accepts_shared_kv_kwarg(layer_mod: nn.Module) -> bool:
+        try:
+            sig = inspect.signature(layer_mod.forward)
+            return "shared_kv_states" in sig.parameters
+        except Exception:
+            return False
 
     def _call_single_layer(
         layer_mod: nn.Module,
@@ -1767,12 +1782,15 @@ def compile_streaming_moe_to_nvm(
         kwargs_gpu = _tree_to_device_dedup(env.layer_kwargs_cpu[idx], dev, memo_gpu)
         kv_work = UserDict(kv_cpu)
         h_gpu = h_in_cpu.to(device=dev, dtype=dtype, non_blocking=True)
-        out_gpu = _unwrap_layer_output(
-            layer_mod(h_gpu, *args_gpu, shared_kv_states=kv_work, **kwargs_gpu)
-        )
-        for k_type, pair in kv_work.items():
-            if isinstance(pair, tuple) and len(pair) == 2:
-                kv_cpu[k_type] = (pair[0].detach().cpu(), pair[1].detach().cpu())
+        if _accepts_shared_kv_kwarg(layer_mod):
+            out_gpu = _unwrap_layer_output(
+                layer_mod(h_gpu, *args_gpu, shared_kv_states=kv_work, **kwargs_gpu)
+            )
+            for k_type, pair in kv_work.items():
+                if isinstance(pair, tuple) and len(pair) == 2:
+                    kv_cpu[k_type] = (pair[0].detach().cpu(), pair[1].detach().cpu())
+        else:
+            out_gpu = _unwrap_layer_output(layer_mod(h_gpu, *args_gpu, **kwargs_gpu))
         return out_gpu.detach().cpu()
 
     for idx in range(num_total_layers):
@@ -1781,12 +1799,47 @@ def compile_streaming_moe_to_nvm(
         l_prefix = f"{layers_prefix}{idx}."
         moe_info = _locate_layer_moe_components(layer_mod)
 
+        # Detect any huge sharded N-gram PLE embedding inside this layer (e.g. Qwen3.8-Flash-Next 95 GiB table)
+        # and stream-pack its shards directly into an NVMe-mmap binary (0 B VRAM, < 1 GiB peak RAM!).
+        layer_ngram_skip_subs: List[str] = []
+        for sub_rel, sub_mod in list(layer_mod.named_modules()):
+            if not sub_rel or not isinstance(sub_mod, nn.Embedding):
+                continue
+            shard_pref = f"{l_prefix}{sub_rel}."
+            if find_sharded_ngram_keys(reader, shard_pref):
+                bin_name = f"ngram_ple_layer_{idx:03d}.bin"
+                bin_path = os.path.join(out_dir, bin_name)
+                total_rows, emb_dim = stream_pack_sharded_ngram_to_bin(
+                    reader, shard_pref, bin_path, dtype=dtype
+                )
+                mmap_emb = MmapNGramEmbedding(bin_path, total_rows, emb_dim, dtype=dtype)
+                ng_parent, ng_attr = _get_parent_and_attr(layer_mod, sub_rel)
+                setattr(ng_parent, ng_attr, mmap_emb)
+                layer_ngram_skip_subs.append(sub_rel)
+                ngram_ple_entries.append(
+                    {
+                        "layer_idx": idx,
+                        "rel_path": sub_rel,
+                        "bin_file": bin_name,
+                        "num_embeddings": total_rows,
+                        "embedding_dim": emb_dim,
+                        "dtype": str(dtype).replace("torch.", ""),
+                        "offloaded_gb": round(mmap_emb.offloaded_gb, 3),
+                    }
+                )
+
         valid_all = {k for k, _ in layer_mod.named_parameters()} | {k for k, _ in layer_mod.named_buffers()}
         if moe_info is not None:
             exp_rel = moe_info["experts_rel"]
             non_exp_keys = {k for k in valid_all if not (k == exp_rel or k.startswith(exp_rel + "."))}
         else:
             non_exp_keys = valid_all
+        if layer_ngram_skip_subs:
+            non_exp_keys = {
+                k
+                for k in non_exp_keys
+                if not any(k == s or k.startswith(s + ".") for s in layer_ngram_skip_subs)
+            }
 
         raw_non_exp = reader.get_prefix_tensors(
             l_prefix, strip_prefix=True, device=device, dtype=dtype, allowed_rel_keys=non_exp_keys
@@ -1871,6 +1924,7 @@ def compile_streaming_moe_to_nvm(
                 raise _StopAtMLPPreHook()
 
             p_hook = experts_mod.register_forward_pre_hook(_moe_calib_stop_pre_hook)
+            accepts_skv = _accepts_shared_kv_kwarg(layer_mod)
             try:
                 for b_i, env in enumerate(envelopes):
                     cur_env_ref[0] = env
@@ -1880,7 +1934,10 @@ def compile_streaming_moe_to_nvm(
                     kv_tmp = UserDict(kv_student_cpu[b_i])
                     h_gpu = H_student_cpu[b_i].to(device=dev, dtype=dtype, non_blocking=True)
                     try:
-                        _ = layer_mod(h_gpu, *args_gpu, shared_kv_states=kv_tmp, **kwargs_gpu)
+                        if accepts_skv:
+                            _ = layer_mod(h_gpu, *args_gpu, shared_kv_states=kv_tmp, **kwargs_gpu)
+                        else:
+                            _ = layer_mod(h_gpu, *args_gpu, **kwargs_gpu)
                     except _StopAtMLPPreHook:
                         pass
             finally:
@@ -2047,7 +2104,7 @@ def compile_streaming_moe_to_nvm(
             total_disk_bytes += sz
             if fn.endswith("_pages.safetensors"):
                 pages_disk_bytes += sz
-            elif fn == "ple_host.safetensors":
+            elif fn == "ple_host.safetensors" or fn.startswith("ngram_ple_"):
                 ple_disk_bytes += sz
 
     compile_wall_s = time.perf_counter() - t_start
@@ -2067,6 +2124,7 @@ def compile_streaming_moe_to_nvm(
         "expert_group_size": expert_group_size,
         "tlb_slots": tlb_slots,
         "ple_meta": ple_meta,
+        "ngram_ple_entries": ngram_ple_entries,
         "mtp_meta": mtp_meta,
         "compile_telemetry": {
             "compile_wall_s": compile_wall_s,
@@ -2335,6 +2393,21 @@ def load_nvm_cartridge(
         _move_cpu_buffers_to_device(model, dev)
         if manifest.get("tie_word_embeddings", False):
             model.tie_weights()
+
+        # Re-attach any NVMe-mmap sharded N-gram PLE tables (`~1 ms`, `0 B` VRAM, `~0 B` RSS!)
+        for ng_entry in manifest.get("ngram_ple_entries", []) or []:
+            ng_idx = int(ng_entry["layer_idx"])
+            ng_rel = str(ng_entry["rel_path"])
+            ng_bin = os.path.join(cart_dir, str(ng_entry["bin_file"]))
+            ng_dtype = getattr(torch, str(ng_entry.get("dtype", "bfloat16")), dtype)
+            mmap_emb = MmapNGramEmbedding(
+                bin_path=ng_bin,
+                num_embeddings=int(ng_entry["num_embeddings"]),
+                embedding_dim=int(ng_entry["embedding_dim"]),
+                dtype=ng_dtype,
+            )
+            ng_parent, ng_attr = _get_parent_and_attr(decoder_layers[ng_idx], ng_rel)
+            setattr(ng_parent, ng_attr, mmap_emb)
 
         l2_info: Dict[str, Any] = {"l2_slots_per_layer": 0, "total_l2_gb": 0.0, "all_mapped": False}
         cuda_graph_mode = "disabled"
