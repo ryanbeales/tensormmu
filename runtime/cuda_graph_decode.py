@@ -1555,6 +1555,8 @@ class CUDAGraphDecodeRunner:
             expert_to_slot=moe_mod.tlb_cache.gpu_expert_to_slot,
             out_bf16=out_bf,
             l2_zero_copy_dev_ptr=moe_mod.tlb_cache.l2_zero_copy_dev_ptr,
+            l2_wina_dev_ptr=moe_mod.tlb_cache.l2_wina_dev_ptr,
+            wina_keep_ratio=moe_mod.tlb_cache.wina_keep_ratio,
         )
         return out_bf
 
