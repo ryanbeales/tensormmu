@@ -1283,6 +1283,8 @@ class TensorMMUEngine:
                 )
             del last_logits
             c_ema = ctx_tail.mean(dim=1, keepdim=True).clone()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
 
             # Save pinned system+tools prefix checkpoint AND session-tip checkpoint into CPU RAM LRU (`0` GPU VRAM!)
             if (
@@ -1784,6 +1786,8 @@ class TensorMMUEngine:
         self.last_request_telemetry = self._format_telemetry(
             stats, ttft_ms=ttft_ms, prefix_reused_tokens=prefix_reused_tokens
         )
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
         return stats, finish_reason
 
     def _format_telemetry(
