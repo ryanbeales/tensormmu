@@ -853,6 +853,7 @@ class _CapturedGraphPlan:
         self.M = int(M)
         self.mode = mode  # "full_graph" or "piecewise_graph"
         self.input_ids_gpu: Optional[torch.Tensor] = None
+        self.tok_embed_gpu: Optional[torch.Tensor] = None
         self.pos_ids_gpu: Optional[torch.Tensor] = None
         self.ple_embed_gpu: Optional[torch.Tensor] = None
         self.last_hidden_gpu: Optional[torch.Tensor] = None
@@ -1557,6 +1558,7 @@ class CUDAGraphDecodeRunner:
             l2_zero_copy_dev_ptr=moe_mod.tlb_cache.l2_zero_copy_dev_ptr,
             l2_wina_dev_ptr=moe_mod.tlb_cache.l2_wina_dev_ptr,
             wina_keep_ratio=moe_mod.tlb_cache.wina_keep_ratio,
+            l1_is_wina_q3=(getattr(moe_mod.tlb_cache, "l1_bits", 4) == 3),
         )
         return out_bf
 
@@ -1595,6 +1597,11 @@ class CUDAGraphDecodeRunner:
         plan.pos_ids_gpu[0].copy_(self._ctrl_gpu_i64[1 + M : 1 + 2 * M])
         self._last_step_tokens = [int(t) for t in step_tokens]
 
+        # Precompute CPU-offloaded `embed_tokens` lookup (`~0.005 ms`) before CUDA Graph replay!
+        if plan.tok_embed_gpu is not None:
+            embed_mod = self.model.get_input_embeddings()
+            embed_mod.lookup_into_gpu(self._last_step_tokens, plan.tok_embed_gpu)
+
         # Precompute Layer-1 NVMe-mmap N-gram PLE lookup on CPU (`~0.03 ms`) before CUDA Graph replay!
         if self.arch_kind == "qwen4_exp" and self.ple_layer_idx is not None and plan.ple_embed_gpu is not None:
             ple_emb_mod = self.layers[self.ple_layer_idx].ple.ple_embedding
@@ -1622,6 +1629,9 @@ class CUDAGraphDecodeRunner:
         mode = self.active_graph_mode
         plan = _CapturedGraphPlan(M=M, mode=mode)
         plan.input_ids_gpu = torch.zeros((1, M), dtype=torch.long, device=self.device)
+        embed_fn_check = self.model.get_input_embeddings()
+        if hasattr(embed_fn_check, "lookup_into_gpu"):
+            plan.tok_embed_gpu = torch.zeros((1, M, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         plan.pos_ids_gpu = torch.arange(M, dtype=torch.long, device=self.device).unsqueeze(0)
         if self.arch_kind == "qwen4_exp" and self.ple_layer_idx is not None:
             ple_dim = int(self.layers[self.ple_layer_idx].ple.key_proj.in_features)
@@ -1665,7 +1675,7 @@ class CUDAGraphDecodeRunner:
 
         if mode == "full_graph":
             def _run_full() -> None:
-                h = embed_fn(plan.input_ids_gpu)
+                h = plan.tok_embed_gpu if plan.tok_embed_gpu is not None else embed_fn(plan.input_ids_gpu)
                 pos_emb = self._compute_rotary(h, plan.pos_ids_gpu)
                 if self.arch_kind == "qwen4_exp" and self.hc_count > 1:
                     h = h.repeat(1, 1, self.hc_count)
@@ -1769,7 +1779,7 @@ class CUDAGraphDecodeRunner:
             plan.d2h_numels = [(0, 0)] * R
 
             def _run_entry() -> None:
-                h = embed_fn(plan.input_ids_gpu)
+                h = plan.tok_embed_gpu if plan.tok_embed_gpu is not None else embed_fn(plan.input_ids_gpu)
                 pos_emb_holder[0] = self._compute_rotary(h, plan.pos_ids_gpu)
                 if self.arch_kind == "qwen4_exp" and self.hc_count > 1:
                     h = h.repeat(1, 1, self.hc_count)

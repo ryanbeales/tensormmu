@@ -290,6 +290,15 @@ def assess_cartridge_fit(
 
     # IncludeEagle/Lookahead heads + NVRTC/CUDA context/workspace (~1.35 GiB) + 4K initial KV + GDN slabs
     runtime_overhead_gb = 1.35 + base_4k_kv_gb + gdn_state_gb
+    # Subtract CPU-offloaded `embed_tokens` when `TMMU_CPU_EMBED` is active
+    from runtime.mmap_ngram import should_offload_embed_to_cpu
+
+    vocab_sz = int(tc.get("vocab_size") or 0)
+    h_sz = int(tc.get("hidden_size") or 0)
+    embed_bytes = vocab_sz * h_sz * 2  # bf16
+    tie_emb = bool(manifest.get("tie_word_embeddings", False))
+    if should_offload_embed_to_cpu(embed_bytes, vm_mode=requested_vm_mode, tie_word_embeddings=tie_emb):
+        core_disk_gb = max(0.0, core_disk_gb - (embed_bytes / float(1024 ** 3)))
     core_vram_gb = core_disk_gb + runtime_overhead_gb
 
     is_moe = manifest.get("format_version") == "nvm_moe_v1"
@@ -299,18 +308,25 @@ def assess_cartridge_fit(
         first_moe = layers_meta.get(str(compiled_indices[0]), {}) if compiled_indices else {}
         num_experts = int(first_moe.get("num_experts") or tc.get("num_experts", 128))
         top_k = int(tc.get("num_experts_per_tok") or tc.get("top_k_experts") or 8)
+        use_l1_q3 = os.environ.get("TMMU_L1_BITS", "4").strip() == "3"
+        from runtime.moe_tlb_kernels import WINAExpertPageLayout
 
         bytes_per_slot_all_layers = 0
         for l_idx in compiled_indices:
             li = layers_meta.get(str(l_idx), {})
-            p_bytes = int(li.get("page_bytes", 0))
-            if p_bytes <= 0:
-                lay = ContiguousExpertPageLayout.compute(
-                    int(tc.get("hidden_size", 2048)),
-                    int(tc.get("moe_intermediate_size", 512)),
-                    int(manifest.get("expert_group_size", 64)),
-                )
-                p_bytes = lay.page_bytes
+            d_m_l = int(li.get("d_model") or tc.get("hidden_size", 2048))
+            d_i_l = int(li.get("d_ffn") or tc.get("moe_intermediate_size", 512))
+            if use_l1_q3 and d_m_l % 64 == 0:
+                p_bytes = WINAExpertPageLayout.compute(d_m_l, d_i_l, bits=3).page_bytes
+            else:
+                p_bytes = int(li.get("page_bytes", 0))
+                if p_bytes <= 0:
+                    lay = ContiguousExpertPageLayout.compute(
+                        d_m_l,
+                        d_i_l,
+                        int(manifest.get("expert_group_size", 64)),
+                    )
+                    p_bytes = lay.page_bytes
             bytes_per_slot_all_layers += p_bytes
 
         gb_per_slot = bytes_per_slot_all_layers / float(1024 ** 3)

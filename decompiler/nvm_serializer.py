@@ -41,9 +41,11 @@ from runtime.gpu_page_tlb import (
     SharedQuantLUTPool,
 )
 from runtime.mmap_ngram import (
+    CpuOffloadEmbedding,
     MmapNGramEmbedding,
     find_sharded_ngram_keys,
     install_qwen4_exp_patches,
+    should_offload_embed_to_cpu,
     stream_pack_sharded_ngram_to_bin,
 )
 from runtime.moe_expert_tlb import (
@@ -2260,10 +2262,32 @@ def load_nvm_cartridge(
             model.lm_head = qlm
             consumed_base.update({"lm_head.q_weight", "lm_head.scale", "lm_head.wmin", "lm_head.bias"})
 
+        tie_word_embeddings = bool(manifest.get("tie_word_embeddings", False))
         for key in base_keys_set:
             if key in consumed_base:
                 continue
             t = sf.get_tensor(key)
+            if (
+                key.endswith(".embed_tokens.weight")
+                and dev.type == "cuda"
+                and should_offload_embed_to_cpu(
+                    int(t.numel() * dtype.itemsize),
+                    vm_mode=vm_mode,
+                    tie_word_embeddings=tie_word_embeddings,
+                )
+            ):
+                emb_qual = key[: -len(".weight")]
+                emb_parent, emb_attr = _get_parent_and_attr(model, emb_qual)
+                orig_emb = getattr(emb_parent, emb_attr, None)
+                pad_idx = getattr(orig_emb, "padding_idx", None)
+                t_cpu = t.to(device="cpu", dtype=dtype).contiguous() if t.is_floating_point() else t.to(device="cpu").contiguous()
+                cpu_emb = CpuOffloadEmbedding(t_cpu, output_device=dev, padding_idx=pad_idx)
+                setattr(emb_parent, emb_attr, cpu_emb)
+                print(
+                    f"[TensorMMU] Offloaded `{emb_qual}` ({cpu_emb.offloaded_gb:.2f} GiB) to CPU RAM (0 B VRAM).",
+                    flush=True,
+                )
+                continue
             t_gpu = (
                 t.to(device=dev, dtype=dtype, non_blocking=True).contiguous()
                 if t.is_floating_point()

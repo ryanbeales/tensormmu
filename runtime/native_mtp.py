@@ -354,9 +354,10 @@ class NativeMTPModule(nn.Module):
         prev_hidden: torch.Tensor,  # [1, 1, input_hidden_dim] bf16
         pos_id: torch.Tensor,  # [1, 1] int64
         past_len_gpu: torch.Tensor,  # [1] int32
+        emb_override: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Single MTP draft step: `(tok_id, prev_hidden) -> (next_hidden, pred_tok_id, pred_conf)`."""
-        emb = self._get_embed_tokens()(tok_id)
+        emb = emb_override if emb_override is not None else self._get_embed_tokens()(tok_id)
         fused = self._fuse_mtp_input(emb, prev_hidden)
         out_h = self._forward_layer_single_token(fused, pos_id, past_len_gpu)
         if self.is_qwen4_exp:
@@ -590,7 +591,13 @@ class NativeMTPModule(nn.Module):
             return True
 
         self.ensure_kv_capacity(max(4096, self.cur_seq_len + 64))
+        embed_fn = self._get_embed_tokens()
         self._stat_tok_id = torch.zeros((1, 1), dtype=torch.int64, device=self.device)
+        self._stat_tok_emb = (
+            torch.zeros((1, 1, self.hidden_size), dtype=self.dtype, device=self.device)
+            if hasattr(embed_fn, "lookup_into_gpu")
+            else None
+        )
         self._stat_hidden = torch.zeros((1, 1, self.input_hidden_dim), dtype=self.dtype, device=self.device)
         self._stat_pos_id = torch.zeros((1, 1), dtype=torch.int64, device=self.device)
         self._stat_past_len = torch.zeros((1,), dtype=torch.int32, device=self.device)
@@ -607,7 +614,8 @@ class NativeMTPModule(nn.Module):
 
         for _ in range(2):
             nh, pt, cf = self._forward_step_body(
-                self._stat_tok_id, self._stat_hidden, self._stat_pos_id, self._stat_past_len
+                self._stat_tok_id, self._stat_hidden, self._stat_pos_id, self._stat_past_len,
+                emb_override=self._stat_tok_emb,
             )
             self._stat_out_hidden.copy_(nh)
             self._stat_out_tok.copy_(pt.view(1))
@@ -617,7 +625,8 @@ class NativeMTPModule(nn.Module):
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             nh, pt, cf = self._forward_step_body(
-                self._stat_tok_id, self._stat_hidden, self._stat_pos_id, self._stat_past_len
+                self._stat_tok_id, self._stat_hidden, self._stat_pos_id, self._stat_past_len,
+                emb_override=self._stat_tok_emb,
             )
             self._stat_out_hidden.copy_(nh)
             self._stat_out_tok.copy_(pt.view(1))
@@ -671,6 +680,8 @@ class NativeMTPModule(nn.Module):
                     and self._done_event is not None
                 )
                 self._stat_tok_id.fill_(tok_cur)
+                if getattr(self, "_stat_tok_emb", None) is not None:
+                    self._get_embed_tokens().lookup_into_gpu([tok_cur], self._stat_tok_emb)
                 self._stat_hidden.copy_(h_cur)
                 self._stat_pos_id.fill_(pos)
                 self._stat_past_len.fill_(pos)

@@ -750,6 +750,67 @@ extern "C" __global__ void moe_pack_routes_wina_kernel(
     }
 }
 
+extern "C" __global__ void moe_pack_routes_q3_l1_l2_kernel(
+    const long long* __restrict__ top_k_index,  // [T * K]
+    const float* __restrict__ top_k_weights,    // [T * K]
+    const int* __restrict__ expert_to_slot,     // [num_experts]: >=0 L1 Q3 VRAM, <=-2 L2 Q3 WINA, -1 unmapped
+    int* __restrict__ wina_l1_slots,            // [MAX_ACTIVE]
+    int* __restrict__ wina_l1_tok_ids,          // [MAX_ACTIVE]
+    int* __restrict__ wina_l1_pair_ids,         // [MAX_ACTIVE]
+    float* __restrict__ wina_l1_weights,        // [MAX_ACTIVE]
+    int* __restrict__ wina_num_l1_out,          // [1]
+    int* __restrict__ wina_l2_slots,            // [MAX_ACTIVE]
+    int* __restrict__ wina_l2_tok_ids,          // [MAX_ACTIVE]
+    int* __restrict__ wina_l2_pair_ids,         // [MAX_ACTIVE]
+    float* __restrict__ wina_l2_weights,        // [MAX_ACTIVE]
+    int* __restrict__ wina_num_l2_out,          // [1]
+    float* __restrict__ partial_f32,            // [T * K * d_model]
+    int T,
+    int K,
+    int num_experts,
+    int d_model
+) {
+    const int tid = threadIdx.x;
+    const int total_partial = T * K * d_model;
+    for (int i = tid; i < total_partial; i += blockDim.x) {
+        partial_f32[i] = 0.0f;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int num_l1 = 0;
+        int num_l2 = 0;
+        const int total_pairs = T * K;
+        for (int idx = 0; idx < total_pairs; ++idx) {
+            const int t = idx / K;
+            const int e = (int)top_k_index[idx];
+            if (e < 0 || e >= num_experts) continue;
+            const int slot = expert_to_slot[e];
+            if (slot == -1) continue;
+            const float w = top_k_weights[idx];
+            if (slot >= 0) {
+                if (num_l1 < 128) {
+                    wina_l1_slots[num_l1] = slot;
+                    wina_l1_tok_ids[num_l1] = t;
+                    wina_l1_pair_ids[num_l1] = idx;
+                    wina_l1_weights[num_l1] = w;
+                    num_l1++;
+                }
+            } else if (slot <= -2) {
+                if (num_l2 < 128) {
+                    wina_l2_slots[num_l2] = -2 - slot;
+                    wina_l2_tok_ids[num_l2] = t;
+                    wina_l2_pair_ids[num_l2] = idx;
+                    wina_l2_weights[num_l2] = w;
+                    num_l2++;
+                }
+            }
+        }
+        *wina_num_l1_out = num_l1;
+        *wina_num_l2_out = num_l2;
+    }
+}
+
 __device__ __forceinline__ float wina_dot_q4_grp64_bf16(
     const uint4* __restrict__ q4_u4,
     unsigned int mn_sc_packed,
@@ -1443,6 +1504,7 @@ def get_or_compile_moe_tlb_kernels(device: torch.device) -> Dict[str, Any]:
             "moe_uint4_down_accum_kernel",
             "moe_f32_to_bf16_kernel",
             "moe_pack_routes_wina_kernel",
+            "moe_pack_routes_q3_l1_l2_kernel",
             "moe_wina_gate_q4_kernel",
             "moe_wina_select_top_kernel",
             "moe_wina_up_down_q4_kernel",
@@ -1646,7 +1708,12 @@ class SharedMoEWorkspace:
         self.prefill_wina_stage = torch.empty((0,), dtype=torch.uint8, device=device)
         self.prefill_out_f32 = torch.empty((0,), dtype=torch.float32, device=device)
 
-        # Compact GPU scratch buffers for `UINT4-WINA` L2 Zero-Copy conditional neuron fetch (< 1.5 MiB)
+        # Compact GPU scratch buffers for `UINT4-WINA` / `UINT3-WINA` L1 & L2 Zero-Copy conditional fetch (< 1.5 MiB)
+        self.wina_l1_slots = torch.zeros((MAX_ACTIVE_UNIQUE,), dtype=torch.int32, device=device)
+        self.wina_l1_tok_ids = torch.zeros((MAX_ACTIVE_UNIQUE,), dtype=torch.int32, device=device)
+        self.wina_l1_pair_ids = torch.zeros((MAX_ACTIVE_UNIQUE,), dtype=torch.int32, device=device)
+        self.wina_l1_weights = torch.zeros((MAX_ACTIVE_UNIQUE,), dtype=torch.float32, device=device)
+        self.wina_num_l1 = torch.zeros((1,), dtype=torch.int32, device=device)
         self.wina_l2_slots = torch.zeros((MAX_ACTIVE_UNIQUE,), dtype=torch.int32, device=device)
         self.wina_l2_tok_ids = torch.zeros((MAX_ACTIVE_UNIQUE,), dtype=torch.int32, device=device)
         self.wina_l2_pair_ids = torch.zeros((MAX_ACTIVE_UNIQUE,), dtype=torch.int32, device=device)
@@ -1999,6 +2066,72 @@ class MoETLBLayerLauncher:
                 ],
                 refs,
             )
+            self._args_pack_q3_l1_l2 = self._build_c_args(
+                [
+                    self._topk_idx_ptr,
+                    self._topk_w_ptr,
+                    self._exp_to_slot_ptr,
+                    self._ws.wina_l1_slots,
+                    self._ws.wina_l1_tok_ids,
+                    self._ws.wina_l1_pair_ids,
+                    self._ws.wina_l1_weights,
+                    self._ws.wina_num_l1,
+                    self._ws.wina_l2_slots,
+                    self._ws.wina_l2_tok_ids,
+                    self._ws.wina_l2_pair_ids,
+                    self._ws.wina_l2_weights,
+                    self._ws.wina_num_l2,
+                    self._partial_ptr,
+                    self._T,
+                    self._K,
+                    self.num_experts,
+                    lay.d_model,
+                ],
+                refs,
+            )
+            self._args_l1_wina_gate = self._build_c_args(
+                [
+                    self._x_ptr,
+                    self._tlb_ptr,
+                    self._ws.wina_l1_slots,
+                    self._ws.wina_l1_tok_ids,
+                    self._ws.wina_num_l1,
+                    self._ws.wina_gate_act,
+                    self._ws.wina_scores,
+                    wl.d_model,
+                    wl.d_ffn,
+                    wl.n_groups_d,
+                    wl.row_bytes,
+                    wl.page_bytes,
+                    wl.off_gate,
+                    wl.off_wina_norm,
+                    self.act_kind,
+                ],
+                refs,
+            )
+            self._args_l1_wina_ud = self._build_c_args(
+                [
+                    self._x_ptr,
+                    self._tlb_ptr,
+                    self._ws.wina_l1_slots,
+                    self._ws.wina_l1_tok_ids,
+                    self._ws.wina_l1_pair_ids,
+                    self._ws.wina_l1_weights,
+                    self._ws.wina_num_l1,
+                    self._ws.wina_gate_act,
+                    self._ws.wina_active_neurons,
+                    self._partial_ptr,
+                    wl.d_model,
+                    wl.d_ffn,
+                    wl.d_ffn,  # k_keep == d_ffn (100% of neurons in L1, zero pruning!)
+                    wl.n_groups_d,
+                    wl.row_bytes,
+                    wl.slab_bytes,
+                    wl.page_bytes,
+                    wl.off_slabs,
+                ],
+                refs,
+            )
         self._refs = refs
         self._bound_ws_version = self._ws.version
         self._bound_tlb_ptr = tlb_pages.data_ptr()
@@ -2014,6 +2147,7 @@ class MoETLBLayerLauncher:
         l2_zero_copy_dev_ptr: int = 0,
         l2_wina_dev_ptr: int = 0,
         wina_keep_ratio: float = 1.0,
+        l1_is_wina_q3: bool = False,
     ) -> None:
         T = int(x_bf16.shape[0])
         K = int(top_k_idx_i64.shape[1])
@@ -2044,6 +2178,48 @@ class MoETLBLayerLauncher:
 
         max_u = min(self.num_experts, T * K, MAX_ACTIVE_UNIQUE)
         smem_bytes = min(T, MAX_FUSED_DECODE_TOKENS) * 1024 * 4
+
+        if l1_is_wina_q3 and self.wina_layout is not None and self.wina_layout.bits == 3:
+            max_pairs = min(T * K, MAX_ACTIVE_UNIQUE)
+            r0 = libcuda.cuLaunchKernel(
+                self._kd["moe_pack_routes_q3_l1_l2_kernel"].func,
+                1, 1, 1, 256, 1, 1, 0, stream_h, self._args_pack_q3_l1_l2, None,
+            )
+            # L1 VRAM hits (`slot >= 0`) run full 100%-neuron UINT3 kernels (`k_keep == d_ffn`)
+            rl1_g = libcuda.cuLaunchKernel(
+                self._kd["moe_wina_gate_q3_kernel"].func,
+                self._grid_gu_x, max_pairs, 1, 128, 1, 1, 0, stream_h, self._args_l1_wina_gate, None,
+            )
+            rl1_u = libcuda.cuLaunchKernel(
+                self._kd["moe_wina_up_down_q3_kernel"].func,
+                (self.wina_layout.d_ffn + 3) // 4, max_pairs, 1, 128, 1, 1, 0, stream_h, self._args_l1_wina_ud, None,
+            )
+            rw0 = rw1 = rw2 = 0
+            if l2_wina_dev_ptr != 0:
+                k_keep = max(1, min(self.layout.d_ffn, int(round(self.layout.d_ffn * float(wina_keep_ratio)))))
+                self._wina_k_keep.value = k_keep
+                rw0 = libcuda.cuLaunchKernel(
+                    self._kd["moe_wina_gate_q3_kernel"].func,
+                    self._grid_gu_x, max_pairs, 1, 128, 1, 1, 0, stream_h, self._args_wina_gate, None,
+                )
+                if k_keep < self.layout.d_ffn:
+                    rw1 = libcuda.cuLaunchKernel(
+                        self._kd["moe_wina_select_top_kernel"].func,
+                        max_pairs, 1, 1, 256, 1, 1, 0, stream_h, self._args_wina_sel, None,
+                    )
+                rw2 = libcuda.cuLaunchKernel(
+                    self._kd["moe_wina_up_down_q3_kernel"].func,
+                    (k_keep + 3) // 4, max_pairs, 1, 128, 1, 1, 0, stream_h, self._args_wina_ud, None,
+                )
+            grid_ep = (tot_el + 255) // 256
+            r3 = libcuda.cuLaunchKernel(
+                self._kd["moe_f32_to_bf16_kernel"].func,
+                grid_ep, 1, 1, 256, 1, 1, 0, stream_h, self._args_ep, None,
+            )
+            if (r0 | rl1_g | rl1_u | rw0 | rw1 | rw2 | r3) != 0:
+                raise RuntimeError(f"MoE INT3-L1 kernel launch failed: r=({r0},{rl1_g},{rl1_u},{rw0},{rw1},{rw2},{r3})")
+            return
+
         use_wina = (
             l2_wina_dev_ptr != 0
             and self.wina_layout is not None

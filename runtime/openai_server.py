@@ -1347,10 +1347,10 @@ class TensorMMUEngine:
             prev_demand_misses = 0
             l3_misses_per_tok_ema = 32.0
             try:
-                mtp_warm_k = max(1, min(3, int(os.environ.get("TMMU_MTP_WARM_K", "2").strip() or "2")))
+                mtp_warm_k = max(1, min(6, int(os.environ.get("TMMU_MTP_WARM_K", "4").strip() or "4")))
             except ValueError:
-                mtp_warm_k = 2
-            mtp_warm_miss_thresh = max(8.0, 0.28 * float(len(self.paged_layers)))
+                mtp_warm_k = 4
+            mtp_warm_miss_thresh = max(12.0, 0.45 * float(len(self.paged_layers)))
 
             if first_tok in eos_ids:
                 finish_reason = "stop"
@@ -1471,14 +1471,14 @@ class TensorMMUEngine:
                                 and all(getattr(m.tlb_cache, "all_experts_mapped", False) for m in self.paged_layers.values())
                             )
                             if all_mapped_now:
-                                k_mtp = min(3, k_budget)
+                                k_mtp = min(max(4, mtp_warm_k), k_budget)
                                 min_c = 0.25
-                            elif mtp_warm_k > 1 and forward_steps >= 4 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
+                            elif mtp_warm_k > 1 and forward_steps >= 2 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
                                 k_mtp = min(mtp_warm_k, k_budget)
-                                min_c = 0.45
+                                min_c = 0.30
                             else:
-                                k_mtp = min(1, k_budget)
-                                min_c = 0.55
+                                k_mtp = min(2, k_budget)
+                                min_c = 0.35
                             draft_toks, _ = self.native_mtp.draft_k_tokens(
                                 last_tok_id=last_tok,
                                 last_hidden=h_verified,
@@ -1504,14 +1504,14 @@ class TensorMMUEngine:
                                 and all(getattr(m.tlb_cache, "all_experts_mapped", False) for m in self.paged_layers.values())
                             )
                             if all_mapped_now:
-                                k_mtp = min(3, k_budget)
+                                k_mtp = min(max(4, mtp_warm_k), k_budget)
                                 min_c = 0.25
-                            elif mtp_warm_k > 1 and forward_steps >= 4 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
+                            elif mtp_warm_k > 1 and forward_steps >= 2 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
                                 k_mtp = min(mtp_warm_k, k_budget)
-                                min_c = 0.45
+                                min_c = 0.30
                             else:
-                                k_mtp = min(1, k_budget)
-                                min_c = 0.55
+                                k_mtp = min(2, k_budget)
+                                min_c = 0.35
                             cand_mtp, _ = self.native_mtp.draft_k_tokens(
                                 last_tok_id=last_tok,
                                 last_hidden=h_verified,

@@ -342,6 +342,7 @@ def repack_uint4_page_to_wina_q3(
     wina_layout: WINAExpertPageLayout,
     device: torch.device,
     lut_uint4: Optional[torch.Tensor] = None,
+    keep_on_gpu: bool = False,
 ) -> torch.Tensor:
     """Repacks an existing `ContiguousExpertPageLayout` page into 3-bit neuron-major `UINT3-WINA` format on GPU."""
     pg = page_u8_cpu_or_gpu.to(device=device, non_blocking=False)
@@ -408,7 +409,12 @@ def repack_uint4_page_to_wina_q3(
     out_pg[wina_layout.off_wina_norm : wina_layout.off_wina_norm + d_i * 2].copy_(dn_col_norms.view(torch.uint8).reshape(-1))
     slabs = torch.cat([up_rows, dn_rows], dim=1)
     out_pg[wina_layout.off_slabs : wina_layout.off_slabs + d_i * wina_layout.slab_bytes].copy_(slabs.reshape(-1))
-    return out_pg.cpu()
+    return out_pg if keep_on_gpu else out_pg.cpu()
+
+
+def get_default_l1_bits() -> int:
+    raw = os.environ.get("TMMU_L1_BITS", "4").strip()
+    return 3 if raw == "3" else 4
 
 
 def get_default_l2_wina_bits() -> int:
@@ -448,6 +454,16 @@ class GPUExpertTLBCache(nn.Module):
         self.host_expert_pages = host_expert_pages
         self.dma_stream = dma_stream
 
+        req_l1_bits = get_default_l1_bits()
+        req_l2_bits = 3 if req_l1_bits == 3 else get_default_l2_wina_bits()
+        self.wina_layout: Optional[WINAExpertPageLayout] = (
+            WINAExpertPageLayout.compute(layout.d_model, layout.d_ffn, bits=req_l2_bits)
+            if (layout.d_model % 64 == 0)
+            else None
+        )
+        self.l1_bits: int = 3 if (req_l1_bits == 3 and self.wina_layout is not None and self.wina_layout.bits == 3) else 4
+        self.l1_page_bytes: int = int(self.wina_layout.page_bytes) if self.l1_bits == 3 and self.wina_layout is not None else self.bytes_per_page
+
         if expert_freq_rank is not None:
             self.freq_rank_list: List[int] = [int(x) for x in expert_freq_rank.detach().cpu().tolist()]
         else:
@@ -455,7 +471,7 @@ class GPUExpertTLBCache(nn.Module):
 
         self.register_buffer(
             "tlb_pages",
-            torch.empty((self.tlb_slots, self.bytes_per_page), dtype=torch.uint8, device=device),
+            torch.empty((self.tlb_slots, self.l1_page_bytes), dtype=torch.uint8, device=device),
             persistent=False,
         )
         self.register_buffer(
@@ -494,11 +510,6 @@ class GPUExpertTLBCache(nn.Module):
         self.l2_wina_pinned_pages: Optional[torch.Tensor] = None
         self.l2_wina_dev_ptr: int = 0
         self._l2_zc_handle: Optional[PinnedZeroCopyBuffer] = None
-        self.wina_layout: Optional[WINAExpertPageLayout] = (
-            WINAExpertPageLayout.compute(layout.d_model, layout.d_ffn, bits=get_default_l2_wina_bits())
-            if (layout.d_model % 64 == 0)
-            else None
-        )
         self.wina_keep_ratio: float = get_default_l2_wina_ratio()
         self._l2_lut_uint4: Optional[torch.Tensor] = None
         self._l2_aliases_host_pages: bool = False
@@ -802,6 +813,16 @@ class GPUExpertTLBCache(nn.Module):
             "distinct_pages": float(len(self._distinct_pages)),
         }
 
+    def _write_staged_to_l1(self, slot: int, src: torch.Tensor) -> None:
+        """Copies `src` into `tlb_pages[slot]`, repacking INT4 -> UINT3-WINA on GPU if `l1_bits == 3`."""
+        if self.l1_bits == 3 and self.wina_layout is not None and int(src.numel()) != self.l1_page_bytes:
+            q3_gpu = repack_uint4_page_to_wina_q3(
+                src, self.layout, self.wina_layout, self.device, lut_uint4=self._l2_lut_uint4, keep_on_gpu=True
+            )
+            self.tlb_pages[slot].copy_(q3_gpu, non_blocking=True)
+        else:
+            self.tlb_pages[slot].copy_(src, non_blocking=True)
+
     def _copy_host_expert_to_l1_slot(
         self,
         slot: int,
@@ -811,23 +832,27 @@ class GPUExpertTLBCache(nn.Module):
     ) -> None:
         """Copies `exp_id` into `tlb_pages[slot]` via L2 pinned memory or the 22.9 GB/s pinned DMA staging ring."""
         l2_h = self._expert_l2_home[exp_id]
-        if l2_h >= 0 and self.l2_pinned_pages is not None:
+        if self.l1_bits == 3 and l2_h >= 0 and self.l2_wina_pinned_pages is not None:
+            # Zero-repack direct DMA promotion from L2 UINT3-WINA RAM -> L1 UINT3 VRAM!
+            self.tlb_pages[slot].copy_(self.l2_wina_pinned_pages[l2_h], non_blocking=True)
+            return
+        if self.l1_bits == 4 and l2_h >= 0 and self.l2_pinned_pages is not None:
             self.tlb_pages[slot].copy_(self.l2_pinned_pages[l2_h], non_blocking=True)
             return
         src = self.host_expert_pages[exp_id]
         if src.is_pinned():
-            self.tlb_pages[slot].copy_(src, non_blocking=True)
+            self._write_staged_to_l1(slot, src)
             return
         if ws is not None and ws.pinned_dma_stage.numel() > 0:
             r_slot, stage = ws.acquire_pinned_stage_slot(self.bytes_per_page)
             stage.copy_(src)
-            self.tlb_pages[slot].copy_(stage, non_blocking=True)
+            self._write_staged_to_l1(slot, stage)
             eff_s = dma_stream if dma_stream is not None else (
                 torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
             )
             ws.record_stage_slot(r_slot, eff_s)
         else:
-            self.tlb_pages[slot].copy_(src, non_blocking=True)
+            self._write_staged_to_l1(slot, src)
 
     def seed_default_experts(self) -> None:
         """Pre-populates GPU L1 TLB slots with the Top-`S` calibration-frequent experts."""
@@ -876,7 +901,7 @@ class GPUExpertTLBCache(nn.Module):
         self.tlb_slots = target
         if target > 0:
             self.tlb_pages = torch.empty(
-                (target, self.bytes_per_page), dtype=torch.uint8, device=self.device
+                (target, self.l1_page_bytes), dtype=torch.uint8, device=self.device
             )
             self._is_allocated = True
             if seed:
@@ -1007,7 +1032,7 @@ class GPUExpertTLBCache(nn.Module):
             if self._has_compute_read_event and self._compute_read_event is not None:
                 stream.wait_event(self._compute_read_event)
             for vic, pinned_src, r_slot in staged_pairs:
-                self.tlb_pages[vic].copy_(pinned_src, non_blocking=True)
+                self._write_staged_to_l1(vic, pinned_src)
                 if r_slot >= 0:
                     ws.record_stage_slot(r_slot, stream)
             self.gpu_expert_to_slot.copy_(slot_snap, non_blocking=True)
@@ -1235,7 +1260,7 @@ class GPUExpertTLBCache(nn.Module):
                 for dst_l2_pinned, src_l1_vram in demote_d2h_pairs:
                     dst_l2_pinned.copy_(src_l1_vram, non_blocking=True)
                 for vic, pinned_src, r_slot in staged_pairs:
-                    self.tlb_pages[vic].copy_(pinned_src, non_blocking=True)
+                    self._write_staged_to_l1(vic, pinned_src)
                     if r_slot >= 0 and ws is not None:
                         ws.record_stage_slot(r_slot, stream)
                 self.gpu_expert_to_slot.copy_(slot_snap, non_blocking=True)
@@ -1247,7 +1272,7 @@ class GPUExpertTLBCache(nn.Module):
             for dst_l2_pinned, src_l1_vram in demote_d2h_pairs:
                 dst_l2_pinned.copy_(src_l1_vram, non_blocking=True)
             for vic, pinned_src, r_slot in staged_pairs:
-                self.tlb_pages[vic].copy_(pinned_src, non_blocking=True)
+                self._write_staged_to_l1(vic, pinned_src)
                 if r_slot >= 0 and ws is not None:
                     ws.record_stage_slot(r_slot, cur_s)
             self.gpu_expert_to_slot.copy_(slot_snap, non_blocking=True)
@@ -1797,7 +1822,7 @@ class SparseMoETLBExperts(nn.Module):
         has_l2_wina = l2_wina_ptr != 0 and l2_wina_pages is not None and wina_lay is not None
         n_exp = self.num_experts
         page_bytes = self.layout.page_bytes
-        extra_wina_bytes = wina_lay.page_bytes if has_l2_wina and wina_lay is not None else 0
+        extra_wina_bytes = wina_lay.page_bytes if (has_l2_wina or self.tlb_cache.l1_bits == 3) and wina_lay is not None else 0
 
         for c_start in range(0, T_total, PREFILL_MAX_CHUNK_TOKENS):
             c_end = min(T_total, c_start + PREFILL_MAX_CHUNK_TOKENS)
@@ -1824,6 +1849,7 @@ class SparseMoETLBExperts(nn.Module):
             cnt_list: List[int] = counts_t.tolist()
 
             mapped_slices: List[Tuple[int, int, int]] = []
+            l1_q3_stage_spans: List[Tuple[int, int, int]] = []
             wina_zc_pairs: List[Tuple[int, int, int, float]] = []
             wina_stage_spans: List[Tuple[int, int, int]] = []
             cold_spans: List[Tuple[int, int, int]] = []
@@ -1837,8 +1863,11 @@ class SparseMoETLBExperts(nn.Module):
                         self.tlb_cache._page_hits += 1
                         self.tlb_cache._access_clock += 1
                         self.tlb_cache._slot_last_used[l1_slot] = self.tlb_cache._access_clock
-                        for sub in range(pos, end_p, MAX_FUSED_DECODE_TOKENS):
-                            mapped_slices.append((l1_slot, sub, min(end_p - sub, MAX_FUSED_DECODE_TOKENS)))
+                        if self.tlb_cache.l1_bits == 3 and wina_lay is not None:
+                            l1_q3_stage_spans.append((l1_slot, pos, end_p))
+                        else:
+                            for sub in range(pos, end_p, MAX_FUSED_DECODE_TOKENS):
+                                mapped_slices.append((l1_slot, sub, min(end_p - sub, MAX_FUSED_DECODE_TOKENS)))
                     elif has_l2_wina and l2_home[e_id] >= 0:
                         assert wina_lay is not None
                         l2_idx = l2_home[e_id]
@@ -1896,6 +1925,37 @@ class SparseMoETLBExperts(nn.Module):
                         pair_ids_list=[p[2] for p in sub_p],
                         weights_list=[p[3] for p in sub_p],
                     )
+            if l1_q3_stage_spans:
+                assert wina_lay is not None
+                w_pg_b = wina_lay.page_bytes
+                stage_wina_2d = ws.prefill_wina_stage[: PREFILL_STAGE_SLOTS * w_pg_b].view(PREFILL_STAGE_SLOTS, w_pg_b)
+                stage_u4_2d = ws.prefill_page_stage[: PREFILL_STAGE_SLOTS * page_bytes].view(
+                    PREFILL_STAGE_SLOTS, page_bytes
+                )
+                l1_pg = self.tlb_cache.tlb_pages
+                for b_idx in range(0, len(l1_q3_stage_spans), PREFILL_STAGE_SLOTS):
+                    batch_w = l1_q3_stage_spans[b_idx : b_idx + PREFILL_STAGE_SLOTS]
+                    l1_slices: List[Tuple[int, int, int]] = []
+                    for local_slot, (l1_slot, sp_s, sp_e) in enumerate(batch_w):
+                        stage_wina_2d[local_slot].copy_(l1_pg[l1_slot], non_blocking=True)
+                        for sub in range(sp_s, sp_e, MAX_FUSED_DECODE_TOKENS):
+                            l1_slices.append((local_slot, sub, min(sp_e - sub, MAX_FUSED_DECODE_TOKENS)))
+                    self._cuda_launcher.launch_unpack_wina_pages(
+                        wina_src_ptr=stage_wina_2d.data_ptr(),
+                        u4_dst_ptr=stage_u4_2d.data_ptr(),
+                        num_pages=len(batch_w),
+                    )
+                    self._run_packed_slice_waves(
+                        x_chunk_bf16=x_chunk,
+                        tlb_pages_ptr=stage_u4_2d.data_ptr(),
+                        l2_dev_ptr=0,
+                        partial_f32_ptr=partial_ptr,
+                        slice_items=l1_slices,
+                        tok_np=tok_np,
+                        pair_np=pair_np,
+                        w_np=w_np,
+                    )
+
             if wina_stage_spans:
                 assert l2_wina_pages is not None and wina_lay is not None
                 w_pg_b = wina_lay.page_bytes
@@ -2086,6 +2146,7 @@ class SparseMoETLBExperts(nn.Module):
                     l2_zero_copy_dev_ptr=self.tlb_cache.l2_zero_copy_dev_ptr,
                     l2_wina_dev_ptr=self.tlb_cache.l2_wina_dev_ptr,
                     wina_keep_ratio=self.tlb_cache.wina_keep_ratio,
+                    l1_is_wina_q3=(self.tlb_cache.l1_bits == 3),
                 )
                 self.tlb_cache.record_compute_read(torch.cuda.current_stream(x_bf.device))
                 self._dispatch_queued_lookahead()
