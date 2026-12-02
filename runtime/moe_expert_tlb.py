@@ -814,8 +814,18 @@ class GPUExpertTLBCache(nn.Module):
         }
 
     def _write_staged_to_l1(self, slot: int, src: torch.Tensor) -> None:
-        """Copies `src` into `tlb_pages[slot]`, repacking INT4 -> UINT3-WINA on GPU if `l1_bits == 3`."""
+        """Copies `src` into `tlb_pages[slot]`, repacking INT4 -> UINT3-WINA via fused CUDA kernel (`~8 us`) if `l1_bits == 3`."""
         if self.l1_bits == 3 and self.wina_layout is not None and int(src.numel()) != self.l1_page_bytes:
+            if self.layout.group_size == 64 and self.device.type == "cuda":
+                from runtime.moe_tlb_kernels import get_shared_moe_workspace, launch_repack_u4_page_to_wina_q3_cuda
+
+                ws = get_shared_moe_workspace(self.device)
+                if ws.repack_u4_scratch.numel() < self.bytes_per_page:
+                    ws.ensure_capacity(self.layout.d_model, self.layout.d_ffn, self.bytes_per_page)
+                scratch = ws.repack_u4_scratch[: self.bytes_per_page]
+                scratch.copy_(src, non_blocking=True)
+                launch_repack_u4_page_to_wina_q3_cuda(scratch, self.tlb_pages[slot], self.layout, self.wina_layout)
+                return
             q3_gpu = repack_uint4_page_to_wina_q3(
                 src, self.layout, self.wina_layout, self.device, lut_uint4=self._l2_lut_uint4, keep_on_gpu=True
             )

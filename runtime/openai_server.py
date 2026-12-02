@@ -1475,10 +1475,10 @@ class TensorMMUEngine:
                                 min_c = 0.25
                             elif mtp_warm_k > 1 and forward_steps >= 2 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
                                 k_mtp = min(mtp_warm_k, k_budget)
-                                min_c = 0.30
+                                min_c = 0.45
                             else:
                                 k_mtp = min(2, k_budget)
-                                min_c = 0.35
+                                min_c = 0.50
                             draft_toks, _ = self.native_mtp.draft_k_tokens(
                                 last_tok_id=last_tok,
                                 last_hidden=h_verified,
@@ -1508,10 +1508,10 @@ class TensorMMUEngine:
                                 min_c = 0.25
                             elif mtp_warm_k > 1 and forward_steps >= 2 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
                                 k_mtp = min(mtp_warm_k, k_budget)
-                                min_c = 0.30
+                                min_c = 0.45
                             else:
                                 k_mtp = min(2, k_budget)
-                                min_c = 0.35
+                                min_c = 0.50
                             cand_mtp, _ = self.native_mtp.draft_k_tokens(
                                 last_tok_id=last_tok,
                                 last_hidden=h_verified,
