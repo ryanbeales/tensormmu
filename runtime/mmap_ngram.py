@@ -188,6 +188,7 @@ def install_qwen4_exp_patches(model: nn.Module) -> int:
             position_embeddings: Tuple[torch.Tensor, torch.Tensor],
             attention_mask: torch.Tensor,
             cache: Any = None,
+            **kwargs: Any,
         ) -> torch.Tensor:
             from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
