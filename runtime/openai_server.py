@@ -1656,8 +1656,9 @@ class TensorMMUEngine:
 
                     last_valid_pos = max(0, valid_kv_added - 1)
                     h_verified = h_step_all[:, last_valid_pos : last_valid_pos + 1, :].clone()
-                    for pos_i in range(max(1, valid_kv_added)):
-                        c_ema.mul_(0.75).add_(h_step_all[:, pos_i : pos_i + 1, :], alpha=0.25)
+                    if c_ema.shape[-1] == h_step_all.shape[-1]:
+                        for pos_i in range(max(1, valid_kv_added)):
+                            c_ema.mul_(0.75).add_(h_step_all[:, pos_i : pos_i + 1, :], alpha=0.25)
                     cur_demand_misses = sum(int(getattr(m.tlb_cache, "_demand_misses", 0)) for m in self.paged_layers.values())
                     step_l3_misses = max(0, cur_demand_misses - prev_demand_misses)
                     prev_demand_misses = cur_demand_misses
