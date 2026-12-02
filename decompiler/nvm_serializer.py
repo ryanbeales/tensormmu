@@ -2272,7 +2272,7 @@ def load_nvm_cartridge(
                 and dev.type == "cuda"
                 and should_offload_embed_to_cpu(
                     int(t.numel() * dtype.itemsize),
-                    vm_mode=vm_mode,
+                    vm_mode=mode,
                     tie_word_embeddings=tie_word_embeddings,
                 )
             ):
