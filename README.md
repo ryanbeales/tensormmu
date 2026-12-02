@@ -6,23 +6,38 @@
 
 Modern CPUs do not require an entire binary to fit in L1/L2 cache before executing an instruction — they rely on a **Memory Management Unit (MMU)**, **Translation Lookaside Buffer (TLB)**, and tiered caches (`L1 -> L2 -> RAM -> NVMe`).
 
-**TensorMMU** applies that exact computer-architecture design to Sparse Mixture-of-Experts (`MoE`) LLMs such as **`Qwen/Qwen3-Next-80B-A3B-Instruct`** (`512` experts/layer, `1.95%` active per token) and **`google/gemma-4-26B-A4B-it`** (`128` experts/layer, `6.25%` active per token):
+**TensorMMU** applies that exact computer-architecture design to Sparse Mixture-of-Experts (`MoE`) LLMs such as **`Qwen/Qwen3.8-Flash-Next`** (`167B` total / `6B` active, `512` experts/layer + `95.4 GiB` NVMe-mmap N-gram PLE + 4-stream hyper-connections), **`Qwen/Qwen3-Next-80B-A3B-Instruct`** (`80B` total / `3B` active, `512` experts/layer), and **`google/gemma-4-26B-A4B-it`** (`26B` total / `3.8B` active, `128` experts/layer):
 
-- **L1 GPU VRAM TLB Cache (`1,008 GB/s` on RTX 4090 / `3.35 TB/s` on H100):** Keeps the always-active trunk + hottest `K` 4 KB-aligned `UINT4` expert pages resident on GPU, with hybrid-KV VRAM reclamation (`186–191` L1 slots on 24 GB) and persistent warm TLB profiles (`warm_tlb_profile.json`).
-- **L2 Zero-Copy Pinned DDR5 (`cuMemHostAlloc` + `UINT4-WINA` / `UINT3-WINA`):** Allocates exact-byte device-mapped pinned RAM (zero PyTorch power-of-2 slab waste) and runs Gate-First conditional neuron-major PCIe fetch (`UINT3-WINA` shrinks L2 pages `-30%` to `1.316 MiB`, fitting `206` experts/layer in `12.7 GiB` DDR5).
-- **L3 NVMe Pinned DMA Ring + Hardware-Tier Cold Expert Dropping:** Streams unmapped cold misses behind Shared-MLP compute with Cross-Layer `INT8` Lookahead Routers, while CUDA-Graphed `prune_cold_l3_routes` skips tiny-weight unmapped L3 outliers (`slot == -1`) on GPU with zero syncs.
-- **CUDA-Graphed Native `mtp.*` + `PLD` Two-Tier Speculative Decoding:** Loads official Hugging Face `mtp.*` heads (e.g., `Qwen3-Next-80B`'s 1,553 MTP tensors) in `+190 MiB` VRAM, achieving `~85–92%` draft acceptance (`2.3–2.6 tok/step`) with dynamic warm `K=2/K=3` gating.
-- **Agent-Ready OpenAI + Anthropic Endpoints & Native Tool Calling:** Serves `/v1/chat/completions` **and** `/v1/messages` (Claude Code, Anthropic SDK, Oh My Pi, Cline, Cursor) with structured `tool_calls` / `tool_use`, `max_tokens=32768` + `thinking_token_budget=6144` defaults, and `O(1)`-overhead growable KV caches.
+- **L1 GPU VRAM TLB Cache (`1,008 GB/s` on RTX 4090 / `3.35 TB/s` on H100):** Keeps the always-active trunk + hottest `K` 4 KB-aligned `UINT4` expert pages resident on GPU, with 2-hit scan-resistant L1 admission, hybrid-KV VRAM reclamation, and persistent warm TLB profiles (`warm_tlb_profile.json`).
+- **L2 Zero-Copy Pinned DDR5 (`cuMemHostAlloc` + `UINT4-WINA` / `UINT3-WINA`):** Allocates exact-byte device-mapped pinned RAM (zero PyTorch power-of-2 slab waste) and runs Gate-First conditional neuron-major PCIe fetch (`UINT3-WINA` shrinks L2 pages `-30%`, fitting `206` experts/layer on 80B or `143` experts/layer on 167B in `13–14 GiB` RAM).
+- **L3 NVMe Pinned DMA Ring + Zero-VRAM NVMe-Mmap N-gram PLE (`runtime/mmap_ngram.py`):** Streams unmapped cold expert misses behind Shared-MLP compute with CUDA-Graphed `prune_cold_l3_routes`, and serves `Qwen3.8-Flash-Next`'s `95.4 GiB` full-BF16 N-gram table directly via read-only OS `mmap` (`0 B` VRAM, `~0 B` RSS, `~5 KB/tok` lookup).
+- **INT8 Active GPU KV Cache + INT8 CPU Prefix Snapshots (`TMMU_KV_CACHE_DTYPE=int8`):** Symmetric per-(head, token) NVRTC INT8 Split-K GQA Flash-Decoding (`cos_sim > 0.9999`, `1.97×` VRAM compression → `12.2 MiB / 1K` on Qwen3-Next/Qwen3.8) + INT8 CPU prefix snapshots with bit-exact FP32/BF16 GatedDeltaNet states and single-model anti-thrashing (pinned `system+tools` prefix, one-shot filter, 2-lane priority lock).
+- **CUDA-Graphed Native `mtp.*` + `PLD` Two-Tier Speculative Decoding:** Loads official Hugging Face `mtp.*` heads (both standard `Qwen3-Next` and 4-stream `Qwen3.8-Flash-Next` hyper-connection MTP) in `+190–298 MiB` VRAM, achieving `81.8%–92%` draft acceptance (`2.3–2.6 tok/step`).
+- **Agent-Ready OpenAI + Anthropic Endpoints & Native Tool Calling:** Serves `/v1/chat/completions` **and** `/v1/messages` (Claude Code, Anthropic SDK, Oh My Pi, Cline, Cursor, Hermes) with structured `tool_calls` / `tool_use`, `max_tokens=32768` + `thinking_token_budget=6144` defaults, and `O(1)`-overhead growable KV caches.
 
 ---
 
-## Measured Single-GPU Performance (1× RTX 4090 24 GB + 32 GB DDR5)
+## Measured Single-GPU Performance (1× RTX 4090 24 GB)
 
-| Model | Total / Active | Cartridge Size | Allocated GPU VRAM | TTFT | Decode Throughput | GSM8K CoT |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`Qwen3-Next-80B-A3B-Instruct`** *(Turbo Warm)* | 80B / 3.0B (`512E` top-10) | 44.0 GB | **18.80 GiB** (`186` L1 + `206` L2 `UINT3-WINA` + `120` L3) | `2.6 s` | **39.7 tok/s** (**`62.3` peak**) | **100%** (5/5) |
-| **`Gemma-4-26B-A4B-it`** | 26B / 3.8B (`128E` top-8) | 15.3 GB | **8.15 GiB** (`48` L1 + `80` L2) | `523 ms` | **49.1 – 55.2 tok/s** | **100%** (5/5) |
-| *Naive BF16 Layer Offloading* | 80B / 3.0B | 160 GB | 22.40 GiB | `14.2 s` | *0.38 tok/s* | 100% |
+| Model | Total / Active | Host RAM | Cartridge Size | Allocated GPU VRAM | TTFT | Decode Throughput | Quality / Tooling |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- |
+| **`Qwen3.8-Flash-Next`** *(`qwen4_exp`)* | 167B / 6.0B (`512E` top-10 + `95.4 GiB` N-gram PLE) | 23.5 GiB (WSL2) | 166.0 GB | **17.82 GiB** (`67` L1 + `143` L2 `UINT3-WINA` + `302` L3) | `22.4 s` *(cold)* | **9.04 tok/s** (`2.55 tok/step`, `81.8%` 4-stream MTP) | Structured `tool_calls` |
+| **`Qwen3-Next-80B-A3B-Instruct`** *(Turbo Warm)* | 80B / 3.0B (`512E` top-10) | 32 GiB DDR5 | 44.0 GB | **18.80 GiB** (`186` L1 + `206` L2 `UINT3-WINA` + `120` L3) | `2.6 s` | **39.7 tok/s** (**`62.3` peak**) | **100%** GSM8K (5/5) |
+| **`Gemma-4-26B-A4B-it`** | 26B / 3.8B (`128E` top-8) | 32 GiB DDR5 | 15.3 GB | **8.15 GiB** (`48` L1 + `80` L2) | `523 ms` | **49.1 – 55.2 tok/s** | **100%** GSM8K (5/5) |
+| *Naive BF16 Layer Offloading* | 80B / 3.0B | 32 GiB DDR5 | 160 GB | 22.40 GiB | `14.2 s` | *0.38 tok/s* | 100% |
+
+### `Qwen3.8-Flash-Next` (`167B` / `335 GiB` BF16) on a Memory-Constrained Single RTX 4090 (`24 GB VRAM + 23.5 GB RAM`)
+
+Running `Qwen/Qwen3.8-Flash-Next` on only `47.5 GiB` combined VRAM+RAM (where vLLM, SGLang, and KTransformers OOM, and standard `llama.cpp` Q4_K_M thrashes NVMe at `~1–3 tok/s`):
+
+| Milestone (`Qwen3.8-Flash-Next`, 1× RTX 4090 + 23.5 GB WSL2 RAM) | Decode `tok/s` | `ms/tok` | `tok/step` | MTP Accept % | `TLB` Hit % | PCIe MB/tok |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1. Initial bring-up** (eager PyTorch GDN fallback, no graphs, PLD) | `0.84` (`1.0×`) | `1,184.0` | `1.43` | `58.3%` | `88.40%` | `438.3` |
+| **2. + Fused NVRTC GDN + `piecewise_graph` + INT8 KV (`cold_drop=0.09`)** | `5.21` (`6.2×`) | `191.9` | `1.50` | `55.0%` | `95.24%` | `313.4` |
+| **3. + Native 4-Stream MTP + `cold_drop=0.13`** | **`9.04` (`10.8×`)** | **`110.7`** | **`2.55`** | **`81.8%`** | **`98.45%`** | **`160.8`** |
+
+- **Mixed-Precision Layout (higher precision than whole-model `IQ2`/`IQ3` GGUFs):** Full **BF16** for the `95.4 GiB` NVMe-mmap N-gram PLE table, token embeddings, RMSNorms, routers, hyper-connections, GDN conv1d, and MTP fusion (`fc_embedding`/`fc_hidden`); full **FP32** for GatedDeltaNet recurrent states; **INT8** for attention projections, shared experts, `lm_head`, and active/prefix KV caches; **UINT4** (`group_size=64`) for L1/L3 routed experts and MTP experts; **3-bit WINA** (`65%` keep ratio) for L2 RAM experts.
+- **Hardware Bottleneck Note:** On `23.5 GiB` RAM, `210/512` (`41%`) of experts fit in L1 VRAM + L2 RAM, leaving `~160 MB/tok` of cold L3 NVMe reads; on `64+ GiB` RAM hosts, 100% of experts fit in L1+L2 with zero NVMe stalls.
 
 ### How We Took `Qwen3-Next-80B` from `16.8 -> 62.3 tok/s` (`3.22×` Peak Speedup)
 
@@ -217,7 +232,7 @@ TensorMMU sits directly alongside recent architectural work from **Google** and 
 ## Repository Layout
 
 - `tensormmu/` — Unified CLI (`tmmu check`, `tmmu compile`, `tmmu serve`), GPU/RAM/cgroup/disk safety checks (`hardware_safety.py`), streaming compiler wrapper (`compiler.py`), and OpenAI + Anthropic tool-call protocol engine (`tool_parser.py`).
-- `runtime/` — NVRTC CUDA MoE-TLB, `UINT4-WINA`/`UINT3-WINA` & exact-byte `cuMemHostAlloc` Zero-Copy kernels (`moe_tlb_kernels.py`), 3-tier TLB cache & Cold L3 Drop manager (`moe_expert_tlb.py`), growable Full/Piecewise CUDA Graph decode runner (`cuda_graph_decode.py`), CUDA-graphed Native `mtp.*` drafter (`native_mtp.py`), GatedDeltaNet fused kernels (`qwen3_next_kernels.py`), speculative decoding (`speculative_vm.py`), and HTTP/SSE server (`openai_server.py`).
+- `runtime/` — NVRTC CUDA MoE-TLB, `UINT4-WINA`/`UINT3-WINA` & exact-byte `cuMemHostAlloc` Zero-Copy kernels (`moe_tlb_kernels.py`), 3-tier TLB cache & Cold L3 Drop manager (`moe_expert_tlb.py`), growable INT8-KV Full/Piecewise CUDA Graph decode runner (`cuda_graph_decode.py`), CUDA-graphed Native `mtp.*` drafter (`native_mtp.py`), zero-VRAM NVMe-mmap N-gram PLE & `qwen4_exp` patches (`mmap_ngram.py`), GatedDeltaNet fused kernels (`qwen3_next_kernels.py`), speculative decoding (`speculative_vm.py`), and HTTP/SSE server (`openai_server.py`).
 - `decompiler/` — `O(1)`-VRAM single-layer streaming `.safetensors -> .tmmu/.nvm` serializer (`nvm_serializer.py`).
 - `docs/index.html` — Standalone technical explanation website (also served at `GET /about`).
 - `benchmarks/` — Historical Phase 1–H research & benchmark reproduction scripts plus archived RTX 4090 JSON telemetry (`benchmarks/results/`).
