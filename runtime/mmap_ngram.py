@@ -212,9 +212,69 @@ def install_qwen4_exp_patches(model: nn.Module) -> int:
             visible_token_indices = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
             kv_length = int(attention_mask.shape[-1])
 
-            # Fast path: when kv_length <= token_budget, every visible token is selected!
+            # Fast path 1: when kv_length <= token_budget, every visible token is selected!
             if kv_length <= int(self.token_budget):
                 return visible_token_indices
+
+            # Fast path 2 (Vectorized GPU QSA): eliminates O(B*T) Python loop & torch.nonzero syncs!
+            # Exact causal identity when batch=1 or standard causal mask (all unpadded prefill/decode).
+            dev = hidden_states.device
+            C = int(self.compress_ratio)
+            past_len = kv_length - seq_length
+            is_standard_causal = (batch_size == 1) and (past_len >= 0)
+            if is_standard_causal:
+                n_blocks = kv_length // C
+                selected_token_mask = torch.zeros(
+                    (batch_size, seq_length, kv_length), device=dev, dtype=torch.bool
+                )
+                q_pos = torch.arange(past_len, kv_length, device=dev, dtype=torch.long)  # [T]
+                n_vis_blocks = (q_pos + 1) // C  # [T]
+
+                if n_blocks > 0:
+                    # Pool and RoPE all `n_blocks` key blocks ONCE on GPU instead of `seq_length` times!
+                    pooled = (
+                        raw_keys[:, : n_blocks * C, :]
+                        .view(batch_size, n_blocks, C, self.index_head_dim)
+                        .float()
+                        .mean(dim=2)
+                        .to(raw_keys.dtype)
+                    )
+                    pooled = self.k_layernorm(pooled)
+                    block_starts = torch.arange(0, n_blocks * C, C, device=dev, dtype=torch.long)
+                    block_key_states = apply_rotary_pos_emb(
+                        pooled.unsqueeze(1),
+                        cos=full_cos.index_select(1, block_starts),
+                        sin=full_sin.index_select(1, block_starts),
+                    ).squeeze(1)  # [B, n_blocks, D_idx]
+                    bk_f32_t = block_key_states.float().transpose(-1, -2)  # [B, D_idx, n_blocks]
+
+                    b_idx = torch.arange(n_blocks, device=dev, dtype=torch.long).unsqueeze(0)  # [1, n_blocks]
+                    topk_b = min(int(self.block_topk), n_blocks)
+                    scale_inv = 1.0 / math.sqrt(self.index_head_dim)
+
+                    # Sub-chunk queries in slices of 512 so peak scratch VRAM stays < 48 MiB even at 64K context!
+                    q_chunk = 512
+                    for q_s in range(0, seq_length, q_chunk):
+                        q_e = min(seq_length, q_s + q_chunk)
+                        # q_sub: [B, qc, H_idx, D_idx] -> matmul with [B, 1, D_idx, n_blocks] -> [B, qc, H_idx, n_blocks]
+                        q_sub = q[:, q_s:q_e].float()
+                        sc = torch.matmul(q_sub, bk_f32_t.unsqueeze(1))
+                        sc = torch.relu(sc).sum(dim=2) * scale_inv  # [B, qc, n_blocks]
+                        blk_valid = b_idx < n_vis_blocks[q_s:q_e].unsqueeze(1)  # [qc, n_blocks]
+                        sc = sc.masked_fill(~blk_valid.unsqueeze(0), float("-inf"))
+                        top_vals, top_blk = sc.topk(topk_b, dim=-1)  # [B, qc, topk_b]
+                        # Scatter only finite (valid causal) top-k blocks
+                        blk_mask = torch.zeros((batch_size, q_e - q_s, n_blocks), device=dev, dtype=torch.bool)
+                        blk_mask.scatter_(-1, top_blk, torch.isfinite(top_vals))
+                        selected_token_mask[:, q_s:q_e, : n_blocks * C] = (
+                            blk_mask.unsqueeze(-1).expand(batch_size, q_e - q_s, n_blocks, C).reshape(batch_size, q_e - q_s, n_blocks * C)
+                        )
+
+                # Always include each query's own incomplete trailing block (`n_vis_blocks * C .. q_pos`)
+                k_pos = torch.arange(kv_length, device=dev, dtype=torch.long).unsqueeze(0)  # [1, kv_length]
+                tail_mask = (k_pos >= (n_vis_blocks * C).unsqueeze(1)) & (k_pos <= q_pos.unsqueeze(1))
+                selected_token_mask |= tail_mask.unsqueeze(0)
+                return selected_token_mask.unsqueeze(1) & visible_token_indices
 
             selected_token_indices = torch.full(
                 (batch_size, seq_length, self.token_budget + self.compress_ratio - 1),
