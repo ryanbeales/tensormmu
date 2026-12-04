@@ -1522,7 +1522,7 @@ def install_fast_moe_core_kernels(model: nn.Module) -> Dict[str, int]:
         elif cls_name == "Qwen3NextRMSNormGated":
             mod.forward = types.MethodType(_qwen_rmsnorm_gated_forward, mod)
             counts["rmsnorm_gated"] += 1
-        elif cls_name in ("Qwen3NextTopKRouter", "Qwen4ExpTextTopKRouter"):
+        elif cls_name in ("Qwen3NextTopKRouter", "Qwen4ExpTextTopKRouter", "Qwen4MoeTextTopKRouter"):
             mod.forward = types.MethodType(_qwen_router_forward, mod)
             counts["router"] += 1
         elif cls_name == "Gemma4TextRouter":
@@ -1947,7 +1947,11 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
             ):
                 cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
         else:
-            from transformers.models.qwen4_exp.modeling_qwen4_exp import torch_recurrent_gated_delta_rule
+            import importlib
+
+            torch_recurrent_gated_delta_rule = getattr(
+                importlib.import_module(self.__module__), "torch_recurrent_gated_delta_rule"
+            )
 
             core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
                 query,
@@ -1970,7 +1974,7 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
         return self.out_proj(core_attn_out)
 
     for mod in model.modules():
-        if mod.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet":
+        if mod.__class__.__name__ in ("Qwen4ExpTextGatedDeltaNet", "Qwen4MoeTextGatedDeltaNet"):
             mod.forward = _fast_qwen4_gdn_forward.__get__(mod, mod.__class__)
             patched += 1
     return patched

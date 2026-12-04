@@ -744,7 +744,7 @@ def compile_streaming_to_nvm(
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
 
             install_qwen3_next_fast_gdn(model)
-        elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+        elif any(m.__class__.__name__ in ("Qwen4ExpTextGatedDeltaNet", "Qwen4MoeTextGatedDeltaNet") for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen4_exp_fast_gdn
 
             install_qwen4_exp_fast_gdn(model)
@@ -1620,7 +1620,7 @@ def compile_streaming_moe_to_nvm(
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
 
             install_qwen3_next_fast_gdn(model)
-        elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+        elif any(m.__class__.__name__ in ("Qwen4ExpTextGatedDeltaNet", "Qwen4MoeTextGatedDeltaNet") for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen4_exp_fast_gdn
 
             install_qwen4_exp_fast_gdn(model)
@@ -2480,7 +2480,7 @@ def load_nvm_cartridge(
 
             if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
                 install_qwen3_next_fast_gdn(model)
-            elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+            elif any(m.__class__.__name__ in ("Qwen4ExpTextGatedDeltaNet", "Qwen4MoeTextGatedDeltaNet") for m in model.modules()):
                 install_qwen4_exp_fast_gdn(model)
             else:
                 install_fast_moe_core_kernels(model)
@@ -2730,7 +2730,7 @@ def evaluate_streaming_dense_bf16_ppl(
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
 
             install_qwen3_next_fast_gdn(model)
-        elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+        elif any(m.__class__.__name__ in ("Qwen4ExpTextGatedDeltaNet", "Qwen4MoeTextGatedDeltaNet") for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen4_exp_fast_gdn
 
             install_qwen4_exp_fast_gdn(model)
@@ -2995,7 +2995,7 @@ def measure_layer_offload_kv_decode(
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
 
             install_qwen3_next_fast_gdn(model)
-        elif any(m.__class__.__name__ == "Qwen4ExpTextGatedDeltaNet" for m in model.modules()):
+        elif any(m.__class__.__name__ in ("Qwen4ExpTextGatedDeltaNet", "Qwen4MoeTextGatedDeltaNet") for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen4_exp_fast_gdn
 
             install_qwen4_exp_fast_gdn(model)

@@ -130,7 +130,7 @@ class NativeMTPModule(nn.Module):
         self.num_kv_heads = int(num_kv_heads)
         self.head_dim = int(head_dim)
         self.arch_kind = str(arch_kind)
-        self.is_qwen4_exp = "qwen4_exp" in self.arch_kind.lower()
+        self.is_qwen4_exp = ("qwen4_exp" in self.arch_kind.lower()) or ("qwen4_moe" in self.arch_kind.lower())
         self.hc_count = int(hc_count) if self.is_qwen4_exp else 1
         self.input_hidden_dim = self.d_model * self.hc_count
         self.device = device
@@ -808,13 +808,16 @@ class NativeMTPModule(nn.Module):
 
         mtp_layer.eval()
         arch_kind = str(meta.get("arch_kind", "qwen3_next"))
-        is_q4 = "qwen4_exp" in arch_kind.lower()
+        is_q4 = ("qwen4_exp" in arch_kind.lower()) or ("qwen4_moe" in arch_kind.lower())
         hc_count = int(meta.get("hc_count", getattr(text_cfg, "hc_count", 4) if is_q4 else 1))
         hc_mixer: Optional[nn.Module] = None
         if is_q4:
-            from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
+            if "qwen4_moe" in arch_kind.lower():
+                from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedResidual as _Q4GatedRes
+            else:
+                from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual as _Q4GatedRes
 
-            hc_mixer = Qwen4ExpTextGatedResidual(text_cfg, use_combine=False).to(device=dev, dtype=dtype)
+            hc_mixer = _Q4GatedRes(text_cfg, use_combine=False).to(device=dev, dtype=dtype)
             for k_m, t_m in core_sd.items():
                 if k_m.startswith("hyper_connection_mixer."):
                     rel_m = k_m[len("hyper_connection_mixer.") :]

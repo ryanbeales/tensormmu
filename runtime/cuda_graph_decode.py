@@ -961,7 +961,7 @@ class CUDAGraphDecodeRunner:
         cls0 = self.layers[0].__class__.__name__
         if cls0 == "Qwen3NextDecoderLayer":
             return "qwen3_next"
-        if cls0 == "Qwen4ExpTextDecoderLayer":
+        if cls0 in ("Qwen4ExpTextDecoderLayer", "Qwen4MoeTextDecoderLayer"):
             return "qwen4_exp"
         if cls0 == "Gemma4TextDecoderLayer":
             return "gemma4"
@@ -1384,9 +1384,10 @@ class CUDAGraphDecodeRunner:
                     attention_mask=None,
                 )
             else:
-                from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb as qwen4_rope
+                import importlib
 
                 sa = lyr.self_attn
+                qwen4_rope = getattr(importlib.import_module(sa.__module__), "apply_rotary_pos_emb")
                 in_shape = x_in.shape[:-1]
                 h_shape = (*in_shape, -1, sa.head_dim)
                 q_states, gate = torch.chunk(

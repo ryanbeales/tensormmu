@@ -232,15 +232,17 @@ def install_qwen4_exp_patches(model: nn.Module) -> int:
     """Patches `Qwen4ExpTextQSAIndexer.forward` to fix upstream HF `scatter()` int32->int64 bug
     and fast-path `kv_length <= token_budget` (avoids O(B*T) Python loop when all tokens fit in budget).
     """
+    import importlib
     import math
     import types
 
     patched = 0
     for mod in model.modules():
-        if mod.__class__.__name__ != "Qwen4ExpTextQSAIndexer":
+        if mod.__class__.__name__ not in ("Qwen4ExpTextQSAIndexer", "Qwen4MoeTextQSAIndexer"):
             continue
         if getattr(mod, "_tmmu_qsa_patched", False):
             continue
+        _rope_fn = getattr(importlib.import_module(mod.__module__), "apply_rotary_pos_emb")
 
         def _fixed_qsa_indexer_forward(
             self: nn.Module,
@@ -248,9 +250,9 @@ def install_qwen4_exp_patches(model: nn.Module) -> int:
             position_embeddings: Tuple[torch.Tensor, torch.Tensor],
             attention_mask: torch.Tensor,
             cache: Any = None,
+            apply_rotary_pos_emb: Any = _rope_fn,
             **kwargs: Any,
         ) -> torch.Tensor:
-            from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
             batch_size, seq_length, _ = hidden_states.shape
             hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
