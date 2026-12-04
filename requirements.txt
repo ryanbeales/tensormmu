@@ -6,3 +6,4 @@ huggingface_hub>=0.24.0
 aiohttp>=3.9.0
 datasets>=2.18.0
 numpy>=1.26.0
+tiktoken>=0.7.0
