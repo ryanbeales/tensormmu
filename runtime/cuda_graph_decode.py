@@ -1498,6 +1498,25 @@ class CUDAGraphDecodeRunner:
     def _forward_ffn_full_graph(self, layer_idx: int, hidden_states: torch.Tensor) -> torch.Tensor:
         """Executes Layer `layer_idx`'s FFN/MoE block inside a zero-sync `full_graph`."""
         lyr = self.layers[layer_idx]
+        if self.arch_kind == "qwen4_exp":
+            x_moe, hyper_in, inj_w = lyr.mlp_hyper_connection(hidden_states)
+            moe_blk = lyr.mlp
+            if hasattr(moe_blk, "experts") and isinstance(moe_blk.experts, SparseMoETLBExperts):
+                bsz, seq_len, h_dim = x_moe.shape
+                h_flat = x_moe.view(-1, h_dim)
+                _, top_k_w, top_k_idx = moe_blk.gate(h_flat)
+                sh_out = moe_blk.shared_expert(h_flat)
+                if getattr(moe_blk, "shared_expert_gate", None) is not None:
+                    sh_out = torch.sigmoid(moe_blk.shared_expert_gate(h_flat)) * sh_out
+                if moe_blk.experts.mode == "core_only":
+                    mlp_out = sh_out.view(bsz, seq_len, h_dim)
+                else:
+                    exp_out = self._launch_moe_direct(moe_blk.experts, h_flat, top_k_idx, top_k_w)
+                    mlp_out = (exp_out + sh_out).view(bsz, seq_len, h_dim)
+            else:
+                mlp_out = moe_blk(x_moe)
+            return hyper_in + (mlp_out.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+
         if self.arch_kind == "qwen3_next":
             residual = hidden_states
             h_norm = lyr.post_attention_layernorm(hidden_states)
