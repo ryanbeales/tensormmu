@@ -1,9 +1,7 @@
 name: Deploy Explanation Site to GitHub Pages
 
 on:
-  push:
-    branches:
-      - main
+  # Disabled automatic push deploys; trigger manually only if GitHub Pages is enabled.
   workflow_dispatch:
 
 permissions:

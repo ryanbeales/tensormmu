@@ -6,13 +6,13 @@
 
 Modern CPUs do not require an entire binary to fit in L1/L2 cache before executing an instruction — they rely on a **Memory Management Unit (MMU)**, **Translation Lookaside Buffer (TLB)**, and tiered caches (`L1 -> L2 -> RAM -> NVMe`).
 
-**TensorMMU** applies that exact computer-architecture design to Sparse Mixture-of-Experts (`MoE`) LLMs such as **`Qwen/Qwen3.8-Flash-Next`** (`167B` total / `6B` active, `512` experts/layer + `95.4 GiB` NVMe-mmap N-gram PLE + 4-stream hyper-connections), **`Qwen/Qwen3-Next-80B-A3B-Instruct`** (`80B` total / `3B` active, `512` experts/layer), and **`google/gemma-4-26B-A4B-it`** (`26B` total / `3.8B` active, `128` experts/layer):
+**TensorMMU** applies that exact computer-architecture design to Sparse Mixture-of-Experts (`MoE`) LLMs such as **`Qwen/Qwen4-35B-A3B`** (`35B` total / `3B` active, `256` experts/layer + `38.2 GiB` NVMe-mmap N-gram PLE + 4-stream hyper-connections), **`Qwen/Qwen3.8-Flash-Next`** (`167B` total / `6B` active, `512` experts/layer + `95.4 GiB` NVMe-mmap N-gram PLE), **`Qwen/Qwen3-Next-80B-A3B-Instruct`** (`80B` total / `3B` active, `512` experts/layer), and **`google/gemma-4-26B-A4B-it`** (`26B` total / `3.8B` active, `128` experts/layer):
 
-- **L1 GPU VRAM TLB Cache (`1,008 GB/s` on RTX 4090 / `3.35 TB/s` on H100):** Keeps the always-active trunk + hottest `K` 4 KB-aligned `UINT4` expert pages resident on GPU, with 2-hit scan-resistant L1 admission, hybrid-KV VRAM reclamation, and persistent warm TLB profiles (`warm_tlb_profile.json`).
-- **L2 Zero-Copy Pinned DDR5 (`cuMemHostAlloc` + `UINT4-WINA` / `UINT3-WINA`):** Allocates exact-byte device-mapped pinned RAM (zero PyTorch power-of-2 slab waste) and runs Gate-First conditional neuron-major PCIe fetch (`UINT3-WINA` shrinks L2 pages `-30%`, fitting `206` experts/layer on 80B or `143` experts/layer on 167B in `13–14 GiB` RAM).
-- **L3 NVMe Pinned DMA Ring + Zero-VRAM NVMe-Mmap N-gram PLE (`runtime/mmap_ngram.py`):** Streams unmapped cold expert misses behind Shared-MLP compute with CUDA-Graphed `prune_cold_l3_routes`, and serves `Qwen3.8-Flash-Next`'s `95.4 GiB` full-BF16 N-gram table directly via read-only OS `mmap` (`0 B` VRAM, `~0 B` RSS, `~5 KB/tok` lookup).
-- **INT8 Active GPU KV Cache + INT8 CPU Prefix Snapshots (`TMMU_KV_CACHE_DTYPE=int8`):** Symmetric per-(head, token) NVRTC INT8 Split-K GQA Flash-Decoding (`cos_sim > 0.9999`, `1.97×` VRAM compression → `12.2 MiB / 1K` on Qwen3-Next/Qwen3.8) + INT8 CPU prefix snapshots with bit-exact FP32/BF16 GatedDeltaNet states and single-model anti-thrashing (pinned `system+tools` prefix, one-shot filter, 2-lane priority lock).
-- **CUDA-Graphed Native `mtp.*` + `PLD` Two-Tier Speculative Decoding:** Loads official Hugging Face `mtp.*` heads (both standard `Qwen3-Next` and 4-stream `Qwen3.8-Flash-Next` hyper-connection MTP) in `+190–298 MiB` VRAM, achieving `81.8%–92%` draft acceptance (`2.3–2.6 tok/step`).
+- **L1 GPU VRAM TLB Cache (`1,008 GB/s` on RTX 4090 / `3.35 TB/s` on H100):** Keeps the always-active trunk + hottest `K` 4 KB-aligned `UINT4` or `UINT3` (`TMMU_L1_BITS=3`) expert pages resident on GPU, with 2-hit scan-resistant L1 admission, hybrid-KV VRAM reclamation, and persistent warm TLB profiles (`warm_tlb_profile.json`).
+- **L2 Zero-Copy Pinned DDR5 (`cuMemHostAlloc` + `UINT4-WINA` / `UINT3-WINA`):** Allocates exact-byte device-mapped pinned RAM (zero PyTorch power-of-2 slab waste) and runs Gate-First conditional neuron-major PCIe fetch (`UINT3-WINA` shrinks L2 pages `-30%`, fitting `206` experts/layer on 80B or `143` experts/layer on 167B in `13–14 GiB` RAM, and `100%` of `Qwen4-35B-A3B` in `14.3 GiB` VRAM + `3.3 GiB` RAM).
+- **L3 NVMe Pinned DMA Ring + Zero-VRAM NVMe-Mmap N-gram PLE (`runtime/mmap_ngram.py`):** Streams unmapped cold expert misses behind Shared-MLP compute with CUDA-Graphed `prune_cold_l3_routes`, and serves `Qwen4-35B-A3B`'s `38.2 GiB` / `Qwen3.8-Flash-Next`'s `95.4 GiB` full-BF16 N-gram table directly via read-only `MADV_RANDOM` OS `mmap` + deduplicated sorted prefill lookup (`0 B` VRAM, `~0 B` RSS, `~4,000×` less disk I/O than default kernel readahead).
+- **INT8 Active GPU KV Cache + INT8 CPU Prefix Snapshots (`TMMU_KV_CACHE_DTYPE=int8`):** Symmetric per-(head, token) NVRTC INT8 Split-K GQA Flash-Decoding (`cos_sim > 0.9999`, `1.97×` VRAM compression → `10.2 MiB / 1K` on `Qwen4-35B-A3B`, `12.2 MiB / 1K` on `Qwen3-Next`/`Qwen3.8`) + INT8 CPU prefix snapshots with bit-exact FP32/BF16 GatedDeltaNet states and single-model anti-thrashing (pinned `system+tools` prefix, one-shot filter, 2-lane priority lock).
+- **CUDA-Graphed Native `mtp.*` + `PLD` Two-Tier Speculative Decoding:** Loads official Hugging Face `mtp.*` heads (both standard `Qwen3-Next` and 4-stream `Qwen4` hyper-connection MTP) in `+190–298 MiB` VRAM, achieving `52%–92%` draft acceptance (`1.7–2.6 tok/step`).
 - **Agent-Ready OpenAI + Anthropic Endpoints & Native Tool Calling:** Serves `/v1/chat/completions` **and** `/v1/messages` (Claude Code, Anthropic SDK, Oh My Pi, Cline, Cursor, Hermes) with structured `tool_calls` / `tool_use`, `max_tokens=32768` + `thinking_token_budget=6144` defaults, and `O(1)`-overhead growable KV caches.
 
 ---
@@ -21,10 +21,25 @@ Modern CPUs do not require an entire binary to fit in L1/L2 cache before executi
 
 | Model | Total / Active | Host RAM | Cartridge Size | Allocated GPU VRAM | TTFT | Decode Throughput | Quality / Tooling |
 | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- |
+| **`Qwen4-35B-A3B`** *(`qwen4_moe`, `full_graph`)* | 35B / 3.0B (`256E` top-8 + `38.2 GiB` N-gram PLE) | 23.5 GiB (WSL2) | 59.2 GB | **14.3 GiB** (`192` L1 `INT3` + `64` L2 `INT3`, `256/256` mapped) | `0.60 s` *(short)* / `1.06 s` *(12K warm)* | **35.0 – 37.2 tok/s** (`2.07 tok/step`, `52–67%` 4-stream MTP) | Structured `tool_calls`, `100%` TLB hit |
 | **`Qwen3.8-Flash-Next`** *(`qwen4_exp`)* | 167B / 6.0B (`512E` top-10 + `95.4 GiB` N-gram PLE) | 23.5 GiB (WSL2) | 166.0 GB | **17.82 GiB** (`67` L1 + `143` L2 `UINT3-WINA` + `302` L3) | `22.4 s` *(cold)* | **9.04 tok/s** (`2.55 tok/step`, `81.8%` 4-stream MTP) | Structured `tool_calls` |
 | **`Qwen3-Next-80B-A3B-Instruct`** *(Turbo Warm)* | 80B / 3.0B (`512E` top-10) | 32 GiB DDR5 | 44.0 GB | **18.80 GiB** (`186` L1 + `206` L2 `UINT3-WINA` + `120` L3) | `2.6 s` | **39.7 tok/s** (**`62.3` peak**) | **100%** GSM8K (5/5) |
 | **`Gemma-4-26B-A4B-it`** | 26B / 3.8B (`128E` top-8) | 32 GiB DDR5 | 15.3 GB | **8.15 GiB** (`48` L1 + `80` L2) | `523 ms` | **49.1 – 55.2 tok/s** | **100%** GSM8K (5/5) |
 | *Naive BF16 Layer Offloading* | 80B / 3.0B | 32 GiB DDR5 | 160 GB | 22.40 GiB | `14.2 s` | *0.38 tok/s* | 100% |
+
+### `Qwen4-35B-A3B` Live Context-Scaling Benchmarks (1× RTX 4090 24 GB + 23.5 GB RAM)
+
+Served in zero-sync `full_graph` CUDA Graph mode with `TMMU_L1_BITS=3`, `TMMU_CPU_EMBED=1`, `MADV_RANDOM` NVMe-mmap N-gram PLE, and 4-stream Native MTP (`192` L1 VRAM + `64` L2 RAM = `256/256` experts mapped, `100.0%` stall-free TLB hit rate, `0.0 MB/tok` PCIe paging during decode):
+
+| Scenario | Prompt Tokens | Cache State | TTFT | Prefill Speed | Decode Speed |
+| :--- | ---: | :---: | ---: | ---: | ---: |
+| Short prompt (128 tok gen) | `30` | Cold | **0.60 s** | — | **35.64 tok/s** |
+| Medium context (40 tok gen) | `2,775` | Cold | **3.78 s** | `~733 tok/s` | **37.16 tok/s** |
+| Long context (32 tok gen) | `11,801` | Cold | **14.61 s** | **`~808 tok/s`** | **35.59 tok/s** |
+| Long context (32 tok gen) | `11,795` | Warm (`11,775` reused) | **1.06 s** | **`14×` faster** | **35.45 tok/s** |
+
+- **Memory Footprint:** **`14.3 GiB`** steady VRAM (`15.4 GiB` peak) out of `24.0 GiB` with only **`10.2 MiB / 1K tokens`** KV growth, plus `3.29 GiB` L2 expert RAM + `0.95 GiB` CPU `embed_tokens`.
+- **Zero-Readahead N-gram PLE (`MADV_RANDOM`):** Disabling Linux sequential readahead and sorting/deduplicating prefill N-gram indices cut cold multi-thousand-token disk reads from `272.2 GiB` down to `69.0 MB` (`~4,000×` reduction).
 
 ### `Qwen3.8-Flash-Next` (`167B` / `335 GiB` BF16) on a Memory-Constrained Single RTX 4090 (`24 GB VRAM + 23.5 GB RAM`)
 
