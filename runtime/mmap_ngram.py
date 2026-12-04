@@ -143,6 +143,15 @@ class MmapNGramEmbedding(nn.Module):
             mode="r",
             shape=(self.num_embeddings, self.embedding_dim),
         )
+        # CRITICAL on Linux/WSL2: disable kernel sequential readahead (`MADV_RANDOM`) so random
+        # 256B-320B N-gram lookups don't trigger 128KB-1MB readahead storms (256x disk amplification!).
+        try:
+            import mmap as _mmap_mod
+
+            if hasattr(self._np_mmap, "_mmap") and hasattr(_mmap_mod, "MADV_RANDOM"):
+                self._np_mmap._mmap.madvise(_mmap_mod.MADV_RANDOM)
+        except Exception:
+            pass
         # Keep as plain Python attribute (NOT nn.Parameter/nn.Buffer) so `.to(cuda)` never copies 95 GiB!
         self._mmap_table = torch.from_numpy(self._np_mmap).view(dtype)
         # Dummy 0-element CPU tensor so `self.ngram_embedding.weight.device` resolves to `cpu` in HF forward.
@@ -163,8 +172,14 @@ class MmapNGramEmbedding(nn.Module):
             flat_idx = flat_idx.to(device="cpu")
         if flat_idx.dtype != torch.long:
             flat_idx = flat_idx.long()
-        # Index directly into the read-only OS-mmapped table (only touched 4KB pages fault into OS page cache)
-        out = self._mmap_table[flat_idx]
+        # For prefill (`numel > 64`), deduplicate and sort indices in ascending file-offset order
+        # so repeated n-grams only fault once and NVMe reads proceed sequentially!
+        if flat_idx.numel() > 64:
+            uniq_idx, inv = torch.unique(flat_idx, sorted=True, return_inverse=True)
+            uniq_rows = self._mmap_table[uniq_idx]
+            out = uniq_rows[inv]
+        else:
+            out = self._mmap_table[flat_idx]
         return out.view(*orig_shape, self.embedding_dim)
 
 
