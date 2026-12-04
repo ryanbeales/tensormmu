@@ -594,7 +594,7 @@ class NativeMTPModule(nn.Module):
         embed_fn = self._get_embed_tokens()
         self._stat_tok_id = torch.zeros((1, 1), dtype=torch.int64, device=self.device)
         self._stat_tok_emb = (
-            torch.zeros((1, 1, self.hidden_size), dtype=self.dtype, device=self.device)
+            torch.zeros((1, 1, self.d_model), dtype=self.dtype, device=self.device)
             if hasattr(embed_fn, "lookup_into_gpu")
             else None
         )
