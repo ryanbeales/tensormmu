@@ -238,7 +238,7 @@ def install_qwen4_exp_patches(model: nn.Module) -> int:
 
     patched = 0
     for mod in model.modules():
-        if mod.__class__.__name__ not in ("Qwen4ExpTextQSAIndexer", "Qwen4MoeTextQSAIndexer"):
+        if mod.__class__.__name__ != "Qwen4ExpTextQSAIndexer":
             continue
         if getattr(mod, "_tmmu_qsa_patched", False):
             continue
