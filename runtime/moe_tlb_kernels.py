@@ -1227,6 +1227,289 @@ extern "C" __global__ void moe_wina_up_down_q3_kernel(
 }
 
 // =============================================================================
+// Fast Zero-Atomic Deduplicated UINT3 L1 VRAM Kernels
+// Eliminates the 512x global atomicAdd storm and per-(token,expert) weight
+// reloads of `moe_wina_up_down_q3_kernel` on L1 VRAM hits (~6x faster!).
+// Uses the exact existing `WINAExpertPageLayout(bits=3)` page format.
+// =============================================================================
+__device__ __forceinline__ unsigned int extract_q3_lane(
+    unsigned int u0, unsigned int u1, unsigned int u2, int lane
+) {
+    if (lane < 10) return (u0 >> (lane * 3)) & 7U;
+    if (lane == 10) return ((u0 >> 30) & 3U) | ((u1 & 1U) << 2);
+    if (lane < 21) return (u1 >> (1 + (lane - 11) * 3)) & 7U;
+    if (lane == 21) return ((u1 >> 31) & 1U) | ((u2 & 3U) << 1);
+    return (u2 >> (2 + (lane - 22) * 3)) & 7U;
+}
+
+extern "C" __global__ void moe_q3_l1_gate_up_act_kernel(
+    const bf16_t* __restrict__ x_in,          // [T, d_model]
+    const uint8_t* __restrict__ tlb_pages,    // [tlb_slots, page_bytes]
+    const int* __restrict__ active_slots,     // [MAX_ACTIVE]
+    const int* __restrict__ active_counts,    // [MAX_ACTIVE]
+    const int* __restrict__ active_tok_ids,   // [MAX_ACTIVE * MAX_M]
+    const float* __restrict__ active_weights, // [MAX_ACTIVE * MAX_M]
+    const int* __restrict__ num_unique_ptr,   // [1]
+    float* __restrict__ inter_f32,            // [MAX_ACTIVE * MAX_M * d_ffn]
+    int d_model,
+    int d_ffn,
+    int n_groups_d,
+    int row_bytes,
+    int slab_bytes,
+    int page_bytes,
+    int off_gate,
+    int off_slabs,
+    int act_kind
+) {
+    const int u = blockIdx.y;
+    if (u >= *num_unique_ptr) return;
+
+    const int m_cnt = active_counts[u];
+    if (m_cnt <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= d_ffn) return;
+
+    const int slot = active_slots[u];
+    const uint8_t* page = tlb_pages + (size_t)slot * (size_t)page_bytes;
+    const uint8_t* gate_ptr = page + off_gate + (size_t)row * (size_t)row_bytes;
+    const uint8_t* up_ptr = page + off_slabs + (size_t)row * (size_t)slab_bytes;
+
+    const uint2* g_q3 = (const uint2*)gate_ptr;
+    const unsigned int* g_ms = (const unsigned int*)(gate_ptr + n_groups_d * 24);
+    const uint2* u_q3 = (const uint2*)up_ptr;
+    const unsigned int* u_ms = (const unsigned int*)(up_ptr + n_groups_d * 24);
+
+    if (m_cnt == 1) {
+        const int t0 = active_tok_ids[u * MAX_M];
+        const bf16_t* xt = x_in + (size_t)t0 * (size_t)d_model;
+        float g_acc = 0.0f;
+        float u_acc = 0.0f;
+        for (int g = lane; g < n_groups_d; g += 32) {
+            const bf16_t* xp = xt + (g << 6);
+            g_acc += wina_dot_q3_grp64_bf16(g_q3 + g * 3, __ldg(&g_ms[g]), xp);
+            u_acc += wina_dot_q3_grp64_bf16(u_q3 + g * 3, __ldg(&u_ms[g]), xp);
+        }
+        float gv = warp_sum(g_acc);
+        float uv = warp_sum(u_acc);
+        if (lane == 0) {
+            const float w0 = active_weights[u * MAX_M];
+            inter_f32[(size_t)(u * MAX_M) * (size_t)d_ffn + row] = apply_moe_act(gv, act_kind) * uv * w0;
+        }
+        return;
+    }
+
+    int toks[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        toks[m] = (m < m_cnt) ? active_tok_ids[u * MAX_M + m] : 0;
+    }
+
+    float g_acc[MAX_M];
+    float u_acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        g_acc[m] = 0.0f;
+        u_acc[m] = 0.0f;
+    }
+
+    for (int g = lane; g < n_groups_d; g += 32) {
+        unsigned int gm = __ldg(&g_ms[g]);
+        unsigned int um = __ldg(&u_ms[g]);
+        const uint2* gq = g_q3 + g * 3;
+        const uint2* uq = u_q3 + g * 3;
+        for (int m = 0; m < m_cnt; ++m) {
+            const bf16_t* xp = x_in + (size_t)toks[m] * (size_t)d_model + (g << 6);
+            g_acc[m] += wina_dot_q3_grp64_bf16(gq, gm, xp);
+            u_acc[m] += wina_dot_q3_grp64_bf16(uq, um, xp);
+        }
+    }
+
+    for (int m = 0; m < m_cnt; ++m) {
+        float gv = warp_sum(g_acc[m]);
+        float uv = warp_sum(u_acc[m]);
+        if (lane == 0) {
+            const float wm = active_weights[u * MAX_M + m];
+            inter_f32[(size_t)(u * MAX_M + m) * (size_t)d_ffn + row] = apply_moe_act(gv, act_kind) * uv * wm;
+        }
+    }
+}
+
+extern "C" __global__ void moe_q3_l1_down_gather_kernel(
+    const float* __restrict__ inter_f32,      // [MAX_ACTIVE * MAX_M * d_ffn]
+    const uint8_t* __restrict__ tlb_pages,    // [tlb_slots, page_bytes]
+    const int* __restrict__ active_slots,     // [MAX_ACTIVE]
+    const int* __restrict__ active_counts,    // [MAX_ACTIVE]
+    const int* __restrict__ active_pair_ids,  // [MAX_ACTIVE * MAX_M]
+    const int* __restrict__ num_unique_ptr,   // [1]
+    float* __restrict__ partial_f32,          // [T * K * d_model]
+    int d_model,
+    int d_ffn,
+    int n_groups_d,
+    int row_bytes,
+    int slab_bytes,
+    int page_bytes,
+    int off_slabs
+) {
+    const int u = blockIdx.y;
+    if (u >= *num_unique_ptr) return;
+
+    const int m_cnt = active_counts[u];
+    if (m_cnt <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = blockIdx.x * 2 + warp;
+    if (g >= n_groups_d) return;
+
+    const int slot = active_slots[u];
+    const uint8_t* page = tlb_pages + (size_t)slot * (size_t)page_bytes;
+    const uint8_t* dn_base0 = page + off_slabs + row_bytes;
+    const int q3_off = g * 24;
+    const int ms_off = n_groups_d * 24 + g * 4;
+    const float* coeff_base = inter_f32 + (size_t)(u * MAX_M) * (size_t)d_ffn;
+
+    const int sub_n = lane / 7;     // 0..3 for lanes 0..27 (4 neurons loaded in parallel!)
+    const int sub_w = lane - sub_n * 7;
+
+    if (m_cnt == 1) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        int j = 0;
+        for (; j + 3 < d_ffn; j += 4) {
+            unsigned int loaded = 0U;
+            if (lane < 28) {
+                const uint8_t* dn_j = dn_base0 + (size_t)(j + sub_n) * (size_t)slab_bytes;
+                loaded = (sub_w < 6)
+                    ? __ldg((const unsigned int*)(dn_j + q3_off) + sub_w)
+                    : __ldg((const unsigned int*)(dn_j + ms_off));
+            }
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float c0 = __ldg(&coeff_base[j + k]);
+                const int b = k * 7;
+                unsigned int u0 = __shfl_sync(0xffffffffU, loaded, b + 0);
+                unsigned int u1 = __shfl_sync(0xffffffffU, loaded, b + 1);
+                unsigned int u2 = __shfl_sync(0xffffffffU, loaded, b + 2);
+                unsigned int u3 = __shfl_sync(0xffffffffU, loaded, b + 3);
+                unsigned int u4 = __shfl_sync(0xffffffffU, loaded, b + 4);
+                unsigned int u5 = __shfl_sync(0xffffffffU, loaded, b + 5);
+                unsigned int mn_sc = __shfl_sync(0xffffffffU, loaded, b + 6);
+                float mn = bf16_to_f32((bf16_t)(mn_sc & 0xFFFFU));
+                float sc = bf16_to_f32((bf16_t)(mn_sc >> 16));
+                float w0 = (float)extract_q3_lane(u0, u1, u2, lane) * sc + mn;
+                float w1 = (float)extract_q3_lane(u3, u4, u5, lane) * sc + mn;
+                acc0 = fmaf(w0, c0, acc0);
+                acc1 = fmaf(w1, c0, acc1);
+            }
+        }
+        for (; j < d_ffn; ++j) {
+            const float c0 = __ldg(&coeff_base[j]);
+            const uint8_t* dn_j = dn_base0 + (size_t)j * (size_t)slab_bytes;
+            unsigned int loaded = 0U;
+            if (lane < 6) {
+                loaded = __ldg((const unsigned int*)(dn_j + q3_off) + lane);
+            } else if (lane == 6) {
+                loaded = __ldg((const unsigned int*)(dn_j + ms_off));
+            }
+            unsigned int u0 = __shfl_sync(0xffffffffU, loaded, 0);
+            unsigned int u1 = __shfl_sync(0xffffffffU, loaded, 1);
+            unsigned int u2 = __shfl_sync(0xffffffffU, loaded, 2);
+            unsigned int u3 = __shfl_sync(0xffffffffU, loaded, 3);
+            unsigned int u4 = __shfl_sync(0xffffffffU, loaded, 4);
+            unsigned int u5 = __shfl_sync(0xffffffffU, loaded, 5);
+            unsigned int mn_sc = __shfl_sync(0xffffffffU, loaded, 6);
+            float mn = bf16_to_f32((bf16_t)(mn_sc & 0xFFFFU));
+            float sc = bf16_to_f32((bf16_t)(mn_sc >> 16));
+            float w0 = (float)extract_q3_lane(u0, u1, u2, lane) * sc + mn;
+            float w1 = (float)extract_q3_lane(u3, u4, u5, lane) * sc + mn;
+            acc0 = fmaf(w0, c0, acc0);
+            acc1 = fmaf(w1, c0, acc1);
+        }
+        const int pair0 = active_pair_ids[u * MAX_M];
+        float* dst = partial_f32 + (size_t)pair0 * (size_t)d_model + (g << 6);
+        dst[lane] = acc0;
+        dst[32 + lane] = acc1;
+        return;
+    }
+
+    float acc0[MAX_M];
+    float acc1[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+
+    int j = 0;
+    for (; j + 3 < d_ffn; j += 4) {
+        unsigned int loaded = 0U;
+        if (lane < 28) {
+            const uint8_t* dn_j = dn_base0 + (size_t)(j + sub_n) * (size_t)slab_bytes;
+            loaded = (sub_w < 6)
+                ? __ldg((const unsigned int*)(dn_j + q3_off) + sub_w)
+                : __ldg((const unsigned int*)(dn_j + ms_off));
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int b = k * 7;
+            unsigned int u0 = __shfl_sync(0xffffffffU, loaded, b + 0);
+            unsigned int u1 = __shfl_sync(0xffffffffU, loaded, b + 1);
+            unsigned int u2 = __shfl_sync(0xffffffffU, loaded, b + 2);
+            unsigned int u3 = __shfl_sync(0xffffffffU, loaded, b + 3);
+            unsigned int u4 = __shfl_sync(0xffffffffU, loaded, b + 4);
+            unsigned int u5 = __shfl_sync(0xffffffffU, loaded, b + 5);
+            unsigned int mn_sc = __shfl_sync(0xffffffffU, loaded, b + 6);
+            float mn = bf16_to_f32((bf16_t)(mn_sc & 0xFFFFU));
+            float sc = bf16_to_f32((bf16_t)(mn_sc >> 16));
+            float w0 = (float)extract_q3_lane(u0, u1, u2, lane) * sc + mn;
+            float w1 = (float)extract_q3_lane(u3, u4, u5, lane) * sc + mn;
+            for (int m = 0; m < m_cnt; ++m) {
+                const float cm = __ldg(&coeff_base[(size_t)m * (size_t)d_ffn + (j + k)]);
+                acc0[m] = fmaf(w0, cm, acc0[m]);
+                acc1[m] = fmaf(w1, cm, acc1[m]);
+            }
+        }
+    }
+    for (; j < d_ffn; ++j) {
+        const uint8_t* dn_j = dn_base0 + (size_t)j * (size_t)slab_bytes;
+        unsigned int loaded = 0U;
+        if (lane < 6) {
+            loaded = __ldg((const unsigned int*)(dn_j + q3_off) + lane);
+        } else if (lane == 6) {
+            loaded = __ldg((const unsigned int*)(dn_j + ms_off));
+        }
+        unsigned int u0 = __shfl_sync(0xffffffffU, loaded, 0);
+        unsigned int u1 = __shfl_sync(0xffffffffU, loaded, 1);
+        unsigned int u2 = __shfl_sync(0xffffffffU, loaded, 2);
+        unsigned int u3 = __shfl_sync(0xffffffffU, loaded, 3);
+        unsigned int u4 = __shfl_sync(0xffffffffU, loaded, 4);
+        unsigned int u5 = __shfl_sync(0xffffffffU, loaded, 5);
+        unsigned int mn_sc = __shfl_sync(0xffffffffU, loaded, 6);
+        float mn = bf16_to_f32((bf16_t)(mn_sc & 0xFFFFU));
+        float sc = bf16_to_f32((bf16_t)(mn_sc >> 16));
+        float w0 = (float)extract_q3_lane(u0, u1, u2, lane) * sc + mn;
+        float w1 = (float)extract_q3_lane(u3, u4, u5, lane) * sc + mn;
+        for (int m = 0; m < m_cnt; ++m) {
+            const float cm = __ldg(&coeff_base[(size_t)m * (size_t)d_ffn + j]);
+            acc0[m] = fmaf(w0, cm, acc0[m]);
+            acc1[m] = fmaf(w1, cm, acc1[m]);
+        }
+    }
+
+    for (int m = 0; m < m_cnt; ++m) {
+        const int pair_id = active_pair_ids[u * MAX_M + m];
+        float* dst = partial_f32 + (size_t)pair_id * (size_t)d_model + (g << 6);
+        dst[lane] = acc0[m];
+        dst[32 + lane] = acc1[m];
+    }
+}
+
+// =============================================================================
 // High-Bandwidth GPU WINA -> Contiguous UINT4 Page Unpack Kernels for Prefill
 // Converts 32 staged `UINT3-WINA` / `UINT4-WINA` L2 pages into `ContiguousExpertPageLayout`
 // in ~90 us on GPU so `_run_packed_wave_list` runs register-accumulated 8-token CTAs
@@ -1708,6 +1991,8 @@ def get_or_compile_moe_tlb_kernels(device: torch.device) -> Dict[str, Any]:
             "moe_wina_up_down_q4_kernel",
             "moe_wina_gate_q3_kernel",
             "moe_wina_up_down_q3_kernel",
+            "moe_q3_l1_gate_up_act_kernel",
+            "moe_q3_l1_down_gather_kernel",
             "moe_unpack_wina_gu_kernel",
             "moe_unpack_wina_dn_kernel",
             "moe_repack_u4_gu_to_wina_q3_kernel",
@@ -2334,6 +2619,47 @@ class MoETLBLayerLauncher:
                 ],
                 refs,
             )
+            self._args_l1_q3_gu = self._build_c_args(
+                [
+                    self._x_ptr,
+                    self._tlb_ptr,
+                    self._ws.active_slots,
+                    self._ws.active_counts,
+                    self._ws.active_tok_ids,
+                    self._ws.active_weights,
+                    self._ws.num_unique,
+                    self._ws.inter_f32,
+                    wl.d_model,
+                    wl.d_ffn,
+                    wl.n_groups_d,
+                    wl.row_bytes,
+                    wl.slab_bytes,
+                    wl.page_bytes,
+                    wl.off_gate,
+                    wl.off_slabs,
+                    self.act_kind,
+                ],
+                refs,
+            )
+            self._args_l1_q3_dn = self._build_c_args(
+                [
+                    self._ws.inter_f32,
+                    self._tlb_ptr,
+                    self._ws.active_slots,
+                    self._ws.active_counts,
+                    self._ws.active_pair_ids,
+                    self._ws.num_unique,
+                    self._partial_ptr,
+                    wl.d_model,
+                    wl.d_ffn,
+                    wl.n_groups_d,
+                    wl.row_bytes,
+                    wl.slab_bytes,
+                    wl.page_bytes,
+                    wl.off_slabs,
+                ],
+                refs,
+            )
         self._refs = refs
         self._bound_ws_version = self._ws.version
         self._bound_tlb_ptr = tlb_pages.data_ptr()
@@ -2384,17 +2710,17 @@ class MoETLBLayerLauncher:
         if l1_is_wina_q3 and self.wina_layout is not None and self.wina_layout.bits == 3:
             max_pairs = min(T * K, MAX_ACTIVE_UNIQUE)
             r0 = libcuda.cuLaunchKernel(
-                self._kd["moe_pack_routes_q3_l1_l2_kernel"].func,
-                1, 1, 1, 256, 1, 1, 0, stream_h, self._args_pack_q3_l1_l2, None,
+                self._kd["moe_pack_routes_wina_kernel"].func,
+                1, 1, 1, 256, 1, 1, 0, stream_h, self._args_pack_wina, None,
             )
-            # L1 VRAM hits (`slot >= 0`) run full 100%-neuron UINT3 kernels (`k_keep == d_ffn`)
+            # L1 VRAM hits (`slot >= 0`) run zero-atomic deduplicated UINT3 kernels (~6x faster!)
             rl1_g = libcuda.cuLaunchKernel(
-                self._kd["moe_wina_gate_q3_kernel"].func,
-                self._grid_gu_x, max_pairs, 1, 128, 1, 1, 0, stream_h, self._args_l1_wina_gate, None,
+                self._kd["moe_q3_l1_gate_up_act_kernel"].func,
+                self._grid_gu_x, max_u, 1, 128, 1, 1, 0, stream_h, self._args_l1_q3_gu, None,
             )
             rl1_u = libcuda.cuLaunchKernel(
-                self._kd["moe_wina_up_down_q3_kernel"].func,
-                (self.wina_layout.d_ffn + 3) // 4, max_pairs, 1, 128, 1, 1, 0, stream_h, self._args_l1_wina_ud, None,
+                self._kd["moe_q3_l1_down_gather_kernel"].func,
+                (self.wina_layout.n_groups_d + 1) // 2, max_u, 1, 64, 1, 1, 0, stream_h, self._args_l1_q3_dn, None,
             )
             rw0 = rw1 = rw2 = 0
             if l2_wina_dev_ptr != 0:

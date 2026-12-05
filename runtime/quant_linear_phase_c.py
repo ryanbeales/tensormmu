@@ -142,6 +142,87 @@ extern "C" __global__ void phase_c_linear_int8_kernel(
     }
 }
 
+__device__ __forceinline__ float dot4_i8_bf16x2(int p4, unsigned int x01, unsigned int x23) {
+    float w0 = (float)((int8_t)(p4 & 0xFF));
+    float w1 = (float)((int8_t)((p4 >> 8) & 0xFF));
+    float w2 = (float)((int8_t)((p4 >> 16) & 0xFF));
+    float w3 = (float)((int8_t)((p4 >> 24) & 0xFF));
+    float f0 = bf16_to_f32((bf16_t)(x01 & 0xFFFFU));
+    float f1 = bf16_to_f32((bf16_t)(x01 >> 16));
+    float f2 = bf16_to_f32((bf16_t)(x23 & 0xFFFFU));
+    float f3 = bf16_to_f32((bf16_t)(x23 >> 16));
+    return fmaf(w0, f0, fmaf(w1, f1, fmaf(w2, f2, w3 * f3)));
+}
+
+extern "C" __global__ void phase_c_linear_int8_vec16_kernel(
+    const bf16_t* __restrict__ x_in,      // [M, d_in] (d_in % 16 == 0)
+    const int8_t* __restrict__ q_weight,  // [d_out, d_in]
+    const bf16_t* __restrict__ row_scale, // [d_out]
+    const bf16_t* __restrict__ bias,      // [d_out] or nullptr (has_bias == 0)
+    bf16_t* __restrict__ out_bf16,        // [M, d_out]
+    int M,
+    int d_in,
+    int d_out,
+    int has_bias
+) {
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp_id;
+    if (row >= d_out) return;
+
+    const int4* rw16 = (const int4*)(q_weight + (size_t)row * (size_t)d_in);
+    const int n_vec16 = d_in >> 4;
+    const uint4* x_u4 = (const uint4*)x_in;
+    const int x_stride_u4 = d_in >> 3;  // 8 bf16 per uint4
+
+    if (M == 1) {
+        float acc = 0.0f;
+        for (int v = lane; v < n_vec16; v += 32) {
+            int4 qw = __ldg(&rw16[v]);
+            uint4 xv0 = __ldg(&x_u4[v * 2]);
+            uint4 xv1 = __ldg(&x_u4[v * 2 + 1]);
+            acc += dot4_i8_bf16x2(qw.x, xv0.x, xv0.y);
+            acc += dot4_i8_bf16x2(qw.y, xv0.z, xv0.w);
+            acc += dot4_i8_bf16x2(qw.z, xv1.x, xv1.y);
+            acc += dot4_i8_bf16x2(qw.w, xv1.z, xv1.w);
+        }
+        float s = warp_sum(acc);
+        if (lane == 0) {
+            const float sc = bf16_to_f32(__ldg(&row_scale[row]));
+            const float b_val = has_bias ? bf16_to_f32(__ldg(&bias[row])) : 0.0f;
+            out_bf16[row] = f32_to_bf16(s * sc + b_val);
+        }
+        return;
+    }
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int v = lane; v < n_vec16; v += 32) {
+        int4 qw = __ldg(&rw16[v]);
+        for (int m = 0; m < M; ++m) {
+            const uint4* xm = x_u4 + (size_t)m * (size_t)x_stride_u4;
+            uint4 xv0 = __ldg(&xm[v * 2]);
+            uint4 xv1 = __ldg(&xm[v * 2 + 1]);
+            acc[m] += dot4_i8_bf16x2(qw.x, xv0.x, xv0.y);
+            acc[m] += dot4_i8_bf16x2(qw.y, xv0.z, xv0.w);
+            acc[m] += dot4_i8_bf16x2(qw.z, xv1.x, xv1.y);
+            acc[m] += dot4_i8_bf16x2(qw.w, xv1.z, xv1.w);
+        }
+    }
+
+    const float sc = bf16_to_f32(__ldg(&row_scale[row]));
+    const float b_val = has_bias ? bf16_to_f32(__ldg(&bias[row])) : 0.0f;
+    for (int m = 0; m < M; ++m) {
+        float s = warp_sum(acc[m]);
+        if (lane == 0) {
+            out_bf16[(size_t)m * (size_t)d_out + row] = f32_to_bf16(s * sc + b_val);
+        }
+    }
+}
+
 extern "C" __global__ void phase_c_linear_uint4_kernel(
     const bf16_t* __restrict__ x_in,       // [M, d_in]
     const uint8_t* __restrict__ p_u8,      // [d_out, d_pad_half]
@@ -305,7 +386,11 @@ def get_or_compile_quant_linear_kernels(device: torch.device) -> Dict[str, Any]:
         libnvrtc.nvrtcGetCUBIN(prog, cubin_buf)
         libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 
-        names = ["phase_c_linear_int8_kernel", "phase_c_linear_uint4_kernel"]
+        names = [
+            "phase_c_linear_int8_kernel",
+            "phase_c_linear_int8_vec16_kernel",
+            "phase_c_linear_uint4_kernel",
+        ]
         kd = _cuda_load_module(cubin_buf.raw, names)
         kd["phase_c_linear_int8_kernel"].set_shared_memory_config(65536)
         kd["phase_c_linear_uint4_kernel"].set_shared_memory_config(65536)
@@ -361,7 +446,9 @@ class PhaseCQuantLinear(nn.Module):
         self._c_args: Any = None
         self._kernel_func: Any = None
         self._libcuda: Any = None
-        self._grid_x = (self.out_features + 3) // 4
+        self._use_int8_vec16 = (self.quant_mode == "int8" and (self.in_features & 15) == 0)
+        self._block_x = 256 if self._use_int8_vec16 else 128
+        self._grid_x = (self.out_features + 7) // 8 if self._use_int8_vec16 else (self.out_features + 3) // 4
 
     @classmethod
     @torch.no_grad()
@@ -426,7 +513,11 @@ class PhaseCQuantLinear(nn.Module):
         bias_ptr_val = self.bias.data_ptr() if self.bias is not None else 0
 
         if self.quant_mode == "int8":
-            self._kernel_func = kd["phase_c_linear_int8_kernel"].func
+            self._kernel_func = (
+                kd["phase_c_linear_int8_vec16_kernel"].func
+                if self._use_int8_vec16
+                else kd["phase_c_linear_int8_kernel"].func
+            )
             spec = [
                 self._x_ptr,
                 self.q_weight,
@@ -490,8 +581,9 @@ class PhaseCQuantLinear(nn.Module):
             self._out_ptr.value = out_bf.data_ptr()
             self._M.value = M
             stream_h = torch.cuda.current_stream(x_bf.device)._as_parameter_
+            smem_b = 0 if self._use_int8_vec16 else (M * 1280 * 4)
             res = self._libcuda.cuLaunchKernel(
-                self._kernel_func, self._grid_x, 1, 1, 128, 1, 1, M * 1280 * 4, stream_h, self._c_args, None
+                self._kernel_func, self._grid_x, 1, 1, self._block_x, 1, 1, smem_b, stream_h, self._c_args, None
             )
             if res != 0:
                 raise RuntimeError(f"PhaseCQuantLinear kernel launch failed with CUDA error {res}")
