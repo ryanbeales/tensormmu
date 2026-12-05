@@ -353,14 +353,28 @@ class NativeMTPModule(nn.Module):
                 and isinstance(moe_blk.experts, SparseMoETLBExperts)
                 and moe_blk.experts._cuda_launcher is not None
             ):
-                from runtime.cuda_graph_decode import CudaGraphDecodeRunner
-
                 h_flat = mlp_in.view(-1, int(mlp_in.shape[-1]))
                 _, top_k_w, top_k_idx = moe_blk.gate(h_flat)
                 sh_out = moe_blk.shared_expert(h_flat)
                 if getattr(moe_blk, "shared_expert_gate", None) is not None:
                     sh_out = torch.sigmoid(moe_blk.shared_expert_gate(h_flat)) * sh_out
-                exp_out = CudaGraphDecodeRunner._launch_moe_direct(moe_blk.experts, h_flat, top_k_idx, top_k_w)
+                moe_mod = moe_blk.experts
+                x_bf = h_flat if h_flat.is_contiguous() else h_flat.contiguous()
+                idx_i64 = top_k_idx if (top_k_idx.dtype == torch.int64 and top_k_idx.is_contiguous()) else top_k_idx.to(torch.int64).contiguous()
+                w_f32 = top_k_w if (top_k_w.dtype == torch.float32 and top_k_w.is_contiguous()) else top_k_w.float().contiguous()
+                exp_out = torch.empty((int(x_bf.shape[0]), moe_mod.d_model), dtype=torch.bfloat16, device=x_bf.device)
+                moe_mod._cuda_launcher.launch(
+                    x_bf16=x_bf,
+                    top_k_idx_i64=idx_i64,
+                    top_k_w_f32=w_f32,
+                    tlb_pages=moe_mod.tlb_cache.tlb_pages,
+                    expert_to_slot=moe_mod.tlb_cache.gpu_expert_to_slot,
+                    out_bf16=exp_out,
+                    l2_zero_copy_dev_ptr=moe_mod.tlb_cache.l2_zero_copy_dev_ptr,
+                    l2_wina_dev_ptr=moe_mod.tlb_cache.l2_wina_dev_ptr,
+                    wina_keep_ratio=moe_mod.tlb_cache.wina_keep_ratio,
+                    l1_is_wina_q3=(getattr(moe_mod.tlb_cache, "l1_bits", 4) == 3),
+                )
                 mlp_out = (exp_out + sh_out).view_as(mlp_in)
             else:
                 mlp_out = moe_blk(mlp_in)
