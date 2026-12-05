@@ -314,19 +314,31 @@ class NativeMTPModule(nn.Module):
             cos, sin = cs
             q_states, k_states = _apply_rotary_pos_emb_static(q_states, k_states, cos, sin)
 
-        # Write K, V into static KV slot `past_len_gpu` and run masked SDPA (100% CUDA Graph safe!)
-        pos_idx = past_len_gpu.long().view(1, 1, 1, 1).expand(1, self.num_kv_heads, 1, self.head_dim)
-        self.k_buf.scatter_(2, pos_idx, k_states)
-        self.v_buf.scatter_(2, pos_idx, v_states)
-
         scale = float(getattr(sa, "scaling", self.head_dim ** -0.5))
-        k_rep = _repeat_kv_static(self.k_buf, self.num_q_heads // self.num_kv_heads)
-        v_rep = _repeat_kv_static(self.v_buf, self.num_q_heads // self.num_kv_heads)
-        # Mask out positions > past_len_gpu cleanly on GPU without CPU sync
-        ar = torch.arange(self.max_seq_cap, device=self.device, dtype=torch.int32).view(1, 1, 1, -1)
-        valid_mask = ar <= past_len_gpu.view(1, 1, 1, 1)
-        attn_out = F.scaled_dot_product_attention(q_states, k_rep, v_rep, attn_mask=valid_mask, scale=scale)
-        attn_out = attn_out.transpose(1, 2).reshape(B, T, q_dim)
+        if x_in.is_cuda:
+            from runtime.cuda_graph_decode import static_kv_write_and_gqa_decode_cuda
+
+            attn_out = static_kv_write_and_gqa_decode_cuda(
+                query_states=q_states,
+                key_states=k_states,
+                value_states=v_states,
+                k_buf=self.k_buf,
+                v_buf=self.v_buf,
+                past_len_gpu_i32=past_len_gpu,
+                scaling=scale,
+                sliding_window=0,
+            )
+            attn_out = attn_out.reshape(B, T, q_dim)
+        else:
+            pos_idx = past_len_gpu.long().view(1, 1, 1, 1).expand(1, self.num_kv_heads, 1, self.head_dim)
+            self.k_buf.scatter_(2, pos_idx, k_states)
+            self.v_buf.scatter_(2, pos_idx, v_states)
+            k_rep = _repeat_kv_static(self.k_buf, self.num_q_heads // self.num_kv_heads)
+            v_rep = _repeat_kv_static(self.v_buf, self.num_q_heads // self.num_kv_heads)
+            ar = torch.arange(self.max_seq_cap, device=self.device, dtype=torch.int32).view(1, 1, 1, -1)
+            valid_mask = ar <= past_len_gpu.view(1, 1, 1, 1)
+            attn_out = F.scaled_dot_product_attention(q_states, k_rep, v_rep, attn_mask=valid_mask, scale=scale)
+            attn_out = attn_out.transpose(1, 2).reshape(B, T, q_dim)
         if q_gate is not None:
             attn_out = attn_out * torch.sigmoid(q_gate)
         attn_out = sa.o_proj(attn_out)
@@ -334,9 +346,26 @@ class NativeMTPModule(nn.Module):
         if self.is_qwen4_exp:
             hidden = hyper_in_attn + (attn_out.unsqueeze(-2) * inj_w_attn.unsqueeze(-1)).flatten(-2)
             mlp_in, hyper_in_mlp, inj_w_mlp = lyr.mlp_hyper_connection(hidden)
-            mlp_out = lyr.mlp(mlp_in)
-            if isinstance(mlp_out, tuple):
-                mlp_out = mlp_out[0]
+            moe_blk = lyr.mlp
+            if (
+                x_in.is_cuda
+                and hasattr(moe_blk, "experts")
+                and isinstance(moe_blk.experts, SparseMoETLBExperts)
+                and moe_blk.experts._cuda_launcher is not None
+            ):
+                from runtime.cuda_graph_decode import CudaGraphDecodeRunner
+
+                h_flat = mlp_in.view(-1, int(mlp_in.shape[-1]))
+                _, top_k_w, top_k_idx = moe_blk.gate(h_flat)
+                sh_out = moe_blk.shared_expert(h_flat)
+                if getattr(moe_blk, "shared_expert_gate", None) is not None:
+                    sh_out = torch.sigmoid(moe_blk.shared_expert_gate(h_flat)) * sh_out
+                exp_out = CudaGraphDecodeRunner._launch_moe_direct(moe_blk.experts, h_flat, top_k_idx, top_k_w)
+                mlp_out = (exp_out + sh_out).view_as(mlp_in)
+            else:
+                mlp_out = moe_blk(mlp_in)
+                if isinstance(mlp_out, tuple):
+                    mlp_out = mlp_out[0]
             return hyper_in_mlp + (mlp_out.unsqueeze(-2) * inj_w_mlp.unsqueeze(-1)).flatten(-2)
 
         assert residual is not None
@@ -612,6 +641,9 @@ class NativeMTPModule(nn.Module):
         k0_snap = self.k_buf[:, :, :1, :].clone()
         v0_snap = self.v_buf[:, :, :1, :].clone()
 
+        if moe is not None and moe._cuda_launcher is not None and moe.mode != "core_only":
+            moe._cuda_launcher._rebind(moe.tlb_cache.tlb_pages, moe.tlb_cache.gpu_expert_to_slot)
+
         for _ in range(2):
             nh, pt, cf = self._forward_step_body(
                 self._stat_tok_id, self._stat_hidden, self._stat_pos_id, self._stat_past_len,
@@ -785,7 +817,15 @@ class NativeMTPModule(nn.Module):
             freq_rank = exp_sd.get("freq_rank")
             lay = ContiguousExpertPageLayout(**meta["expert_layout"])
             n_exp = int(meta["num_experts"])
-            eff_slots = int(tlb_slots_override) if tlb_slots_override is not None else min(n_exp, int(meta.get("tlb_slots", 64)))
+            if tlb_slots_override is not None:
+                eff_slots = int(tlb_slots_override)
+            else:
+                eff_slots = min(n_exp, int(meta.get("tlb_slots", 64)))
+                # MTP has only 1 MoE layer (~300-400 MiB for all 256 experts); keep 100% in L1 VRAM when headroom allows!
+                if dev.type == "cuda" and torch.cuda.is_available() and n_exp * int(lay.page_bytes) <= 512 * 1024 * 1024:
+                    free_b, _ = torch.cuda.mem_get_info(dev)
+                    if free_b >= 2 * 1024**3:
+                        eff_slots = n_exp
             moe_experts = SparseMoETLBExperts(
                 num_experts=n_exp,
                 d_model=int(meta["d_model"]),

@@ -1242,6 +1242,56 @@ __device__ __forceinline__ unsigned int extract_q3_lane(
     return (u2 >> (2 + (lane - 22) * 3)) & 7U;
 }
 
+#define TILE_Q3_D 1024
+#define TILE_Q3_GROUPS 16
+
+__device__ __forceinline__ float half_warp_sum16(float v) {
+    #pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffU, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float q3_dot_grp64_smem(
+    const uint2* __restrict__ q3_g,
+    const float* __restrict__ sx64
+) {
+    uint2 v0 = __ldg(&q3_g[0]);
+    uint2 v1 = __ldg(&q3_g[1]);
+    uint2 v2 = __ldg(&q3_g[2]);
+    unsigned int w[6] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y};
+    float qdot = 0.0f;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        unsigned int u0 = w[h * 3 + 0];
+        unsigned int u1 = w[h * 3 + 1];
+        unsigned int u2 = w[h * 3 + 2];
+        const float* xh = sx64 + (h << 5);
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) {
+            qdot = fmaf((float)((u0 >> (i * 3)) & 7U), xh[i], qdot);
+        }
+        {
+            unsigned int q10 = ((u0 >> 30) & 3U) | ((u1 & 1U) << 2);
+            qdot = fmaf((float)q10, xh[10], qdot);
+        }
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) {
+            qdot = fmaf((float)((u1 >> (1 + i * 3)) & 7U), xh[11 + i], qdot);
+        }
+        {
+            unsigned int q21 = ((u1 >> 31) & 1U) | ((u2 & 3U) << 1);
+            qdot = fmaf((float)q21, xh[21], qdot);
+        }
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) {
+            qdot = fmaf((float)((u2 >> (2 + i * 3)) & 7U), xh[22 + i], qdot);
+        }
+    }
+    return qdot;
+}
+
 extern "C" __global__ void moe_q3_l1_gate_up_act_kernel(
     const bf16_t* __restrict__ x_in,          // [T, d_model]
     const uint8_t* __restrict__ tlb_pages,    // [tlb_slots, page_bytes]
@@ -1267,76 +1317,96 @@ extern "C" __global__ void moe_q3_l1_gate_up_act_kernel(
     const int m_cnt = active_counts[u];
     if (m_cnt <= 0) return;
 
+    extern __shared__ float s_x[];  // [m_cnt * TILE_Q3_D]
+    __shared__ float s_xsum[MAX_M * TILE_Q3_GROUPS];
+    __shared__ int s_toks[MAX_M];
+    __shared__ float s_w[MAX_M];
+
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row = blockIdx.x * 4 + warp;
-    if (row >= d_ffn) return;
+    const int n_warps = blockDim.x >> 5;
+    const int row = blockIdx.x * n_warps + warp;
+
+    if (tid < m_cnt) {
+        s_toks[tid] = active_tok_ids[u * MAX_M + tid];
+        s_w[tid] = active_weights[u * MAX_M + tid];
+    }
+    __syncthreads();
 
     const int slot = active_slots[u];
     const uint8_t* page = tlb_pages + (size_t)slot * (size_t)page_bytes;
-    const uint8_t* gate_ptr = page + off_gate + (size_t)row * (size_t)row_bytes;
-    const uint8_t* up_ptr = page + off_slabs + (size_t)row * (size_t)slab_bytes;
+    const int is_up = (lane >= 16);
+    const int gt = lane & 15;
+    const uint8_t* w_ptr = (row < d_ffn)
+        ? (is_up
+            ? (page + off_slabs + (size_t)row * (size_t)slab_bytes)
+            : (page + off_gate + (size_t)row * (size_t)row_bytes))
+        : nullptr;
+    const uint2* w_q3 = (const uint2*)w_ptr;
+    const unsigned int* w_ms = (row < d_ffn) ? (const unsigned int*)(w_ptr + n_groups_d * 24) : nullptr;
 
-    const uint2* g_q3 = (const uint2*)gate_ptr;
-    const unsigned int* g_ms = (const unsigned int*)(gate_ptr + n_groups_d * 24);
-    const uint2* u_q3 = (const uint2*)up_ptr;
-    const unsigned int* u_ms = (const unsigned int*)(up_ptr + n_groups_d * 24);
-
-    if (m_cnt == 1) {
-        const int t0 = active_tok_ids[u * MAX_M];
-        const bf16_t* xt = x_in + (size_t)t0 * (size_t)d_model;
-        float g_acc = 0.0f;
-        float u_acc = 0.0f;
-        for (int g = lane; g < n_groups_d; g += 32) {
-            const bf16_t* xp = xt + (g << 6);
-            g_acc += wina_dot_q3_grp64_bf16(g_q3 + g * 3, __ldg(&g_ms[g]), xp);
-            u_acc += wina_dot_q3_grp64_bf16(u_q3 + g * 3, __ldg(&u_ms[g]), xp);
-        }
-        float gv = warp_sum(g_acc);
-        float uv = warp_sum(u_acc);
-        if (lane == 0) {
-            const float w0 = active_weights[u * MAX_M];
-            inter_f32[(size_t)(u * MAX_M) * (size_t)d_ffn + row] = apply_moe_act(gv, act_kind) * uv * w0;
-        }
-        return;
-    }
-
-    int toks[MAX_M];
+    float acc[MAX_M];
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
-        toks[m] = (m < m_cnt) ? active_tok_ids[u * MAX_M + m] : 0;
+        acc[m] = 0.0f;
     }
 
-    float g_acc[MAX_M];
-    float u_acc[MAX_M];
-    #pragma unroll
-    for (int m = 0; m < MAX_M; ++m) {
-        g_acc[m] = 0.0f;
-        u_acc[m] = 0.0f;
+    for (int base_g = 0; base_g < n_groups_d; base_g += TILE_Q3_GROUPS) {
+        const int g_cnt = (base_g + TILE_Q3_GROUPS <= n_groups_d) ? TILE_Q3_GROUPS : (n_groups_d - base_g);
+        const int k_cnt = g_cnt << 6;
+        const int base_k = base_g << 6;
+
+        for (int idx = tid; idx < k_cnt; idx += blockDim.x) {
+            const int col = base_k + idx;
+            for (int m = 0; m < m_cnt; ++m) {
+                s_x[m * TILE_Q3_D + idx] = bf16_to_f32(__ldg(&x_in[(size_t)s_toks[m] * (size_t)d_model + col]));
+            }
+        }
+        __syncthreads();
+
+        const int total_mg = m_cnt * g_cnt;
+        for (int mg = warp; mg < total_mg; mg += n_warps) {
+            const int m = mg / g_cnt;
+            const int g_loc = mg - m * g_cnt;
+            const float* sx_g = &s_x[m * TILE_Q3_D + (g_loc << 6)];
+            float psum = sx_g[lane] + sx_g[32 + lane];
+            psum = warp_sum(psum);
+            if (lane == 0) {
+                s_xsum[m * TILE_Q3_GROUPS + g_loc] = psum;
+            }
+        }
+        __syncthreads();
+
+        if (row < d_ffn && gt < g_cnt) {
+            const int g = base_g + gt;
+            const unsigned int wm = __ldg(&w_ms[g]);
+            const float mn = bf16_to_f32((bf16_t)(wm & 0xFFFFU));
+            const float sc = bf16_to_f32((bf16_t)(wm >> 16));
+            const uint2* wq = w_q3 + g * 3;
+
+            for (int m = 0; m < m_cnt; ++m) {
+                const float* sx64 = &s_x[m * TILE_Q3_D + (gt << 6)];
+                const float xs = s_xsum[m * TILE_Q3_GROUPS + gt];
+                acc[m] += q3_dot_grp64_smem(wq, sx64) * sc + xs * mn;
+            }
+        }
+        __syncthreads();
     }
 
-    for (int g = lane; g < n_groups_d; g += 32) {
-        unsigned int gm = __ldg(&g_ms[g]);
-        unsigned int um = __ldg(&u_ms[g]);
-        const uint2* gq = g_q3 + g * 3;
-        const uint2* uq = u_q3 + g * 3;
+    if (row < d_ffn) {
         for (int m = 0; m < m_cnt; ++m) {
-            const bf16_t* xp = x_in + (size_t)toks[m] * (size_t)d_model + (g << 6);
-            g_acc[m] += wina_dot_q3_grp64_bf16(gq, gm, xp);
-            u_acc[m] += wina_dot_q3_grp64_bf16(uq, um, xp);
-        }
-    }
-
-    for (int m = 0; m < m_cnt; ++m) {
-        float gv = warp_sum(g_acc[m]);
-        float uv = warp_sum(u_acc[m]);
-        if (lane == 0) {
-            const float wm = active_weights[u * MAX_M + m];
-            inter_f32[(size_t)(u * MAX_M + m) * (size_t)d_ffn + row] = apply_moe_act(gv, act_kind) * uv * wm;
+            float hs = half_warp_sum16(acc[m]);
+            float gv = __shfl_sync(0xffffffffU, hs, 0);
+            float uv = __shfl_sync(0xffffffffU, hs, 16);
+            if (lane == 0) {
+                inter_f32[(size_t)(u * MAX_M + m) * (size_t)d_ffn + row] = apply_moe_act(gv, act_kind) * uv * s_w[m];
+            }
         }
     }
 }
+
+#define Q3_DN_SPLIT_WARPS 8
 
 extern "C" __global__ void moe_q3_l1_down_gather_kernel(
     const float* __restrict__ inter_f32,      // [MAX_ACTIVE * MAX_M * d_ffn]
@@ -1360,10 +1430,12 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
     const int m_cnt = active_counts[u];
     if (m_cnt <= 0) return;
 
+    __shared__ float s_red[Q3_DN_SPLIT_WARPS][MAX_M][64];
+
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int g = blockIdx.x * 2 + warp;
+    const int g = blockIdx.x;
     if (g >= n_groups_d) return;
 
     const int slot = active_slots[u];
@@ -1373,69 +1445,13 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
     const int ms_off = n_groups_d * 24 + g * 4;
     const float* coeff_base = inter_f32 + (size_t)(u * MAX_M) * (size_t)d_ffn;
 
+    // Partition `0 .. d_ffn` across `Q3_DN_SPLIT_WARPS` (8 warps -> 64 neurons/warp on d_ffn=512!)
+    const int chunk_j = (((d_ffn + Q3_DN_SPLIT_WARPS - 1) / Q3_DN_SPLIT_WARPS) + 3) & ~3;
+    const int j_start = warp * chunk_j;
+    const int j_end = (j_start + chunk_j < d_ffn) ? (j_start + chunk_j) : d_ffn;
+
     const int sub_n = lane / 7;     // 0..3 for lanes 0..27 (4 neurons loaded in parallel!)
     const int sub_w = lane - sub_n * 7;
-
-    if (m_cnt == 1) {
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        int j = 0;
-        for (; j + 3 < d_ffn; j += 4) {
-            unsigned int loaded = 0U;
-            if (lane < 28) {
-                const uint8_t* dn_j = dn_base0 + (size_t)(j + sub_n) * (size_t)slab_bytes;
-                loaded = (sub_w < 6)
-                    ? __ldg((const unsigned int*)(dn_j + q3_off) + sub_w)
-                    : __ldg((const unsigned int*)(dn_j + ms_off));
-            }
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float c0 = __ldg(&coeff_base[j + k]);
-                const int b = k * 7;
-                unsigned int u0 = __shfl_sync(0xffffffffU, loaded, b + 0);
-                unsigned int u1 = __shfl_sync(0xffffffffU, loaded, b + 1);
-                unsigned int u2 = __shfl_sync(0xffffffffU, loaded, b + 2);
-                unsigned int u3 = __shfl_sync(0xffffffffU, loaded, b + 3);
-                unsigned int u4 = __shfl_sync(0xffffffffU, loaded, b + 4);
-                unsigned int u5 = __shfl_sync(0xffffffffU, loaded, b + 5);
-                unsigned int mn_sc = __shfl_sync(0xffffffffU, loaded, b + 6);
-                float mn = bf16_to_f32((bf16_t)(mn_sc & 0xFFFFU));
-                float sc = bf16_to_f32((bf16_t)(mn_sc >> 16));
-                float w0 = (float)extract_q3_lane(u0, u1, u2, lane) * sc + mn;
-                float w1 = (float)extract_q3_lane(u3, u4, u5, lane) * sc + mn;
-                acc0 = fmaf(w0, c0, acc0);
-                acc1 = fmaf(w1, c0, acc1);
-            }
-        }
-        for (; j < d_ffn; ++j) {
-            const float c0 = __ldg(&coeff_base[j]);
-            const uint8_t* dn_j = dn_base0 + (size_t)j * (size_t)slab_bytes;
-            unsigned int loaded = 0U;
-            if (lane < 6) {
-                loaded = __ldg((const unsigned int*)(dn_j + q3_off) + lane);
-            } else if (lane == 6) {
-                loaded = __ldg((const unsigned int*)(dn_j + ms_off));
-            }
-            unsigned int u0 = __shfl_sync(0xffffffffU, loaded, 0);
-            unsigned int u1 = __shfl_sync(0xffffffffU, loaded, 1);
-            unsigned int u2 = __shfl_sync(0xffffffffU, loaded, 2);
-            unsigned int u3 = __shfl_sync(0xffffffffU, loaded, 3);
-            unsigned int u4 = __shfl_sync(0xffffffffU, loaded, 4);
-            unsigned int u5 = __shfl_sync(0xffffffffU, loaded, 5);
-            unsigned int mn_sc = __shfl_sync(0xffffffffU, loaded, 6);
-            float mn = bf16_to_f32((bf16_t)(mn_sc & 0xFFFFU));
-            float sc = bf16_to_f32((bf16_t)(mn_sc >> 16));
-            float w0 = (float)extract_q3_lane(u0, u1, u2, lane) * sc + mn;
-            float w1 = (float)extract_q3_lane(u3, u4, u5, lane) * sc + mn;
-            acc0 = fmaf(w0, c0, acc0);
-            acc1 = fmaf(w1, c0, acc1);
-        }
-        const int pair0 = active_pair_ids[u * MAX_M];
-        float* dst = partial_f32 + (size_t)pair0 * (size_t)d_model + (g << 6);
-        dst[lane] = acc0;
-        dst[32 + lane] = acc1;
-        return;
-    }
 
     float acc0[MAX_M];
     float acc1[MAX_M];
@@ -1445,8 +1461,8 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
         acc1[m] = 0.0f;
     }
 
-    int j = 0;
-    for (; j + 3 < d_ffn; j += 4) {
+    int j = j_start;
+    for (; j + 3 < j_end; j += 4) {
         unsigned int loaded = 0U;
         if (lane < 28) {
             const uint8_t* dn_j = dn_base0 + (size_t)(j + sub_n) * (size_t)slab_bytes;
@@ -1475,7 +1491,7 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
             }
         }
     }
-    for (; j < d_ffn; ++j) {
+    for (; j < j_end; ++j) {
         const uint8_t* dn_j = dn_base0 + (size_t)j * (size_t)slab_bytes;
         unsigned int loaded = 0U;
         if (lane < 6) {
@@ -1502,10 +1518,23 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
     }
 
     for (int m = 0; m < m_cnt; ++m) {
+        s_red[warp][m][lane] = acc0[m];
+        s_red[warp][m][32 + lane] = acc1[m];
+    }
+    __syncthreads();
+
+    for (int m = warp; m < m_cnt; m += Q3_DN_SPLIT_WARPS) {
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < Q3_DN_SPLIT_WARPS; ++w) {
+            s0 += s_red[w][m][lane];
+            s1 += s_red[w][m][32 + lane];
+        }
         const int pair_id = active_pair_ids[u * MAX_M + m];
         float* dst = partial_f32 + (size_t)pair_id * (size_t)d_model + (g << 6);
-        dst[lane] = acc0[m];
-        dst[32 + lane] = acc1[m];
+        dst[lane] = s0;
+        dst[32 + lane] = s1;
     }
 }
 
@@ -2001,6 +2030,7 @@ def get_or_compile_moe_tlb_kernels(device: torch.device) -> Dict[str, Any]:
         kd = _cuda_load_module(cubin_buf.raw, names)
         kd["moe_uint4_gate_up_act_kernel"].set_shared_memory_config(65536)
         kd["moe_uint4_down_accum_kernel"].set_shared_memory_config(65536)
+        kd["moe_q3_l1_gate_up_act_kernel"].set_shared_memory_config(65536)
         kd["libcuda"] = libcuda
 
     _MOE_KERNELS_BY_DEVICE[dev_idx] = kd
@@ -2713,14 +2743,14 @@ class MoETLBLayerLauncher:
                 self._kd["moe_pack_routes_wina_kernel"].func,
                 1, 1, 1, 256, 1, 1, 0, stream_h, self._args_pack_wina, None,
             )
-            # L1 VRAM hits (`slot >= 0`) run zero-atomic deduplicated UINT3 kernels (~6x faster!)
+            # L1 VRAM hits (`slot >= 0`) run SMEM-cached + 8-warp Split-K zero-atomic UINT3 kernels
             rl1_g = libcuda.cuLaunchKernel(
                 self._kd["moe_q3_l1_gate_up_act_kernel"].func,
-                self._grid_gu_x, max_u, 1, 128, 1, 1, 0, stream_h, self._args_l1_q3_gu, None,
+                (self.wina_layout.d_ffn + 7) // 8, max_u, 1, 256, 1, 1, smem_bytes, stream_h, self._args_l1_q3_gu, None,
             )
             rl1_u = libcuda.cuLaunchKernel(
                 self._kd["moe_q3_l1_down_gather_kernel"].func,
-                (self.wina_layout.n_groups_d + 1) // 2, max_u, 1, 64, 1, 1, 0, stream_h, self._args_l1_q3_dn, None,
+                self.wina_layout.n_groups_d, max_u, 1, 256, 1, 1, 0, stream_h, self._args_l1_q3_dn, None,
             )
             rw0 = rw1 = rw2 = 0
             if l2_wina_dev_ptr != 0:
