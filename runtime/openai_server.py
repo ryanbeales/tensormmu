@@ -1362,10 +1362,10 @@ class TensorMMUEngine:
                 mtp_mapped_conf = (
                     max(0.0, min(0.99, float(mtp_min_conf)))
                     if mtp_min_conf is not None
-                    else max(0.0, min(0.99, float(os.environ.get("TMMU_MTP_MIN_CONF", "0.35").strip() or "0.35")))
+                    else max(0.0, min(0.99, float(os.environ.get("TMMU_MTP_MIN_CONF", "0.55").strip() or "0.55")))
                 )
             except ValueError:
-                mtp_mapped_conf = 0.35
+                mtp_mapped_conf = 0.55
             mtp_warm_miss_thresh = max(12.0, 0.45 * float(len(self.paged_layers)))
 
             if first_tok in eos_ids:
