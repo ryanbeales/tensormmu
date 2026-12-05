@@ -1015,6 +1015,8 @@ class TensorMMUEngine:
         shared_prefix_len: Optional[int] = None,
         admit_prefix_cache: bool = True,
         freeze_l1_promotion: bool = False,
+        mtp_draft_k: Optional[int] = None,
+        mtp_min_conf: Optional[float] = None,
         on_step_tokens: Optional[Callable[[List[int]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[SpeculativeDecodeStats, str]:
@@ -1349,9 +1351,21 @@ class TensorMMUEngine:
             prev_demand_misses = 0
             l3_misses_per_tok_ema = 32.0
             try:
-                mtp_warm_k = max(1, min(6, int(os.environ.get("TMMU_MTP_WARM_K", "4").strip() or "4")))
+                mtp_warm_k = (
+                    max(0, min(6, int(mtp_draft_k)))
+                    if mtp_draft_k is not None
+                    else max(1, min(6, int(os.environ.get("TMMU_MTP_WARM_K", "2").strip() or "2")))
+                )
             except ValueError:
-                mtp_warm_k = 4
+                mtp_warm_k = 2
+            try:
+                mtp_mapped_conf = (
+                    max(0.0, min(0.99, float(mtp_min_conf)))
+                    if mtp_min_conf is not None
+                    else max(0.0, min(0.99, float(os.environ.get("TMMU_MTP_MIN_CONF", "0.35").strip() or "0.35")))
+                )
+            except ValueError:
+                mtp_mapped_conf = 0.35
             mtp_warm_miss_thresh = max(12.0, 0.45 * float(len(self.paged_layers)))
 
             if first_tok in eos_ids:
@@ -1473,14 +1487,14 @@ class TensorMMUEngine:
                                 and all(getattr(m.tlb_cache, "all_experts_mapped", False) for m in self.paged_layers.values())
                             )
                             if all_mapped_now:
-                                k_mtp = min(max(4, mtp_warm_k), k_budget)
-                                min_c = 0.25
+                                k_mtp = min(mtp_warm_k, k_budget)
+                                min_c = mtp_mapped_conf
                             elif mtp_warm_k > 1 and forward_steps >= 2 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
                                 k_mtp = min(mtp_warm_k, k_budget)
-                                min_c = 0.45
+                                min_c = max(0.45, mtp_mapped_conf)
                             else:
-                                k_mtp = min(2, k_budget)
-                                min_c = 0.50
+                                k_mtp = min(2, mtp_warm_k, k_budget)
+                                min_c = max(0.50, mtp_mapped_conf)
                             draft_toks, _ = self.native_mtp.draft_k_tokens(
                                 last_tok_id=last_tok,
                                 last_hidden=h_verified,
@@ -1506,14 +1520,14 @@ class TensorMMUEngine:
                                 and all(getattr(m.tlb_cache, "all_experts_mapped", False) for m in self.paged_layers.values())
                             )
                             if all_mapped_now:
-                                k_mtp = min(max(4, mtp_warm_k), k_budget)
-                                min_c = 0.25
+                                k_mtp = min(mtp_warm_k, k_budget)
+                                min_c = mtp_mapped_conf
                             elif mtp_warm_k > 1 and forward_steps >= 2 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
                                 k_mtp = min(mtp_warm_k, k_budget)
-                                min_c = 0.45
+                                min_c = max(0.45, mtp_mapped_conf)
                             else:
-                                k_mtp = min(2, k_budget)
-                                min_c = 0.50
+                                k_mtp = min(2, mtp_warm_k, k_budget)
+                                min_c = max(0.50, mtp_mapped_conf)
                             cand_mtp, _ = self.native_mtp.draft_k_tokens(
                                 last_tok_id=last_tok,
                                 last_hidden=h_verified,
@@ -2343,6 +2357,8 @@ def create_openai_web_app(
         allowed_tool_names = extract_allowed_tool_names(raw_tools, tool_choice=tool_choice)
         enable_thinking, thinking_budget = _resolve_thinking_options(body, engine.default_thinking_budget)
         include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
+        req_mtp_k = int(body["mtp_draft_k"]) if body.get("mtp_draft_k") is not None else None
+        req_mtp_conf = float(body["mtp_min_conf"]) if body.get("mtp_min_conf") is not None else None
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -2375,6 +2391,8 @@ def create_openai_web_app(
                         tools_active=tools_active,
                         admit_prefix_cache=not is_oneshot_aux,
                         freeze_l1_promotion=is_oneshot_aux,
+                        mtp_draft_k=req_mtp_k,
+                        mtp_min_conf=req_mtp_conf,
                     ),
                 )
 
@@ -2490,6 +2508,8 @@ def create_openai_web_app(
                         tools_active=tools_active,
                         admit_prefix_cache=not is_oneshot_aux,
                         freeze_l1_promotion=is_oneshot_aux,
+                        mtp_draft_k=req_mtp_k,
+                        mtp_min_conf=req_mtp_conf,
                         on_step_tokens=_push_cb,
                         cancel_event=cancel_ev,
                     )
@@ -2670,6 +2690,8 @@ def create_openai_web_app(
         tool_choice = body.get("tool_choice")
         allowed_tool_names = extract_allowed_tool_names(raw_tools, tool_choice=tool_choice)
         enable_thinking, thinking_budget = _resolve_thinking_options(body, engine.default_thinking_budget)
+        req_mtp_k = int(body["mtp_draft_k"]) if body.get("mtp_draft_k") is not None else None
+        req_mtp_conf = float(body["mtp_min_conf"]) if body.get("mtp_min_conf") is not None else None
 
         canon_msgs = anthropic_messages_to_openai(body.get("system"), anth_msgs)
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
@@ -2700,6 +2722,8 @@ def create_openai_web_app(
                         tools_active=tools_active,
                         admit_prefix_cache=not is_oneshot_aux,
                         freeze_l1_promotion=is_oneshot_aux,
+                        mtp_draft_k=req_mtp_k,
+                        mtp_min_conf=req_mtp_conf,
                     ),
                 )
 
@@ -2824,6 +2848,8 @@ def create_openai_web_app(
                         tools_active=tools_active,
                         admit_prefix_cache=not is_oneshot_aux,
                         freeze_l1_promotion=is_oneshot_aux,
+                        mtp_draft_k=req_mtp_k,
+                        mtp_min_conf=req_mtp_conf,
                         on_step_tokens=_push_cb,
                         cancel_event=cancel_ev,
                     )
