@@ -153,16 +153,44 @@ TMMU_L1_BITS="3" TMMU_TLB_SLOTS="256" TMMU_CPU_EMBED="0" \
   tmmu serve --model Qwen/Qwen4-35B-A3B --port 8000
 ```
 
-### 8 GB – 16 GB GPUs (RTX 5060 / 4060 Ti / 5060 Ti / 4070 + `24–32 GB` System RAM)
+### 16 GB GPUs (RTX 5060 Ti 16 GB / RTX 4060 Ti 16 GB + `16–32 GB` System RAM)
 
-TensorMMU's `hardware_safety.py` auto-sizes `tlb_slots` from free VRAM at boot, or you can set it explicitly:
+> **Important:** Always set `TMMU_TLB_SLOTS` explicitly on 16 GB cards (`184` on headless Linux, or `168` on Windows/WSL2 where the desktop compositor reserves `~1 GiB` VRAM). Leaving `TMMU_TLB_SLOTS` unset defaults to a conservative `96` slots (`~9.9 GiB` VRAM), leaving speed on the table.
 
 ```bash
-# 16 GB GPU (~14.1 GiB VRAM + 3.7 GiB L2 DDR5 RAM):
-TMMU_L1_BITS="3" TMMU_TLB_SLOTS="184" TMMU_CPU_EMBED="1" TMMU_L2_WINA_BITS="3" \
+# Docker (use TMMU_TLB_SLOTS="184" on native Linux, or "168" on Windows/WSL2):
+docker run --gpus all --shm-size=8g -p 8000:8000 \
+  -v "$(pwd)/checkpoints:/models/cartridges" \
+  -v "$(pwd)/hf_cache:/models/hf_cache" \
+  -e TMMU_MODEL="Qwen/Qwen4-35B-A3B" \
+  -e TMMU_L1_BITS="3" \
+  -e TMMU_TLB_SLOTS="184" \
+  -e TMMU_CPU_EMBED="1" \
+  -e TMMU_L2_WINA_BITS="3" \
+  -e TMMU_L2_WINA_RATIO="0.50" \
+  -e TMMU_MTP_WARM_K="2" \
+  -e TMMU_MTP_MIN_CONF="0.55" \
+  ghcr.io/ryanbeales/tensormmu:latest
+
+# Or Python CLI directly:
+TMMU_L1_BITS="3" TMMU_TLB_SLOTS="184" TMMU_CPU_EMBED="1" \
+TMMU_L2_WINA_BITS="3" TMMU_L2_WINA_RATIO="0.50" \
+TMMU_MTP_WARM_K="2" TMMU_MTP_MIN_CONF="0.55" \
+  tmmu serve --model Qwen/Qwen4-35B-A3B --port 8000
+```
+
+### 8 GB – 12 GB GPUs (RTX 5060 8 GB / RTX 4070 / RTX 5070 + `24–32 GB` System RAM)
+
+```bash
+# 12 GB GPU (~10.4 GiB VRAM + 7.6 GiB L2 DDR5 RAM; use "92" on Windows/WSL2):
+TMMU_L1_BITS="3" TMMU_TLB_SLOTS="104" TMMU_CPU_EMBED="1" \
+TMMU_L2_WINA_BITS="3" TMMU_L2_WINA_RATIO="0.50" \
+TMMU_MTP_WARM_K="2" TMMU_MTP_MIN_CONF="0.55" \
   tmmu serve --model Qwen/Qwen4-35B-A3B --port 8000
 
-# 8 GB GPU (~6.5 GiB VRAM + 11.5 GiB L2 DDR5 RAM):
-TMMU_L1_BITS="3" TMMU_TLB_SLOTS="28" TMMU_CPU_EMBED="1" TMMU_L2_WINA_BITS="3" \
+# 8 GB GPU (~6.5 GiB VRAM + 11.5 GiB L2 DDR5 RAM; use "20" on Windows/WSL2):
+TMMU_L1_BITS="3" TMMU_TLB_SLOTS="28" TMMU_CPU_EMBED="1" \
+TMMU_L2_WINA_BITS="3" TMMU_L2_WINA_RATIO="0.50" \
+TMMU_MTP_WARM_K="2" TMMU_MTP_MIN_CONF="0.55" \
   tmmu serve --model Qwen/Qwen4-35B-A3B --port 8000
 ```
