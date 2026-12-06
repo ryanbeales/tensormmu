@@ -356,33 +356,13 @@ def get_or_compile_qwen4_hc_kernels(device: torch.device) -> Dict[str, Any]:
     if dev_idx in _HC_KERNELS_BY_DEVICE:
         return _HC_KERNELS_BY_DEVICE[dev_idx]
 
-    from torch.cuda._utils import _cuda_load_module, _get_gpu_rtc_library, _get_gpu_runtime_library
+    from torch.cuda._utils import _cuda_load_module
+    from runtime.nvrtc_utils import compile_nvrtc_binary
 
     with torch.cuda.device(dev_idx):
-        libnvrtc = _get_gpu_rtc_library()
-        libcuda = _get_gpu_runtime_library()
-        props = torch.cuda.get_device_properties(dev_idx)
-        arch = f"--gpu-architecture=sm_{props.major}{props.minor}".encode("utf-8")
-        opts = [arch, b"--use_fast_math", b"-default-device"]
-        opts_arr = (ctypes.c_char_p * len(opts))(*opts)
-
-        src = QWEN4_HC_CUDA_SOURCE.encode("utf-8")
-        prog = ctypes.c_void_p()
-        libnvrtc.nvrtcCreateProgram(ctypes.byref(prog), src, b"qwen4_hc.cu", 0, None, None)
-        res = libnvrtc.nvrtcCompileProgram(prog, len(opts), opts_arr)
-        if res != 0:
-            log_sz = ctypes.c_size_t()
-            libnvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
-            log_buf = ctypes.create_string_buffer(log_sz.value)
-            libnvrtc.nvrtcGetProgramLog(prog, log_buf)
-            libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
-            raise RuntimeError(f"Qwen4 HC NVRTC failed:\n{log_buf.value.decode('utf-8', errors='replace')}")
-
-        cubin_sz = ctypes.c_size_t()
-        libnvrtc.nvrtcGetCUBINSize(prog, ctypes.byref(cubin_sz))
-        cubin_buf = ctypes.create_string_buffer(cubin_sz.value)
-        libnvrtc.nvrtcGetCUBIN(prog, cubin_buf)
-        libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+        mod_bin, libcuda = compile_nvrtc_binary(
+            dev_idx, QWEN4_HC_CUDA_SOURCE, b"qwen4_hc.cu", use_fast_math=True
+        )
 
         names = [
             "qwen4_hc_group_rmsnorm_kernel",
@@ -390,7 +370,7 @@ def get_or_compile_qwen4_hc_kernels(device: torch.device) -> Dict[str, Any]:
             "qwen4_hc_up_mix_kernel",
             "qwen4_hc_residual_inject_kernel",
         ]
-        kd = _cuda_load_module(cubin_buf.raw, names)
+        kd = _cuda_load_module(mod_bin, names)
         kd["libcuda"] = libcuda
         # Static per-device 264 KB scratch buffers (100% CUDA-Graph-safe)
         kd["xn_buf"] = torch.empty((MAX_FUSED_DECODE_TOKENS, 16384), dtype=torch.bfloat16, device=f"cuda:{dev_idx}")

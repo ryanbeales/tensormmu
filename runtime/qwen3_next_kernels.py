@@ -785,36 +785,16 @@ def _get_gdn_kernel(device: torch.device) -> Dict[str, Any]:
     if dev_idx in _COMPILED_GDN_MODULE:
         return _COMPILED_GDN_MODULE[dev_idx]
 
-    from torch.cuda._utils import _cuda_load_module, _get_gpu_rtc_library, _get_gpu_runtime_library
+    from torch.cuda._utils import _cuda_load_module
+    from runtime.nvrtc_utils import compile_nvrtc_binary
 
     with torch.cuda.device(dev_idx):
-        libnvrtc = _get_gpu_rtc_library()
-        libcuda = _get_gpu_runtime_library()
-        props = torch.cuda.get_device_properties(dev_idx)
-        arch = f"--gpu-architecture=sm_{props.major}{props.minor}".encode("utf-8")
-        opts = [arch, b"-default-device"]
-        opts_arr = (ctypes.c_char_p * len(opts))(*opts)
-
-        src = _QWEN3_NEXT_CUDA_SRC.encode("utf-8")
-        prog = ctypes.c_void_p()
-        libnvrtc.nvrtcCreateProgram(ctypes.byref(prog), src, b"qwen3_next_core.cu", 0, None, None)
-        res = libnvrtc.nvrtcCompileProgram(prog, len(opts), opts_arr)
-        if res != 0:
-            log_sz = ctypes.c_size_t()
-            libnvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
-            log_buf = ctypes.create_string_buffer(log_sz.value)
-            libnvrtc.nvrtcGetProgramLog(prog, log_buf)
-            libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
-            raise RuntimeError(f"Qwen3Next Core NVRTC failed:\n{log_buf.value.decode('utf-8', errors='replace')}")
-
-        cubin_sz = ctypes.c_size_t()
-        libnvrtc.nvrtcGetCUBINSize(prog, ctypes.byref(cubin_sz))
-        cubin_buf = ctypes.create_string_buffer(cubin_sz.value)
-        libnvrtc.nvrtcGetCUBIN(prog, cubin_buf)
-        libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+        mod_bin, libcuda = compile_nvrtc_binary(
+            dev_idx, _QWEN3_NEXT_CUDA_SRC, b"qwen3_next_core.cu", use_fast_math=False
+        )
 
         kd = _cuda_load_module(
-            cubin_buf.raw,
+            mod_bin,
             [
                 "qwen3_next_gated_delta_rule_kernel",
                 "qwen3_next_gdn_prep_conv_kernel",
