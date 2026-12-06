@@ -337,14 +337,17 @@ def assess_cartridge_fit(
 
         # Reserve KV + graph pool + long-prompt prefill activation headroom
         is_wsl2 = os.name != "nt" and os.path.exists("/dev/dxg")
-        if kv_per_1k_mb <= 40.0:
+        if kv_per_1k_mb <= 15.0:
+            # Ultra-compact hybrid KV (e.g. Qwen4-35B-A3B @ 10.2 MiB/1K = 325 MiB for 32K)
+            kv_headroom_gb = max(1.8, (kv_per_1k_mb * 16.0) / 1024.0 + 1.4)
+        elif kv_per_1k_mb <= 40.0:
             kv_headroom_gb = max(2.4, (kv_per_1k_mb * 16.0) / 1024.0 + 1.6)
         else:
             kv_headroom_gb = max(3.0, min(12.0, hw.free_vram_gb * 0.14), (kv_per_1k_mb * 12.0) / 1024.0)
         if is_wsl2:
             # Windows WDDM + WSL2 `/dev/dxg` silently spills VRAM to System RAM over PCIe near capacity;
-            # keep an extra 2.0 GiB buffer for Windows Desktop + CUDA graphs to prevent paging stalls.
-            kv_headroom_gb += 2.0
+            # keep an extra buffer for Windows Desktop + CUDA graphs to prevent paging stalls.
+            kv_headroom_gb += 1.6 if kv_per_1k_mb <= 15.0 else 2.0
         kv_32k_headroom_gb = max(kv_headroom_gb, (kv_per_1k_mb * 32.0) / 1024.0 + 1.5)
         usable_for_slots_gb = max(0.0, hw.free_vram_gb - core_vram_gb - kv_headroom_gb)
         max_safe_slots = int(usable_for_slots_gb // max(1e-6, gb_per_slot)) if gb_per_slot > 0 else num_experts

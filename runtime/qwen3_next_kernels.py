@@ -75,7 +75,8 @@ extern "C" __global__ void qwen3_next_gated_delta_rule_kernel(
     int has_init_state,
     int use_qk_l2norm,
     float inv_sqrt_k,
-    float norm_eps
+    float norm_eps,
+    int gate_act_kind
 ) {
     const int bh = blockIdx.x;
     if (bh >= B * H) return;
@@ -216,7 +217,8 @@ extern "C" __global__ void qwen3_next_gated_delta_rule_kernel(
                 float normed_bf = bf16_to_f32(f32_to_bf16(raw_out_f * s_inv_v));
                 float w_bf = bf16_to_f32(f32_to_bf16(nw_val * normed_bf));
                 float z_f = bf16_to_f32(z_bf16[v_base + tid]);
-                out_bf16[v_base + tid] = f32_to_bf16(w_bf * silu_f32(z_f));
+                float g_act = (gate_act_kind == 1) ? (1.0f / (1.0f + expf(-z_f))) : silu_f32(z_f);
+                out_bf16[v_base + tid] = f32_to_bf16(w_bf * g_act);
             }
         } else {
             if (tid < V) {
@@ -1052,6 +1054,7 @@ def qwen3_next_gated_delta_rule_cuda(
     norm_weight: Optional[torch.Tensor] = None,
     norm_eps: float = 1e-6,
     inplace_initial_state: bool = False,
+    gate_act_kind: int = 0,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Executes `Qwen3NextGatedDeltaNet` recurrence on CUDA in FP32 registers (`K <= 128, V <= 256`).
 
@@ -1124,8 +1127,9 @@ def qwen3_next_gated_delta_rule_cuda(
     c_l2 = ctypes.c_int(1 if use_qk_l2norm_in_kernel else 0)
     c_scale = ctypes.c_float(float(K) ** -0.5)
     c_neps = ctypes.c_float(float(norm_eps))
+    c_gact = ctypes.c_int(int(gate_act_kind))
 
-    args = (ctypes.c_void_p * 21)(
+    args = (ctypes.c_void_p * 22)(
         ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_k), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_v), ctypes.c_void_p),
@@ -1147,6 +1151,7 @@ def qwen3_next_gated_delta_rule_cuda(
         ctypes.cast(ctypes.byref(c_l2), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_scale), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_neps), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_gact), ctypes.c_void_p),
     )
 
     threads = ((max(K, V) + 31) // 32) * 32
@@ -1541,7 +1546,10 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
     )
     import torch.nn.functional as F
 
+    from runtime.qwen4_hc_kernels import install_qwen4_fast_hyper_connections
+
     install_fast_moe_core_kernels(model)
+    install_qwen4_fast_hyper_connections(model)
     patched = 0
 
     def _fast_gdn_forward(
@@ -1841,7 +1849,10 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
     """
     import torch.nn.functional as F
 
+    from runtime.qwen4_hc_kernels import install_qwen4_fast_hyper_connections
+
     install_fast_moe_core_kernels(model)
+    install_qwen4_fast_hyper_connections(model)
     patched = 0
 
     def _fast_qwen4_gdn_forward(
@@ -1926,6 +1937,7 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
                 step_rec_buf = existing_rb[:seq_len]
                 cache_layer._nvm_step_recurrent_len = seq_len
 
+            g_act_kind = 1 if getattr(self.norm, "activation", "silu") == "sigmoid" else 0
             core_attn_out, last_recurrent_state = qwen3_next_gated_delta_rule_cuda(
                 query=query,
                 key=key,
@@ -1936,9 +1948,11 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
                 output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
                 step_states_out=step_rec_buf,
-                z_gate=None,
-                norm_weight=None,
+                z_gate=z,
+                norm_weight=self.norm.weight,
+                norm_eps=float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6))),
                 inplace_initial_state=True,
+                gate_act_kind=g_act_kind,
             )
             if (
                 cache is not None
@@ -1946,6 +1960,8 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
                 and last_recurrent_state is not recurrent_state
             ):
                 cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
+            core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
+            return self.out_proj(core_attn_out)
         else:
             import importlib
 

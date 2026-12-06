@@ -1414,7 +1414,9 @@ class CUDAGraphDecodeRunner:
                 )
                 attn_raw = attn_raw.reshape(*in_shape, -1)
                 attn_out = sa.o_proj(attn_raw * torch.sigmoid(gate))
-            return hyper_in + (attn_out.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+            from runtime.qwen4_hc_kernels import qwen4_hc_residual_inject_cuda
+
+            return qwen4_hc_residual_inject_cuda(hyper_in, attn_out, inj_w)
 
         residual = hidden_states
         normed = lyr.input_layernorm(hidden_states)
@@ -1515,7 +1517,9 @@ class CUDAGraphDecodeRunner:
                     mlp_out = (exp_out + sh_out).view(bsz, seq_len, h_dim)
             else:
                 mlp_out = moe_blk(x_moe)
-            return hyper_in + (mlp_out.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+            from runtime.qwen4_hc_kernels import qwen4_hc_residual_inject_cuda
+
+            return qwen4_hc_residual_inject_cuda(hyper_in, mlp_out, inj_w)
 
         if self.arch_kind == "qwen3_next":
             residual = hidden_states
@@ -1838,9 +1842,11 @@ class CUDAGraphDecodeRunner:
                         moe_m, moe_in_buf, plan.topk_idx_bufs[r_idx], plan.topk_w_bufs[r_idx]
                     )
                     if self.arch_kind == "qwen4_exp":
+                        from runtime.qwen4_hc_kernels import qwen4_hc_residual_inject_cuda
+
                         assert inj_w_buf is not None
                         mlp_out = (exp_out + shared_out_buf).view(1, M, self.hidden_size)
-                        h = h_res_buf + (mlp_out.unsqueeze(-2) * inj_w_buf.unsqueeze(-1)).flatten(-2)
+                        h = qwen4_hc_residual_inject_cuda(h_res_buf, mlp_out, inj_w_buf)
                     elif self.arch_kind == "qwen3_next":
                         h = h_res_buf + (exp_out + shared_out_buf).view(1, M, self.hidden_size)
                     else:

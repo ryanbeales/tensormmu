@@ -344,7 +344,9 @@ class NativeMTPModule(nn.Module):
         attn_out = sa.o_proj(attn_out)
 
         if self.is_qwen4_exp:
-            hidden = hyper_in_attn + (attn_out.unsqueeze(-2) * inj_w_attn.unsqueeze(-1)).flatten(-2)
+            from runtime.qwen4_hc_kernels import qwen4_hc_residual_inject_cuda
+
+            hidden = qwen4_hc_residual_inject_cuda(hyper_in_attn, attn_out, inj_w_attn)
             mlp_in, hyper_in_mlp, inj_w_mlp = lyr.mlp_hyper_connection(hidden)
             moe_blk = lyr.mlp
             if (
@@ -380,7 +382,7 @@ class NativeMTPModule(nn.Module):
                 mlp_out = moe_blk(mlp_in)
                 if isinstance(mlp_out, tuple):
                     mlp_out = mlp_out[0]
-            return hyper_in_mlp + (mlp_out.unsqueeze(-2) * inj_w_mlp.unsqueeze(-1)).flatten(-2)
+            return qwen4_hc_residual_inject_cuda(hyper_in_mlp, mlp_out, inj_w_mlp)
 
         assert residual is not None
         hidden = residual + attn_out
@@ -877,6 +879,10 @@ class NativeMTPModule(nn.Module):
                     rel_m = k_m[len("hyper_connection_mixer.") :]
                     _set_tensor_by_qualname(hc_mixer, rel_m, t_m.to(device=dev, dtype=dtype).contiguous())
             hc_mixer.eval()
+            from runtime.qwen4_hc_kernels import install_qwen4_fast_hyper_connections
+
+            install_qwen4_fast_hyper_connections(mtp_layer)
+            install_qwen4_fast_hyper_connections(hc_mixer)
 
         mod = cls(
             d_model=int(meta["d_model"]),
