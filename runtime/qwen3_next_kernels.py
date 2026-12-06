@@ -173,25 +173,50 @@ extern "C" __global__ void qwen3_next_gated_delta_rule_kernel(
             const float v_t = bf16_to_f32(v_bf16[v_base + tid]);
 
             float kv_mem = 0.0f;
-            for (int d = 0; d < K; ++d) {
-                float sd = s_col[d] * exp_g;
-                s_col[d] = sd;
-                kv_mem += sd * sk[d];
+            if (K == 128) {
+                #pragma unroll
+                for (int d = 0; d < 128; ++d) {
+                    float sd = s_col[d] * exp_g;
+                    s_col[d] = sd;
+                    kv_mem += sd * sk[d];
+                }
+            } else {
+                for (int d = 0; d < K; ++d) {
+                    float sd = s_col[d] * exp_g;
+                    s_col[d] = sd;
+                    kv_mem += sd * sk[d];
+                }
             }
             const float delta = (v_t - kv_mem) * beta_t;
             float out_acc = 0.0f;
-            for (int d = 0; d < K; ++d) {
-                float sd = s_col[d] + sk[d] * delta;
-                s_col[d] = sd;
-                out_acc += sd * sq[d];
+            if (K == 128) {
+                #pragma unroll
+                for (int d = 0; d < 128; ++d) {
+                    float sd = s_col[d] + sk[d] * delta;
+                    s_col[d] = sd;
+                    out_acc += sd * sq[d];
+                }
+            } else {
+                for (int d = 0; d < K; ++d) {
+                    float sd = s_col[d] + sk[d] * delta;
+                    s_col[d] = sd;
+                    out_acc += sd * sq[d];
+                }
             }
             raw_out_bf = f32_to_bf16(out_acc);
             raw_out_f = bf16_to_f32(raw_out_bf);
 
             if (step_states_f32 != nullptr) {
                 const long long step_base = ((long long)t * (B * H) + bh) * (long long)(K * V);
-                for (int d = 0; d < K; ++d) {
-                    step_states_f32[step_base + (long long)d * V + tid] = s_col[d];
+                if (K == 128) {
+                    #pragma unroll
+                    for (int d = 0; d < 128; ++d) {
+                        step_states_f32[step_base + (long long)d * V + tid] = s_col[d];
+                    }
+                } else {
+                    for (int d = 0; d < K; ++d) {
+                        step_states_f32[step_base + (long long)d * V + tid] = s_col[d];
+                    }
                 }
             }
         }
@@ -229,8 +254,138 @@ extern "C" __global__ void qwen3_next_gated_delta_rule_kernel(
     }
 
     if (final_state_f32 != nullptr && tid < V) {
-        for (int d = 0; d < K; ++d) {
-            final_state_f32[state_bh_base + (long long)d * V + tid] = s_col[d];
+        if (K == 128) {
+            #pragma unroll
+            for (int d = 0; d < 128; ++d) {
+                final_state_f32[state_bh_base + (long long)d * V + tid] = s_col[d];
+            }
+        } else {
+            for (int d = 0; d < K; ++d) {
+                final_state_f32[state_bh_base + (long long)d * V + tid] = s_col[d];
+            }
+        }
+    }
+}
+
+// 1-Warp-Per-CTA Split-V Prefill Kernel (`grid = (B * H, V / 32)`, Block: 32 threads, K == 128).
+// Saturates all 128 SMs (32 heads x 4 V-tiles = 128 CTAs) with ZERO `__syncthreads()` barriers and ZERO local-mem spill!
+extern "C" __global__ void qwen3_next_gdn_splitv_prefill_kernel(
+    const bf16_t* __restrict__ q_bf16,      // [B, S, H_k, 128]
+    const bf16_t* __restrict__ k_bf16,      // [B, S, H_k, 128]
+    const bf16_t* __restrict__ v_bf16,      // [B, S, H, V]
+    const float* __restrict__ g_f32,        // [B, S, H]
+    const bf16_t* __restrict__ beta_bf16,   // [B, S, H]
+    const float* init_state_f32,            // [B, H, 128, V] or nullptr
+    bf16_t* __restrict__ raw_out_bf16,      // [B, S, H, V]
+    float* final_state_f32,                 // [B, H, 128, V] or nullptr
+    int B,
+    int S,
+    int H,
+    int H_k,
+    int V,
+    int has_init_state,
+    int use_qk_l2norm,
+    float inv_sqrt_k
+) {
+    const int bh = blockIdx.x;
+    const int v_blk = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int v_col = (v_blk << 5) + lane;
+    if (bh >= B * H || v_col >= V) return;
+
+    const int b = bh / H;
+    const int h = bh % H;
+    const int n_rep = (H_k > 0) ? (H / H_k) : 1;
+    const int kh = (n_rep > 1) ? (h / n_rep) : h;
+
+    __shared__ float sq[128];
+    __shared__ float sk[128];
+
+    float s_col[128];
+    const long long state_bh_base = (long long)bh * 128LL * (long long)V;
+    if (has_init_state && init_state_f32 != nullptr) {
+        #pragma unroll
+        for (int d = 0; d < 128; ++d) {
+            s_col[d] = init_state_f32[state_bh_base + (long long)d * V + v_col];
+        }
+    } else {
+        #pragma unroll
+        for (int d = 0; d < 128; ++d) {
+            s_col[d] = 0.0f;
+        }
+    }
+
+    const int base4 = lane << 2;
+    for (int t = 0; t < S; ++t) {
+        const long long bth = ((long long)b * S + t) * H + h;
+        const long long qk_base = (((long long)b * S + t) * H_k + kh) * 128LL;
+        const long long v_base = bth * (long long)V;
+
+        uint2 q_u2 = reinterpret_cast<const uint2*>(q_bf16 + qk_base)[lane];
+        uint2 k_u2 = reinterpret_cast<const uint2*>(k_bf16 + qk_base)[lane];
+        const bf16_t* qb = reinterpret_cast<const bf16_t*>(&q_u2);
+        const bf16_t* kb = reinterpret_cast<const bf16_t*>(&k_u2);
+
+        float qf0 = bf16_to_f32(qb[0]);
+        float qf1 = bf16_to_f32(qb[1]);
+        float qf2 = bf16_to_f32(qb[2]);
+        float qf3 = bf16_to_f32(qb[3]);
+        float kf0 = bf16_to_f32(kb[0]);
+        float kf1 = bf16_to_f32(kb[1]);
+        float kf2 = bf16_to_f32(kb[2]);
+        float kf3 = bf16_to_f32(kb[3]);
+
+        float inv_q = inv_sqrt_k;
+        float inv_k = 1.0f;
+        if (use_qk_l2norm) {
+            float q2 = qf0 * qf0 + qf1 * qf1 + qf2 * qf2 + qf3 * qf3;
+            float k2 = kf0 * kf0 + kf1 * kf1 + kf2 * kf2 + kf3 * kf3;
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                q2 += __shfl_xor_sync(0xffffffffu, q2, mask);
+                k2 += __shfl_xor_sync(0xffffffffu, k2, mask);
+            }
+            inv_q = rsqrtf(q2 + 1e-6f) * inv_sqrt_k;
+            inv_k = rsqrtf(k2 + 1e-6f);
+        }
+
+        sq[base4 + 0] = qf0 * inv_q;
+        sq[base4 + 1] = qf1 * inv_q;
+        sq[base4 + 2] = qf2 * inv_q;
+        sq[base4 + 3] = qf3 * inv_q;
+        sk[base4 + 0] = kf0 * inv_k;
+        sk[base4 + 1] = kf1 * inv_k;
+        sk[base4 + 2] = kf2 * inv_k;
+        sk[base4 + 3] = kf3 * inv_k;
+        __syncwarp();
+
+        const float exp_g = expf(g_f32[bth]);
+        const float beta_t = bf16_to_f32(beta_bf16[bth]);
+        const float v_t = bf16_to_f32(v_bf16[v_base + v_col]);
+
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int d = 0; d < 128; ++d) {
+            float sd = s_col[d] * exp_g;
+            s_col[d] = sd;
+            kv_mem = fmaf(sd, sk[d], kv_mem);
+        }
+        const float delta = (v_t - kv_mem) * beta_t;
+        float out_acc = 0.0f;
+        #pragma unroll
+        for (int d = 0; d < 128; ++d) {
+            float sd = fmaf(sk[d], delta, s_col[d]);
+            s_col[d] = sd;
+            out_acc = fmaf(sd, sq[d], out_acc);
+        }
+        raw_out_bf16[v_base + v_col] = f32_to_bf16(out_acc);
+        __syncwarp();
+    }
+
+    if (final_state_f32 != nullptr) {
+        #pragma unroll
+        for (int d = 0; d < 128; ++d) {
+            final_state_f32[state_bh_base + (long long)d * V + v_col] = s_col[d];
         }
     }
 }
@@ -450,7 +605,8 @@ extern "C" __global__ void qwen3_next_rmsnorm_gated_kernel(
     bf16_t* __restrict__ out_bf16,
     int N_rows,
     int D,
-    float eps
+    float eps,
+    int gate_act_kind
 ) {
     const int row = blockIdx.x;
     if (row >= N_rows) return;
@@ -490,7 +646,8 @@ extern "C" __global__ void qwen3_next_rmsnorm_gated_kernel(
         float normed_bf = bf16_to_f32(f32_to_bf16(xv * inv));
         float w_bf = bf16_to_f32(f32_to_bf16(bf16_to_f32(w_bf16[d]) * normed_bf));
         float gf = bf16_to_f32(gate_bf16[base + d]);
-        out_bf16[base + d] = f32_to_bf16(w_bf * silu_f32(gf));
+        float g_act = (gate_act_kind == 1) ? (1.0f / (1.0f + expf(-gf))) : silu_f32(gf);
+        out_bf16[base + d] = f32_to_bf16(w_bf * g_act);
     }
 }
 
@@ -797,6 +954,7 @@ def _get_gdn_kernel(device: torch.device) -> Dict[str, Any]:
             mod_bin,
             [
                 "qwen3_next_gated_delta_rule_kernel",
+                "qwen3_next_gdn_splitv_prefill_kernel",
                 "qwen3_next_gdn_prep_conv_kernel",
                 "qwen3_next_gdn_prefill_prep_conv_kernel",
                 "nvm_rmsnorm_bf16_kernel",
@@ -906,6 +1064,7 @@ def qwen3_next_rmsnorm_gated_cuda(
     gate: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    gate_act_kind: int = 0,
 ) -> torch.Tensor:
     """Single-launch NVRTC `Qwen3NextRMSNormGated` matching exact BF16 intermediate rounding."""
     orig_shape = hidden_states.shape
@@ -929,8 +1088,9 @@ def qwen3_next_rmsnorm_gated_cuda(
     c_rows = ctypes.c_int(N_rows)
     c_D = ctypes.c_int(D)
     c_eps = ctypes.c_float(float(eps))
+    c_gact = ctypes.c_int(int(gate_act_kind))
 
-    args = (ctypes.c_void_p * 7)(
+    args = (ctypes.c_void_p * 8)(
         ctypes.cast(ctypes.byref(p_x), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_g), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_w), ctypes.c_void_p),
@@ -938,6 +1098,7 @@ def qwen3_next_rmsnorm_gated_cuda(
         ctypes.cast(ctypes.byref(c_rows), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_gact), ctypes.c_void_p),
     )
 
     threads = min(256, max(32, ((D + 31) // 32) * 32))
@@ -1108,6 +1269,44 @@ def qwen3_next_gated_delta_rule_cuda(
     c_scale = ctypes.c_float(float(K) ** -0.5)
     c_neps = ctypes.c_float(float(norm_eps))
     c_gact = ctypes.c_int(int(gate_act_kind))
+
+    # Multi-SM Split-V Prefill Fastpath (`S >= 16, K == 128, V % 32 == 0`): 128 CTAs x 1 warp (zero barriers, zero spill!)
+    if S >= 16 and K == 128 and (V % 32) == 0 and step_states_out is None:
+        args_sv = (ctypes.c_void_p * 16)(
+            ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_k), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_v), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_g), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_beta), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_init), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_out), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_fin), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_B), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_S), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_H), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hk), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_V), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_has_init), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_l2), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_scale), ctypes.c_void_p),
+        )
+        res_sv = libcuda.cuLaunchKernel(
+            kd["qwen3_next_gdn_splitv_prefill_kernel"].func,
+            B * H, V // 32, 1,
+            32, 1, 1,
+            0,
+            stream_h,
+            args_sv,
+            None,
+        )
+        if res_sv != 0:
+            raise RuntimeError(f"qwen3_next_gdn_splitv_prefill_kernel failed with CUDA error {res_sv}")
+        if z_bf is not None and nw_bf is not None:
+            out_bf = qwen3_next_rmsnorm_gated_cuda(
+                out_bf, z_bf, nw_bf, eps=float(norm_eps), gate_act_kind=int(gate_act_kind)
+            )
+        out = out_bf if orig_dtype == torch.bfloat16 else out_bf.to(orig_dtype)
+        return out, final_f32
 
     args = (ctypes.c_void_p * 22)(
         ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
@@ -1867,10 +2066,54 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
             is_rec_past = False
             cache_layer = None
 
-        mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
-        z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        fused_w = getattr(self, "_nvm_fused_in_proj_w", None)
+        if (
+            fused_w is None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and not torch.cuda.is_current_stream_capturing()
+            and isinstance(self.in_proj_qkv, nn.Linear)
+            and isinstance(self.in_proj_z, nn.Linear)
+            and isinstance(self.in_proj_b, nn.Linear)
+            and isinstance(self.in_proj_a, nn.Linear)
+            and self.in_proj_qkv.bias is None
+            and self.in_proj_z.bias is None
+            and self.in_proj_b.bias is None
+            and self.in_proj_a.bias is None
+            and self.in_proj_qkv.weight.is_cuda
+            and self.in_proj_qkv.weight.dtype == torch.bfloat16
+        ):
+            d_qkv = int(self.in_proj_qkv.out_features)
+            d_z = int(self.in_proj_z.out_features)
+            d_b = int(self.in_proj_b.out_features)
+            d_a = int(self.in_proj_a.out_features)
+            fused_w = torch.cat(
+                [
+                    self.in_proj_qkv.weight.data,
+                    self.in_proj_z.weight.data,
+                    self.in_proj_b.weight.data,
+                    self.in_proj_a.weight.data,
+                ],
+                dim=0,
+            ).contiguous()
+            # Re-bind the 4 sub-linear weights as zero-copy slices so original slabs free immediately (`0 B` extra VRAM!)
+            self.in_proj_qkv.weight = nn.Parameter(fused_w[:d_qkv], requires_grad=False)
+            self.in_proj_z.weight = nn.Parameter(fused_w[d_qkv : d_qkv + d_z], requires_grad=False)
+            self.in_proj_b.weight = nn.Parameter(fused_w[d_qkv + d_z : d_qkv + d_z + d_b], requires_grad=False)
+            self.in_proj_a.weight = nn.Parameter(fused_w[d_qkv + d_z + d_b :], requires_grad=False)
+            self._nvm_fused_in_proj_w = fused_w
+            self._nvm_fused_in_proj_splits = (d_qkv, d_z, d_b, d_a)
+
+        if fused_w is not None and hidden_states.dtype == fused_w.dtype and hidden_states.device == fused_w.device:
+            proj_all = F.linear(hidden_states, fused_w)
+            qkv_raw, z_raw, b, a = torch.split(proj_all, self._nvm_fused_in_proj_splits, dim=-1)
+            mixed_qkv = qkv_raw.transpose(1, 2)
+            z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
+        else:
+            mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+            z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
+            b = self.in_proj_b(hidden_states)
+            a = self.in_proj_a(hidden_states)
 
         ck = int(self.conv_kernel_size)
         if conv_state is not None and seq_len == 1 and not is_rec_past:

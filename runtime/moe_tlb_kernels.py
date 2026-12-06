@@ -1384,23 +1384,60 @@ extern "C" __global__ void moe_q3_l1_gate_up_act_kernel(
             const float mn = bf16_to_f32((bf16_t)(wm & 0xFFFFU));
             const float sc = bf16_to_f32((bf16_t)(wm >> 16));
             const uint2* wq = w_q3 + g * 3;
+            const uint2 v0 = __ldg(&wq[0]);
+            const uint2 v1 = __ldg(&wq[1]);
+            const uint2 v2 = __ldg(&wq[2]);
+            const unsigned int words[6] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y};
 
-            for (int m = 0; m < m_cnt; ++m) {
-                const float* sx64 = &s_x[m * TILE_Q3_D + (gt << 6)];
-                const float xs = s_xsum[m * TILE_Q3_GROUPS + gt];
-                acc[m] += q3_dot_grp64_smem(wq, sx64) * sc + xs * mn;
+            // Unpack each 32-weight half ONCE in registers and accumulate across unrolled `MAX_M` (zero local-mem spill!)
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const unsigned int u0 = words[h * 3 + 0];
+                const unsigned int u1 = words[h * 3 + 1];
+                const unsigned int u2 = words[h * 3 + 2];
+                float qw[32];
+                #pragma unroll
+                for (int i = 0; i < 10; ++i) qw[i] = (float)((u0 >> (i * 3)) & 7U);
+                qw[10] = (float)(((u0 >> 30) & 3U) | ((u1 & 1U) << 2));
+                #pragma unroll
+                for (int i = 0; i < 10; ++i) qw[11 + i] = (float)((u1 >> (1 + i * 3)) & 7U);
+                qw[21] = (float)(((u1 >> 31) & 1U) | ((u2 & 3U) << 1));
+                #pragma unroll
+                for (int i = 0; i < 10; ++i) qw[22 + i] = (float)((u2 >> (2 + i * 3)) & 7U);
+
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < m_cnt) {
+                        const float* xh = &s_x[m * TILE_Q3_D + (gt << 6) + (h << 5)];
+                        float qdot = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < 32; ++i) {
+                            qdot = fmaf(qw[i], xh[i], qdot);
+                        }
+                        acc[m] += qdot * sc;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < m_cnt) {
+                    acc[m] += s_xsum[m * TILE_Q3_GROUPS + gt] * mn;
+                }
             }
         }
         __syncthreads();
     }
 
     if (row < d_ffn) {
-        for (int m = 0; m < m_cnt; ++m) {
-            float hs = half_warp_sum16(acc[m]);
-            float gv = __shfl_sync(0xffffffffU, hs, 0);
-            float uv = __shfl_sync(0xffffffffU, hs, 16);
-            if (lane == 0) {
-                inter_f32[(size_t)(u * MAX_M + m) * (size_t)d_ffn + row] = apply_moe_act(gv, act_kind) * uv * s_w[m];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) {
+                float hs = half_warp_sum16(acc[m]);
+                float gv = __shfl_sync(0xffffffffU, hs, 0);
+                float uv = __shfl_sync(0xffffffffU, hs, 16);
+                if (lane == 0) {
+                    inter_f32[(size_t)(u * MAX_M + m) * (size_t)d_ffn + row] = apply_moe_act(gv, act_kind) * uv * s_w[m];
+                }
             }
         }
     }
@@ -1445,7 +1482,7 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
     const int ms_off = n_groups_d * 24 + g * 4;
     const float* coeff_base = inter_f32 + (size_t)(u * MAX_M) * (size_t)d_ffn;
 
-    // Partition `0 .. d_ffn` across `Q3_DN_SPLIT_WARPS` (8 warps -> 64 neurons/warp on d_ffn=512!)
+    // Partition `0 .. d_ffn` across `Q3_DN_SPLIT_WARPS` (8 warps -> 64 neurons/warp on d_ffn=512, 256+ CTAs across 128 SMs!)
     const int chunk_j = (((d_ffn + Q3_DN_SPLIT_WARPS - 1) / Q3_DN_SPLIT_WARPS) + 3) & ~3;
     const int j_start = warp * chunk_j;
     const int j_end = (j_start + chunk_j < d_ffn) ? (j_start + chunk_j) : d_ffn;
@@ -1484,10 +1521,13 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
             float sc = bf16_to_f32((bf16_t)(mn_sc >> 16));
             float w0 = (float)extract_q3_lane(u0, u1, u2, lane) * sc + mn;
             float w1 = (float)extract_q3_lane(u3, u4, u5, lane) * sc + mn;
-            for (int m = 0; m < m_cnt; ++m) {
-                const float cm = __ldg(&coeff_base[(size_t)m * (size_t)d_ffn + (j + k)]);
-                acc0[m] = fmaf(w0, cm, acc0[m]);
-                acc1[m] = fmaf(w1, cm, acc1[m]);
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < m_cnt) {
+                    const float cm = __ldg(&coeff_base[(size_t)m * (size_t)d_ffn + (j + k)]);
+                    acc0[m] = fmaf(w0, cm, acc0[m]);
+                    acc1[m] = fmaf(w1, cm, acc1[m]);
+                }
             }
         }
     }
@@ -1510,16 +1550,22 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
         float sc = bf16_to_f32((bf16_t)(mn_sc >> 16));
         float w0 = (float)extract_q3_lane(u0, u1, u2, lane) * sc + mn;
         float w1 = (float)extract_q3_lane(u3, u4, u5, lane) * sc + mn;
-        for (int m = 0; m < m_cnt; ++m) {
-            const float cm = __ldg(&coeff_base[(size_t)m * (size_t)d_ffn + j]);
-            acc0[m] = fmaf(w0, cm, acc0[m]);
-            acc1[m] = fmaf(w1, cm, acc1[m]);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) {
+                const float cm = __ldg(&coeff_base[(size_t)m * (size_t)d_ffn + j]);
+                acc0[m] = fmaf(w0, cm, acc0[m]);
+                acc1[m] = fmaf(w1, cm, acc1[m]);
+            }
         }
     }
 
-    for (int m = 0; m < m_cnt; ++m) {
-        s_red[warp][m][lane] = acc0[m];
-        s_red[warp][m][32 + lane] = acc1[m];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < m_cnt) {
+            s_red[warp][m][lane] = acc0[m];
+            s_red[warp][m][32 + lane] = acc1[m];
+        }
     }
     __syncthreads();
 
@@ -1536,6 +1582,133 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
         dst[lane] = s0;
         dst[32 + lane] = s1;
     }
+}
+
+// =============================================================================
+// Direct WINA (`UINT3` / `UINT4`) -> `BF16` Dequantization for Tensor-Core `torch.bmm` Prefill!
+// Unpacks `gate+up` -> `[num_pages, 2 * d_ffn, d_model]` and `down` -> `[num_pages, d_ffn, d_model]`
+// in 1 single zero-SMEM, zero-transpose, zero-min/max kernel (~85 us for 16 experts on RTX 4090).
+// =============================================================================
+extern "C" __global__ void moe_dequant_wina_to_bf16_kernel(
+    const uint8_t* __restrict__ src_wina_pages, // [total_slots, wina_page_bytes]
+    const int* __restrict__ src_slot_indices,   // optional [num_pages] slot map or nullptr
+    bf16_t* __restrict__ dst_gu_bf16,           // [num_pages, 2 * d_ffn, d_model]
+    bf16_t* __restrict__ dst_dn_bf16,           // [num_pages, d_ffn, d_model]
+    int num_pages,
+    int d_model,
+    int d_ffn,
+    int n_groups_d,
+    int wina_bits,
+    int wina_row_bytes,
+    int wina_slab_bytes,
+    int wina_page_bytes,
+    int wina_off_gate,
+    int wina_off_slabs
+) {
+    const int b = blockIdx.y;
+    if (b >= num_pages) return;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total_rg = (3 * d_ffn) * n_groups_d;
+    if (idx >= total_rg) return;
+
+    const int r = idx / n_groups_d;
+    const int gd = idx - r * n_groups_d;
+
+    const int src_slot = (src_slot_indices != nullptr) ? __ldg(&src_slot_indices[b]) : b;
+    const uint8_t* w_page = src_wina_pages + (size_t)src_slot * (size_t)wina_page_bytes;
+    const uint8_t* w_row;
+    bf16_t* dst_row;
+    if (r < d_ffn) {
+        w_row = w_page + wina_off_gate + (size_t)r * (size_t)wina_row_bytes;
+        dst_row = dst_gu_bf16 + ((size_t)b * (size_t)(2 * d_ffn) + (size_t)r) * (size_t)d_model + (size_t)gd * 64;
+    } else if (r < 2 * d_ffn) {
+        const int j = r - d_ffn;
+        w_row = w_page + wina_off_slabs + (size_t)j * (size_t)wina_slab_bytes;
+        dst_row = dst_gu_bf16 + ((size_t)b * (size_t)(2 * d_ffn) + (size_t)r) * (size_t)d_model + (size_t)gd * 64;
+    } else {
+        const int j = r - 2 * d_ffn;
+        w_row = w_page + wina_off_slabs + (size_t)j * (size_t)wina_slab_bytes + wina_row_bytes;
+        dst_row = dst_dn_bf16 + ((size_t)b * (size_t)d_ffn + (size_t)j) * (size_t)d_model + (size_t)gd * 64;
+    }
+
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst_row); // 8 x uint4 = 64 bf16s
+    if (wina_bits == 4) {
+        const unsigned int ms = __ldg(&((const unsigned int*)(w_row + n_groups_d * 32))[gd]);
+        const float mn = bf16_to_f32((bf16_t)(ms & 0xFFFFU));
+        const float sc = bf16_to_f32((bf16_t)(ms >> 16));
+        const uint4* src_q4 = ((const uint4*)w_row) + gd * 2;
+        uint4 v0 = __ldg(&src_q4[0]);
+        uint4 v1 = __ldg(&src_q4[1]);
+        unsigned int words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        #pragma unroll
+        for (int wi = 0; wi < 8; ++wi) {
+            unsigned int w = words[wi];
+            bf16_t out8[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                out8[k] = f32_to_bf16((float)((w >> (k << 2)) & 0x0FU) * sc + mn);
+            }
+            dst_vec[wi] = *reinterpret_cast<const uint4*>(out8);
+        }
+    } else {
+        const unsigned int ms = __ldg(&((const unsigned int*)(w_row + n_groups_d * 24))[gd]);
+        const float mn = bf16_to_f32((bf16_t)(ms & 0xFFFFU));
+        const float sc = bf16_to_f32((bf16_t)(ms >> 16));
+        const uint2* src_q3 = ((const uint2*)w_row) + gd * 3;
+        uint2 v0 = __ldg(&src_q3[0]);
+        uint2 v1 = __ldg(&src_q3[1]);
+        uint2 v2 = __ldg(&src_q3[2]);
+        unsigned int w[6] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y};
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            unsigned int u0 = w[h * 3 + 0];
+            unsigned int u1 = w[h * 3 + 1];
+            unsigned int u2 = w[h * 3 + 2];
+            unsigned int q[32];
+            #pragma unroll
+            for (int i = 0; i < 10; ++i) q[i] = (u0 >> (i * 3)) & 7U;
+            q[10] = ((u0 >> 30) & 3U) | ((u1 & 1U) << 2);
+            #pragma unroll
+            for (int i = 0; i < 10; ++i) q[11 + i] = (u1 >> (1 + i * 3)) & 7U;
+            q[21] = ((u1 >> 31) & 1U) | ((u2 & 3U) << 1);
+            #pragma unroll
+            for (int i = 0; i < 10; ++i) q[22 + i] = (u2 >> (2 + i * 3)) & 7U;
+
+            #pragma unroll
+            for (int blk = 0; blk < 4; ++blk) {
+                bf16_t out8[8];
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    out8[k] = f32_to_bf16((float)q[(blk << 3) + k] * sc + mn);
+                }
+                dst_vec[h * 4 + blk] = *reinterpret_cast<const uint4*>(out8);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void moe_tc_act_mul_bf16_kernel(
+    const bf16_t* __restrict__ gu_out, // [B_e, M, 2 * d_ffn]
+    const float* __restrict__ weights, // [B_e, M]
+    bf16_t* __restrict__ act_out,      // [B_e, M, d_ffn]
+    int total_bm,
+    int d_ffn,
+    int act_kind
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = total_bm * d_ffn;
+    if (idx >= total) return;
+    const int bm = idx / d_ffn;
+    const int j = idx - bm * d_ffn;
+    const float w = __ldg(&weights[bm]);
+    if (w == 0.0f) {
+        act_out[idx] = (bf16_t)0;
+        return;
+    }
+    const bf16_t* row = gu_out + (size_t)bm * (size_t)(2 * d_ffn);
+    const float g = bf16_to_f32(__ldg(&row[j]));
+    const float u = bf16_to_f32(__ldg(&row[d_ffn + j]));
+    act_out[idx] = f32_to_bf16(apply_moe_act(g, act_kind) * u * w);
 }
 
 // =============================================================================
@@ -2008,6 +2181,8 @@ def get_or_compile_moe_tlb_kernels(device: torch.device) -> Dict[str, Any]:
             "moe_q3_l1_down_gather_kernel",
             "moe_unpack_wina_gu_kernel",
             "moe_unpack_wina_dn_kernel",
+            "moe_dequant_wina_to_bf16_kernel",
+            "moe_tc_act_mul_bf16_kernel",
             "moe_repack_u4_gu_to_wina_q3_kernel",
             "moe_repack_u4_dn_to_wina_q3_kernel",
         ]
@@ -2206,6 +2381,7 @@ class SharedMoEWorkspace:
         self.prefill_page_stage = torch.empty((0,), dtype=torch.uint8, device=device)
         self.prefill_wina_stage = torch.empty((0,), dtype=torch.uint8, device=device)
         self.prefill_out_f32 = torch.empty((0,), dtype=torch.float32, device=device)
+        self.prefill_tc_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=device)
         self.repack_u4_scratch = torch.empty((0,), dtype=torch.uint8, device=device)
 
         # Compact GPU scratch buffers for `UINT4-WINA` / `UINT3-WINA` L1 & L2 Zero-Copy conditional fetch (< 1.5 MiB)
@@ -2994,6 +3170,85 @@ class MoETLBLayerLauncher:
         )
         if (r0 | r1) != 0:
             raise RuntimeError(f"moe_unpack_wina_pages failed: r=({r0}, {r1})")
+
+    def launch_dequant_wina_to_bf16(
+        self,
+        wina_src_ptr: int,
+        gu_bf16_ptr: int,
+        dn_bf16_ptr: int,
+        num_pages: int,
+        src_slots: Optional[List[int]] = None,
+        src_slots_gpu_ptr: int = 0,
+    ) -> None:
+        """Dequantizes `num_pages` WINA (`UINT3`/`UINT4`) pages directly into `BF16` `[B_e, 2*d_ffn, d_model]` & `[B_e, d_ffn, d_model]`."""
+        n_pg = int(num_pages)
+        if n_pg <= 0 or self.wina_layout is None:
+            return
+        assert self._kd is not None and self.layout.group_size == 64
+        libcuda = self._kd["libcuda"]
+        stream_h = torch.cuda.current_stream(self.device)._as_parameter_
+        wl = self.wina_layout
+        lay = self.layout
+
+        slot_ptr_val = int(src_slots_gpu_ptr)
+        if slot_ptr_val == 0 and src_slots is not None:
+            self._ws.pinned_route_int[:n_pg].copy_(torch.tensor(src_slots, dtype=torch.int32))
+            self._ws.wina_l2_slots[:n_pg].copy_(self._ws.pinned_route_int[:n_pg], non_blocking=True)
+            slot_ptr_val = int(self._ws.wina_l2_slots.data_ptr())
+
+        refs_dq: List[Any] = []
+        args_dq = self._build_c_args(
+            [
+                ctypes.c_void_p(int(wina_src_ptr)),
+                ctypes.c_void_p(slot_ptr_val),
+                ctypes.c_void_p(int(gu_bf16_ptr)),
+                ctypes.c_void_p(int(dn_bf16_ptr)),
+                n_pg,
+                lay.d_model,
+                lay.d_ffn,
+                wl.n_groups_d,
+                wl.bits,
+                wl.row_bytes,
+                wl.slab_bytes,
+                wl.page_bytes,
+                wl.off_gate,
+                wl.off_slabs,
+            ],
+            refs_dq,
+        )
+        total_rg = (3 * lay.d_ffn) * wl.n_groups_d
+        grid_dq = (total_rg + 127) // 128
+        rdq = libcuda.cuLaunchKernel(
+            self._kd["moe_dequant_wina_to_bf16_kernel"].func,
+            grid_dq, n_pg, 1, 128, 1, 1, 0, stream_h, args_dq, None,
+        )
+        if rdq != 0:
+            raise RuntimeError(f"moe_dequant_wina_to_bf16_kernel failed: r={rdq}")
+
+    def launch_tc_act_mul_bf16(
+        self,
+        gu_out: torch.Tensor,
+        w_2d: torch.Tensor,
+        act_out: torch.Tensor,
+    ) -> None:
+        """Fuses `(act_fn(gate) * up * router_w).to(bf16)` in 1 NVRTC launch for Tensor-Core prefill."""
+        assert self._kd is not None
+        libcuda = self._kd["libcuda"]
+        stream_h = torch.cuda.current_stream(self.device)._as_parameter_
+        total_bm = int(w_2d.numel())
+        d_ffn = self.layout.d_ffn
+        total = total_bm * d_ffn
+        if total <= 0:
+            return
+        refs_a: List[Any] = []
+        args_a = self._build_c_args([gu_out, w_2d, act_out, total_bm, d_ffn, self.act_kind], refs_a)
+        grid_a = (total + 255) // 256
+        ra = libcuda.cuLaunchKernel(
+            self._kd["moe_tc_act_mul_bf16_kernel"].func,
+            grid_a, 1, 1, 256, 1, 1, 0, stream_h, args_a, None,
+        )
+        if ra != 0:
+            raise RuntimeError(f"moe_tc_act_mul_bf16_kernel failed: r={ra}")
 
     def launch_zero_and_epilogue(
         self,

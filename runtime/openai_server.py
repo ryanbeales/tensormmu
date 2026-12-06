@@ -1334,6 +1334,8 @@ class TensorMMUEngine:
                     ws_p.prefill_out_f32 = torch.empty((0,), dtype=torch.float32, device=dev)
                 if int(ws_p.prefill_wina_stage.numel()) > 0:
                     ws_p.prefill_wina_stage = torch.empty((0,), dtype=torch.uint8, device=dev)
+                if int(ws_p.prefill_tc_bf16.numel()) > 0:
+                    ws_p.prefill_tc_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=dev)
 
             if torch.cuda.is_available() and dev.type == "cuda":
                 torch.cuda.synchronize(dev)

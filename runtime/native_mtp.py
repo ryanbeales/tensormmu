@@ -168,8 +168,9 @@ class NativeMTPModule(nn.Module):
         self.max_seq_cap: int = 0
         self.cur_seq_len: int = 0
 
-        # CUDA Graph capture state for `M = 1` draft step
+        # CUDA Graph capture state for `M = 1` and multi-step `K`-chained draft steps
         self._graph: Optional[torch.cuda.CUDAGraph] = None
+        self._graphs_by_k: Dict[int, torch.cuda.CUDAGraph] = {}
         self._graph_layout_ver: int = -1
         self._stat_tok_id: Optional[torch.Tensor] = None
         self._stat_hidden: Optional[torch.Tensor] = None
@@ -180,6 +181,13 @@ class NativeMTPModule(nn.Module):
         self._stat_out_conf: Optional[torch.Tensor] = None
         self._stat_tok_pin: Optional[torch.Tensor] = None
         self._stat_conf_pin: Optional[torch.Tensor] = None
+        self._stat_in_pin: Optional[torch.Tensor] = None
+        self._stat_in_gpu: Optional[torch.Tensor] = None
+        self._stat_step_embs: List[torch.Tensor] = []
+        self._stat_out_toks_gpu: Optional[torch.Tensor] = None
+        self._stat_out_confs_gpu: Optional[torch.Tensor] = None
+        self._stat_toks_pin: Optional[torch.Tensor] = None
+        self._stat_confs_pin: Optional[torch.Tensor] = None
         self._done_event: Optional[torch.cuda.Event] = (
             torch.cuda.Event() if (torch.cuda.is_available() and device.type == "cuda") else None
         )
@@ -217,6 +225,7 @@ class NativeMTPModule(nn.Module):
 
     def invalidate_graph(self) -> None:
         self._graph = None
+        self._graphs_by_k: Dict[int, torch.cuda.CUDAGraph] = {}
         self._graph_layout_ver = -1
 
     def release(self) -> None:
@@ -629,7 +638,11 @@ class NativeMTPModule(nn.Module):
         if not torch.cuda.is_available() or self.device.type != "cuda":
             return False
         moe = self.moe_experts
-        if moe is not None and not moe.tlb_cache.all_experts_mapped:
+        if moe is not None and not (
+            moe.tlb_cache.all_experts_mapped
+            or moe.tlb_cache.l2_zero_copy_dev_ptr != 0
+            or moe.tlb_cache.l2_wina_dev_ptr != 0
+        ):
             return False
         cur_ver = moe.tlb_cache.layout_version if moe is not None else 0
         if self._graph is not None and self._graph_layout_ver == cur_ver:
@@ -690,6 +703,99 @@ class NativeMTPModule(nn.Module):
         return True
 
     @torch.no_grad()
+    def _ensure_chained_cuda_graph(self, K: int) -> Optional[torch.cuda.CUDAGraph]:
+        """Captures all `K` (`1 <= K <= 6`) MTP draft steps into ONE zero-mid-sync CUDA Graph!"""
+        if not torch.cuda.is_available() or self.device.type != "cuda" or K < 1 or K > 6:
+            return None
+        moe = self.moe_experts
+        if moe is not None and not (
+            moe.tlb_cache.all_experts_mapped
+            or moe.tlb_cache.l2_zero_copy_dev_ptr != 0
+            or moe.tlb_cache.l2_wina_dev_ptr != 0
+        ):
+            return None
+        embed_fn = self._get_embed_tokens()
+        has_cpu_emb = hasattr(embed_fn, "lookup_into_gpu")
+        has_zc_emb = bool(has_cpu_emb and getattr(embed_fn, "_zc_dev_ptr", 0) != 0 and hasattr(embed_fn, "lookup_gpu_chained"))
+        if has_cpu_emb and not has_zc_emb:
+            return None
+
+        cur_ver = moe.tlb_cache.layout_version if moe is not None else 0
+        if self._graph_layout_ver != cur_ver:
+            self._graphs_by_k.clear()
+            self._graph = None
+            self._graph_layout_ver = cur_ver
+        if K in self._graphs_by_k:
+            return self._graphs_by_k[K]
+
+        self.ensure_kv_capacity(max(4096, self.cur_seq_len + 64))
+        if self._stat_in_gpu is None:
+            self._stat_in_pin = torch.zeros((2,), dtype=torch.int64, device="cpu").pin_memory()
+            self._stat_in_gpu = torch.zeros((2,), dtype=torch.int64, device=self.device)
+            self._stat_hidden = torch.zeros((1, 1, self.input_hidden_dim), dtype=self.dtype, device=self.device)
+            self._stat_out_toks_gpu = torch.zeros((6,), dtype=torch.int64, device=self.device)
+            self._stat_out_confs_gpu = torch.zeros((6,), dtype=torch.float32, device=self.device)
+            self._stat_toks_pin = torch.zeros((6,), dtype=torch.int64, device="cpu").pin_memory()
+            self._stat_confs_pin = torch.zeros((6,), dtype=torch.float32, device="cpu").pin_memory()
+        if has_zc_emb and len(self._stat_step_embs) < 6:
+            self._stat_step_embs = [
+                torch.zeros((1, 1, self.d_model), dtype=self.dtype, device=self.device) for _ in range(6)
+            ]
+
+        assert (
+            self.k_buf is not None
+            and self.v_buf is not None
+            and self._stat_in_gpu is not None
+            and self._stat_hidden is not None
+            and self._stat_out_toks_gpu is not None
+            and self._stat_out_confs_gpu is not None
+            and self._stat_toks_pin is not None
+            and self._stat_confs_pin is not None
+        )
+        self._stat_in_gpu.zero_()
+        k_snap = self.k_buf[:, :, :K, :].clone()
+        v_snap = self.v_buf[:, :, :K, :].clone()
+
+        if moe is not None and moe._cuda_launcher is not None and moe.mode != "core_only":
+            moe._cuda_launcher._rebind(moe.tlb_cache.tlb_pages, moe.tlb_cache.gpu_expert_to_slot)
+
+        def _run_chain() -> None:
+            assert self._stat_in_gpu is not None and self._stat_hidden is not None
+            assert self._stat_out_toks_gpu is not None and self._stat_out_confs_gpu is not None
+            cur_h = self._stat_hidden
+            prev_pt: Optional[torch.Tensor] = None
+            base_pos = self._stat_in_gpu[1:2]
+            for s in range(K):
+                cur_tok_2d = self._stat_in_gpu[0:1].view(1, 1) if s == 0 else prev_pt.view(1, 1)  # type: ignore[union-attr]
+                pos_s = base_pos + s
+                pos_2d = pos_s.view(1, 1)
+                plen_1d = pos_s.to(torch.int32)
+                if has_zc_emb:
+                    embed_fn.lookup_gpu_chained(cur_tok_2d, self._stat_step_embs[s])
+                    emb_s: Optional[torch.Tensor] = self._stat_step_embs[s]
+                else:
+                    emb_s = None
+                cur_h, prev_pt, cf = self._forward_step_body(cur_tok_2d, cur_h, pos_2d, plen_1d, emb_override=emb_s)
+                self._stat_out_toks_gpu[s].copy_(prev_pt.view(()))
+                self._stat_out_confs_gpu[s].copy_(cf.view(()))
+
+        for _ in range(2):
+            _run_chain()
+        torch.cuda.synchronize(self.device)
+
+        g_k = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_k):
+            _run_chain()
+            self._stat_toks_pin[:K].copy_(self._stat_out_toks_gpu[:K], non_blocking=True)
+            self._stat_confs_pin[:K].copy_(self._stat_out_confs_gpu[:K], non_blocking=True)
+        torch.cuda.synchronize(self.device)
+
+        self.k_buf[:, :, :K, :].copy_(k_snap)
+        self.v_buf[:, :, :K, :].copy_(v_snap)
+        self._graphs_by_k[K] = g_k
+        return g_k
+
+    @torch.no_grad()
     def draft_k_tokens(
         self,
         last_tok_id: int,
@@ -707,9 +813,40 @@ class NativeMTPModule(nn.Module):
         if K <= 0:
             return [], []
         self.ensure_kv_capacity(self.cur_seq_len + K + 8)
-        use_graph = self._ensure_cuda_graph()
-
         h_cur = last_hidden.reshape(1, 1, self.input_hidden_dim).to(device=self.device, dtype=self.dtype)
+
+        chained_g = self._ensure_chained_cuda_graph(K) if 1 <= K <= 6 else None
+        if chained_g is not None:
+            assert (
+                self._stat_in_pin is not None
+                and self._stat_in_gpu is not None
+                and self._stat_hidden is not None
+                and self._stat_toks_pin is not None
+                and self._stat_confs_pin is not None
+                and self._done_event is not None
+            )
+            self._stat_in_pin[0] = int(last_tok_id)
+            self._stat_in_pin[1] = int(self.cur_seq_len)
+            self._stat_in_gpu.copy_(self._stat_in_pin, non_blocking=True)
+            self._stat_hidden.copy_(h_cur)
+            chained_g.replay()
+            self._done_event.record(torch.cuda.current_stream(self.device))
+            self._done_event.synchronize()
+
+            draft_ids_c: List[int] = []
+            confs_c: List[float] = []
+            for step_k in range(K):
+                conf_val = float(self._stat_confs_pin[step_k].item())
+                if conf_val < float(min_conf):
+                    break
+                next_tok = int(self._stat_toks_pin[step_k].item())
+                draft_ids_c.append(next_tok)
+                confs_c.append(conf_val)
+                if eos_ids and next_tok in eos_ids:
+                    break
+            return draft_ids_c, confs_c
+
+        use_graph = self._ensure_cuda_graph()
         tok_cur = int(last_tok_id)
         draft_ids: List[int] = []
         confs: List[float] = []
