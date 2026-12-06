@@ -1146,10 +1146,22 @@ class CUDAGraphDecodeRunner:
         seq_len: int,
         max_total_len: int,
         min_init_cap: int = 4096,
+        evict_source: bool = False,
     ) -> bool:
         """Copies prefill `DynamicCache` into static CUDA-Graph buffers (`O(1)` reuse + dynamic growth up to 32K+)."""
         if not self.is_supported or past_key_values is None:
             return False
+
+        pkv_layers = getattr(past_key_values, "layers", None)
+        if pkv_layers is None or len(pkv_layers) < self.num_layers:
+            return False
+        for idx in range(self.num_layers):
+            lyr = self.layers[idx]
+            if hasattr(lyr, "self_attn") and lyr.self_attn is not None:
+                k_chk = getattr(pkv_layers[idx], "keys", None)
+                v_chk = getattr(pkv_layers[idx], "values", None)
+                if k_chk is None or v_chk is None or k_chk.numel() == 0:
+                    return False
 
         max_cap = max(2048, ((int(max_total_len) + 511) // 512) * 512)
         self.requested_max_total_len = max_cap
@@ -1168,10 +1180,6 @@ class CUDAGraphDecodeRunner:
             self.v_scales.clear()
             self.max_seq_cap = req_cap
 
-        pkv_layers = getattr(past_key_values, "layers", None)
-        if pkv_layers is None:
-            return False
-
         gdn_indices: List[int] = []
         for idx in range(self.num_layers):
             lyr = self.layers[idx]
@@ -1179,8 +1187,7 @@ class CUDAGraphDecodeRunner:
             if hasattr(lyr, "self_attn") and lyr.self_attn is not None:
                 k_src = getattr(c_layer, "keys", None)
                 v_src = getattr(c_layer, "values", None)
-                if k_src is None or v_src is None or k_src.numel() == 0:
-                    return False
+                assert k_src is not None and v_src is not None
                 _, H_kv, L_kept, D = k_src.shape
                 if idx not in self.k_bufs:
                     kv_dtype = torch.int8 if self.use_int8_kv else torch.bfloat16
@@ -1201,6 +1208,9 @@ class CUDAGraphDecodeRunner:
                 end_pos = start_pos + int(L_kept)
                 if self.use_int8_kv:
                     k_f = k_src.float()
+                    if evict_source:
+                        c_layer.keys = None
+                        del k_src
                     k_sc = (k_f.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
                     k_q = torch.round(k_f / k_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
                     self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_q)
@@ -1208,6 +1218,9 @@ class CUDAGraphDecodeRunner:
                     del k_f, k_sc, k_q
 
                     v_f = v_src.float()
+                    if evict_source:
+                        c_layer.values = None
+                        del v_src
                     v_sc = (v_f.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
                     v_q = torch.round(v_f / v_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
                     self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_q)
@@ -1216,6 +1229,10 @@ class CUDAGraphDecodeRunner:
                 else:
                     self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_src)
                     self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_src)
+                    if evict_source:
+                        c_layer.keys = None
+                        c_layer.values = None
+                        del k_src, v_src
             elif hasattr(lyr, "linear_attn") and lyr.linear_attn is not None:
                 gdn_indices.append(idx)
 

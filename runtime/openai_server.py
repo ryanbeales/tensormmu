@@ -1226,6 +1226,12 @@ class TensorMMUEngine:
                             block_h_tail_cpu = rolling_tail.detach().to(device=cpu_dev, copy=True)
 
                         p_start = p_end
+                        if (
+                            dev.type == "cuda"
+                            and p_start < seq_len_p
+                            and (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)) > 768 * (1024 ** 2)
+                        ):
+                            torch.cuda.empty_cache()
                 finally:
                     if _q4_mixer_hook is not None:
                         _q4_mixer_hook.remove()
@@ -1399,10 +1405,18 @@ class TensorMMUEngine:
             runner_bound = False
             if finish_reason != "stop" and runner is not None and runner.is_supported:
                 runner_bound = runner.bind_prefill_cache(
-                    pkv, seq_len=int(prompt_ids.shape[1]), max_total_len=max_total_len
+                    pkv,
+                    seq_len=int(prompt_ids.shape[1]),
+                    max_total_len=max_total_len,
+                    evict_source=True,
                 )
                 if runner_bound:
                     pkv = None
+                    if (
+                        dev.type == "cuda"
+                        and (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)) > 512 * (1024 ** 2)
+                    ):
+                        torch.cuda.empty_cache()
             ones_mask_buf = None if runner_bound else torch.ones((1, max_total_len), dtype=torch.long, device=dev)
 
             while finish_reason != "stop" and len(gen_ids) < max_new_tokens:

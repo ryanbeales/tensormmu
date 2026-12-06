@@ -1832,7 +1832,7 @@ class SparseMoETLBExperts(nn.Module):
         has_l2_wina = l2_wina_ptr != 0 and l2_wina_pages is not None and wina_lay is not None
         n_exp = self.num_experts
         page_bytes = self.layout.page_bytes
-        extra_wina_bytes = wina_lay.page_bytes if (has_l2_wina or self.tlb_cache.l1_bits == 3) and wina_lay is not None else 0
+        extra_wina_bytes = wina_lay.page_bytes if has_l2_wina and wina_lay is not None else 0
 
         for c_start in range(0, T_total, PREFILL_MAX_CHUNK_TOKENS):
             c_end = min(T_total, c_start + PREFILL_MAX_CHUNK_TOKENS)
@@ -1937,8 +1937,6 @@ class SparseMoETLBExperts(nn.Module):
                     )
             if l1_q3_stage_spans:
                 assert wina_lay is not None
-                w_pg_b = wina_lay.page_bytes
-                stage_wina_2d = ws.prefill_wina_stage[: PREFILL_STAGE_SLOTS * w_pg_b].view(PREFILL_STAGE_SLOTS, w_pg_b)
                 stage_u4_2d = ws.prefill_page_stage[: PREFILL_STAGE_SLOTS * page_bytes].view(
                     PREFILL_STAGE_SLOTS, page_bytes
                 )
@@ -1946,14 +1944,16 @@ class SparseMoETLBExperts(nn.Module):
                 for b_idx in range(0, len(l1_q3_stage_spans), PREFILL_STAGE_SLOTS):
                     batch_w = l1_q3_stage_spans[b_idx : b_idx + PREFILL_STAGE_SLOTS]
                     l1_slices: List[Tuple[int, int, int]] = []
+                    slot_ids: List[int] = []
                     for local_slot, (l1_slot, sp_s, sp_e) in enumerate(batch_w):
-                        stage_wina_2d[local_slot].copy_(l1_pg[l1_slot], non_blocking=True)
+                        slot_ids.append(int(l1_slot))
                         for sub in range(sp_s, sp_e, MAX_FUSED_DECODE_TOKENS):
                             l1_slices.append((local_slot, sub, min(sp_e - sub, MAX_FUSED_DECODE_TOKENS)))
                     self._cuda_launcher.launch_unpack_wina_pages(
-                        wina_src_ptr=stage_wina_2d.data_ptr(),
+                        wina_src_ptr=l1_pg.data_ptr(),
                         u4_dst_ptr=stage_u4_2d.data_ptr(),
                         num_pages=len(batch_w),
+                        src_slots=slot_ids,
                     )
                     self._run_packed_slice_waves(
                         x_chunk_bf16=x_chunk,

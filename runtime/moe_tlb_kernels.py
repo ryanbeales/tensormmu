@@ -1545,8 +1545,9 @@ extern "C" __global__ void moe_q3_l1_down_gather_kernel(
 // with ZERO global `atomicAdd` contention!
 // =============================================================================
 extern "C" __global__ void moe_unpack_wina_gu_kernel(
-    const uint8_t* __restrict__ src_wina_pages, // [num_pages, wina_page_bytes]
+    const uint8_t* __restrict__ src_wina_pages, // [total_slots, wina_page_bytes]
     uint8_t* __restrict__ dst_u4_pages,         // [num_pages, u4_page_bytes]
+    const int* __restrict__ src_slot_indices,   // optional [num_pages] slot map or nullptr
     int num_pages,
     int d_ffn,
     int n_groups_d,
@@ -1571,7 +1572,8 @@ extern "C" __global__ void moe_unpack_wina_gu_kernel(
     const int r = idx / n_groups_d;
     const int gd = idx - r * n_groups_d;
 
-    const uint8_t* w_page = src_wina_pages + (size_t)b * (size_t)wina_page_bytes;
+    const int src_slot = (src_slot_indices != nullptr) ? __ldg(&src_slot_indices[b]) : b;
+    const uint8_t* w_page = src_wina_pages + (size_t)src_slot * (size_t)wina_page_bytes;
     const uint8_t* w_row = (r < d_ffn)
         ? (w_page + wina_off_gate + (size_t)r * (size_t)wina_row_bytes)
         : (w_page + wina_off_slabs + (size_t)(r - d_ffn) * (size_t)wina_slab_bytes);
@@ -1632,8 +1634,9 @@ extern "C" __global__ void moe_unpack_wina_gu_kernel(
 }
 
 extern "C" __global__ void moe_unpack_wina_dn_kernel(
-    const uint8_t* __restrict__ src_wina_pages, // [num_pages, wina_page_bytes]
+    const uint8_t* __restrict__ src_wina_pages, // [total_slots, wina_page_bytes]
     uint8_t* __restrict__ dst_u4_pages,         // [num_pages, u4_page_bytes]
+    const int* __restrict__ src_slot_indices,   // optional [num_pages] slot map or nullptr
     int num_pages,
     int d_model,
     int d_ffn,
@@ -1660,7 +1663,8 @@ extern "C" __global__ void moe_unpack_wina_dn_kernel(
     const int gi = tile_idx - gd * n_groups_i;
     const int t = threadIdx.x; // 0..63
 
-    const uint8_t* w_page = src_wina_pages + (size_t)b * (size_t)wina_page_bytes;
+    const int src_slot = (src_slot_indices != nullptr) ? __ldg(&src_slot_indices[b]) : b;
+    const uint8_t* w_page = src_wina_pages + (size_t)src_slot * (size_t)wina_page_bytes;
     const int j = gi * 64 + t;
     if (j < d_ffn) {
         const uint8_t* dn_row = w_page + wina_off_slabs + (size_t)j * (size_t)wina_slab_bytes + wina_row_bytes;
@@ -2912,8 +2916,9 @@ class MoETLBLayerLauncher:
         wina_src_ptr: int,
         u4_dst_ptr: int,
         num_pages: int,
+        src_slots: Optional[List[int]] = None,
     ) -> None:
-        """Unpacks `num_pages` staged `UINT3/4-WINA` pages into `ContiguousExpertPageLayout` on GPU in ~90 us."""
+        """Unpacks `num_pages` staged or direct-L1 `UINT3/4-WINA` pages into `ContiguousExpertPageLayout` on GPU in ~90 us."""
         n_pg = int(num_pages)
         if n_pg <= 0 or self.wina_layout is None:
             return
@@ -2923,11 +2928,17 @@ class MoETLBLayerLauncher:
         wl = self.wina_layout
         lay = self.layout
 
+        slot_ptr_val = 0
+        if src_slots is not None:
+            self._ws.wina_l2_slots[:n_pg].copy_(torch.tensor(src_slots, dtype=torch.int32), non_blocking=True)
+            slot_ptr_val = int(self._ws.wina_l2_slots.data_ptr())
+
         refs_gu: List[Any] = []
         args_gu = self._build_c_args(
             [
                 ctypes.c_void_p(int(wina_src_ptr)),
                 ctypes.c_void_p(int(u4_dst_ptr)),
+                ctypes.c_void_p(slot_ptr_val),
                 n_pg,
                 lay.d_ffn,
                 wl.n_groups_d,
@@ -2957,6 +2968,7 @@ class MoETLBLayerLauncher:
             [
                 ctypes.c_void_p(int(wina_src_ptr)),
                 ctypes.c_void_p(int(u4_dst_ptr)),
+                ctypes.c_void_p(slot_ptr_val),
                 n_pg,
                 lay.d_model,
                 lay.d_ffn,

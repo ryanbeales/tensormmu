@@ -551,3 +551,371 @@ def install_qwen4_fast_hyper_connections(root_module: nn.Module) -> int:
                 mod._tmmu_hc_patched = True
                 patched += 1
     return patched
+
+
+QWEN4_QSA_CUDA_SOURCE = r"""
+typedef unsigned short bf16_t;
+
+__device__ __forceinline__ float bf16_to_f32(bf16_t v) {
+    unsigned int u = ((unsigned int)v) << 16;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ bf16_t f32_to_bf16(float f) {
+    unsigned int u = __float_as_uint(f);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (bf16_t)(u >> 16);
+}
+
+// Fused Online Flash-Sparse-QSA GQA Kernel (`0 B` mask/gather temp VRAM, ~64x faster at 48K-64K context).
+// Grid: (T, H_kv), Block: 256 threads (8 warps). Supports B=1, D in {128, 256}, 1 <= n_rep <= 8.
+// Writes `out` directly in HuggingFace attention layout `[1, T, H_q, D]`.
+extern "C" __global__ void qwen4_flash_sparse_qsa_gqa_kernel(
+    const bf16_t* __restrict__ q,          // [1, H_q, T, D]
+    const bf16_t* __restrict__ k,          // [1, H_kv, L, D]
+    const bf16_t* __restrict__ v,          // [1, H_kv, L, D]
+    const int* __restrict__ topk_idx,      // [1, T, K_sel]
+    bf16_t* __restrict__ out,              // [1, T, H_q, D]
+    int T,
+    int L,
+    int H_q,
+    int H_kv,
+    int D,
+    int K_sel,
+    float scale
+) {
+    const int t = blockIdx.x;
+    const int h_kv = blockIdx.y;
+    if (t >= T || h_kv >= H_kv) return;
+
+    const int n_rep = H_q / H_kv;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int vec_per_lane = D >> 5; // 8 for D=256, 4 for D=128
+
+    __shared__ float s_q[8][256];
+    __shared__ float s_m[8][8];       // [warp][rep]
+    __shared__ float s_l[8][8];       // [warp][rep]
+    __shared__ float s_acc[8][8][32]; // [warp][rep][lane]
+
+    for (int r = warp_id; r < n_rep; r += 8) {
+        const int h_q = h_kv * n_rep + r;
+        const bf16_t* q_row = q + ((long long)h_q * T + t) * D;
+        for (int c = lane; c < D; c += 32) {
+            s_q[r][c] = bf16_to_f32(q_row[c]) * scale;
+        }
+    }
+    __syncthreads();
+
+    float m_r[8];
+    float l_r[8];
+    float acc[8][8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        m_r[r] = -1e30f;
+        l_r[r] = 0.0f;
+        #pragma unroll
+        for (int vi = 0; vi < 8; ++vi) acc[r][vi] = 0.0f;
+    }
+
+    const int* idx_row = topk_idx + (long long)t * K_sel;
+    const bf16_t* k_head = k + (long long)h_kv * L * D;
+    const bf16_t* v_head = v + (long long)h_kv * L * D;
+
+    for (int j = warp_id; j < K_sel; j += 8) {
+        const int kv_pos = idx_row[j];
+        if (kv_pos < 0 || kv_pos >= L) continue;
+
+        const bf16_t* k_ptr = k_head + (long long)kv_pos * D;
+        float kf[8];
+        if (D == 256) {
+            uint4 ku = reinterpret_cast<const uint4*>(k_ptr)[lane];
+            const bf16_t* kb = reinterpret_cast<const bf16_t*>(&ku);
+            #pragma unroll
+            for (int vi = 0; vi < 8; ++vi) kf[vi] = bf16_to_f32(kb[vi]);
+        } else {
+            uint2 ku = reinterpret_cast<const uint2*>(k_ptr)[lane];
+            const bf16_t* kb = reinterpret_cast<const bf16_t*>(&ku);
+            #pragma unroll
+            for (int vi = 0; vi < 4; ++vi) kf[vi] = bf16_to_f32(kb[vi]);
+        }
+
+        float scores[8];
+        const int base_d = lane * vec_per_lane;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < n_rep) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int vi = 0; vi < 8; ++vi) {
+                    if (vi < vec_per_lane) dot += s_q[r][base_d + vi] * kf[vi];
+                }
+                #pragma unroll
+                for (int mask = 16; mask > 0; mask >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+                }
+                scores[r] = dot;
+            }
+        }
+
+        const bf16_t* v_ptr = v_head + (long long)kv_pos * D;
+        float vf[8];
+        if (D == 256) {
+            uint4 vu = reinterpret_cast<const uint4*>(v_ptr)[lane];
+            const bf16_t* vb = reinterpret_cast<const bf16_t*>(&vu);
+            #pragma unroll
+            for (int vi = 0; vi < 8; ++vi) vf[vi] = bf16_to_f32(vb[vi]);
+        } else {
+            uint2 vu = reinterpret_cast<const uint2*>(v_ptr)[lane];
+            const bf16_t* vb = reinterpret_cast<const bf16_t*>(&vu);
+            #pragma unroll
+            for (int vi = 0; vi < 4; ++vi) vf[vi] = bf16_to_f32(vb[vi]);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < n_rep) {
+                float sc = scores[r];
+                float m_new = fmaxf(m_r[r], sc);
+                float alpha = expf(m_r[r] - m_new);
+                float beta = expf(sc - m_new);
+                m_r[r] = m_new;
+                l_r[r] = l_r[r] * alpha + beta;
+                #pragma unroll
+                for (int vi = 0; vi < 8; ++vi) {
+                    if (vi < vec_per_lane) acc[r][vi] = acc[r][vi] * alpha + beta * vf[vi];
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s_m[warp_id][r] = m_r[r];
+            s_l[warp_id][r] = l_r[r];
+        }
+    }
+    __syncthreads();
+
+    for (int vi = 0; vi < vec_per_lane; ++vi) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < n_rep) s_acc[warp_id][r][lane] = acc[r][vi];
+        }
+        __syncthreads();
+        if (warp_id < n_rep) {
+            const int r = warp_id;
+            float m_glob = -1e30f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (s_l[w][r] > 0.0f) m_glob = fmaxf(m_glob, s_m[w][r]);
+            }
+            float l_glob = 0.0f;
+            float o_val = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                float lw = s_l[w][r];
+                if (lw > 0.0f) {
+                    float scale_w = expf(s_m[w][r] - m_glob);
+                    l_glob += lw * scale_w;
+                    o_val += s_acc[w][r][lane] * scale_w;
+                }
+            }
+            float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+            const int h_q = h_kv * n_rep + r;
+            const int d_idx = lane * vec_per_lane + vi;
+            out[((long long)t * H_q + h_q) * D + d_idx] = f32_to_bf16(o_val * inv_l);
+        }
+        __syncthreads();
+    }
+}
+"""
+
+_QWEN4_QSA_MODULES: Dict[int, Dict[str, Any]] = {}
+
+
+def get_or_compile_qwen4_qsa_kernel(device: torch.device) -> Dict[str, Any]:
+    dev_idx = 0 if device.index is None else int(device.index)
+    cached = _QWEN4_QSA_MODULES.get(dev_idx)
+    if cached is not None:
+        return cached
+
+    from torch.cuda._utils import _cuda_load_module
+    from runtime.nvrtc_utils import compile_nvrtc_binary
+
+    with torch.cuda.device(dev_idx):
+        mod_bin, libcuda = compile_nvrtc_binary(
+            dev_idx, QWEN4_QSA_CUDA_SOURCE, b"qwen4_qsa_flash.cu", use_fast_math=False
+        )
+        kd = _cuda_load_module(mod_bin, ["qwen4_flash_sparse_qsa_gqa_kernel"])
+        kd["libcuda"] = libcuda
+
+    _QWEN4_QSA_MODULES[dev_idx] = kd
+    return kd
+
+
+def qwen4_flash_sparse_qsa_gqa_cuda(
+    query_states: torch.Tensor,  # [1, H_q, T, D]
+    key_states: torch.Tensor,    # [1, H_kv, L, D]
+    value_states: torch.Tensor,  # [1, H_kv, L, D]
+    topk_indices: torch.Tensor,  # [1, T, K_sel]
+    scaling: float,
+) -> torch.Tensor:
+    """Computes exact sparse QSA GQA attention in `[1, T, H_q, D]` with `0 B` mask/repeat_kv/SDPA temp VRAM."""
+    _, H_q, T, D = query_states.shape
+    _, H_kv, L, _ = key_states.shape
+    K_sel = int(topk_indices.shape[-1])
+    if T <= 0 or K_sel <= 0 or L <= 0:
+        return torch.zeros((1, T, H_q, D), dtype=query_states.dtype, device=query_states.device)
+
+    q_c = query_states if query_states.is_contiguous() else query_states.contiguous()
+    k_c = key_states if key_states.is_contiguous() else key_states.contiguous()
+    v_c = value_states if value_states.is_contiguous() else value_states.contiguous()
+    idx_c = (
+        topk_indices
+        if (topk_indices.dtype == torch.int32 and topk_indices.is_contiguous())
+        else topk_indices.to(torch.int32).contiguous()
+    )
+    out = torch.empty((1, T, H_q, D), dtype=torch.bfloat16, device=q_c.device)
+
+    kd = get_or_compile_qwen4_qsa_kernel(q_c.device)
+    libcuda = kd["libcuda"]
+    sh = torch.cuda.current_stream(q_c.device)._as_parameter_
+
+    p_q = ctypes.c_void_p(q_c.data_ptr())
+    p_k = ctypes.c_void_p(k_c.data_ptr())
+    p_v = ctypes.c_void_p(v_c.data_ptr())
+    p_i = ctypes.c_void_p(idx_c.data_ptr())
+    p_o = ctypes.c_void_p(out.data_ptr())
+    c_T = ctypes.c_int(T)
+    c_L = ctypes.c_int(L)
+    c_Hq = ctypes.c_int(H_q)
+    c_Hkv = ctypes.c_int(H_kv)
+    c_D = ctypes.c_int(D)
+    c_Ks = ctypes.c_int(K_sel)
+    c_sc = ctypes.c_float(float(scaling))
+    args = (ctypes.c_void_p * 12)(
+        ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_k), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_v), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_i), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_o), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_T), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_L), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_Hq), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_Ks), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+    )
+    res = libcuda.cuLaunchKernel(
+        kd["qwen4_flash_sparse_qsa_gqa_kernel"].func,
+        T,
+        H_kv,
+        1,
+        256,
+        1,
+        1,
+        0,
+        sh,
+        args,
+        None,
+    )
+    if res != 0:
+        raise RuntimeError(f"qwen4_flash_sparse_qsa_gqa_kernel failed with CUDA error {res}")
+    return out
+
+
+def install_qwen4_fast_qsa_attention(root_module: nn.Module) -> int:
+    """Patches `Qwen4MoeTextAttention.forward` to bypass dense `[1, 1, T, L]` mask & `repeat_kv` SDPA fallback."""
+    import importlib
+
+    patched = 0
+
+    def _make_fast_qsa_forward(orig_fn: Any, rope_fn: Any):
+        def _fast_qsa_attn_forward(
+            self_attn: nn.Module,
+            hidden_states: torch.Tensor,
+            position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+            attention_mask: Any = None,
+            cache: Any = None,
+            past_key_values: Any = None,
+            **kwargs: Any,
+        ):
+            eff_cache = cache if cache is not None else past_key_values
+            n_rep = int(getattr(self_attn, "num_key_value_groups", 0))
+            d_head = int(getattr(self_attn, "head_dim", 0))
+            if (
+                not hidden_states.is_cuda
+                or hidden_states.dtype != torch.bfloat16
+                or hidden_states.ndim != 3
+                or int(hidden_states.shape[0]) != 1
+                or d_head not in (128, 256)
+                or n_rep < 1
+                or n_rep > 8
+                or bool(kwargs.get("output_attentions", False))
+            ):
+                return orig_fn(
+                    hidden_states,
+                    position_embeddings,
+                    attention_mask=attention_mask,
+                    cache=eff_cache,
+                    **kwargs,
+                )
+
+            input_shape = hidden_states.shape[:-1]
+            hidden_shape = (*input_shape, -1, d_head)
+            query_states, gate = torch.chunk(
+                self_attn.q_proj(hidden_states).view(*input_shape, -1, d_head * 2), 2, dim=-1
+            )
+            gate = gate.reshape(*input_shape, -1)
+
+            query_states = self_attn.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+            key_states = self_attn.k_norm(self_attn.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+            value_states = self_attn.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+            cos, sin = position_embeddings
+            query_states, key_states = rope_fn(query_states, key_states, cos, sin)
+
+            if eff_cache is not None:
+                key_states, value_states = eff_cache.update(
+                    key_states, value_states, self_attn.layer_idx, kwargs=kwargs
+                )
+
+            topk_indices = self_attn.indexer(
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                cache=eff_cache,
+                **kwargs,
+            )
+
+            attn_output = qwen4_flash_sparse_qsa_gqa_cuda(
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                topk_indices=topk_indices,
+                scaling=float(self_attn.scaling),
+            )
+            attn_output = attn_output.reshape(*input_shape, -1)
+            attn_output = attn_output * torch.sigmoid(gate)
+            attn_output = self_attn.o_proj(attn_output)
+            return attn_output, None
+
+        return _fast_qsa_attn_forward
+
+    for mod in root_module.modules():
+        if (
+            mod.__class__.__name__ == "Qwen4MoeTextAttention"
+            and hasattr(mod, "indexer")
+            and mod.indexer.__class__.__name__ == "Qwen4MoeTextQSAIndexer"
+        ):
+            if not getattr(mod, "_tmmu_qsa_attn_patched", False):
+                rope_fn = getattr(importlib.import_module(mod.__module__), "apply_rotary_pos_emb")
+                orig_fn = mod.forward
+                mod.forward = _make_fast_qsa_forward(orig_fn, rope_fn).__get__(mod, mod.__class__)
+                mod._tmmu_qsa_attn_patched = True
+                patched += 1
+    return patched

@@ -1526,10 +1526,14 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
     )
     import torch.nn.functional as F
 
-    from runtime.qwen4_hc_kernels import install_qwen4_fast_hyper_connections
+    from runtime.qwen4_hc_kernels import (
+        install_qwen4_fast_hyper_connections,
+        install_qwen4_fast_qsa_attention,
+    )
 
     install_fast_moe_core_kernels(model)
     install_qwen4_fast_hyper_connections(model)
+    install_qwen4_fast_qsa_attention(model)
     patched = 0
 
     def _fast_gdn_forward(
@@ -1829,10 +1833,14 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
     """
     import torch.nn.functional as F
 
-    from runtime.qwen4_hc_kernels import install_qwen4_fast_hyper_connections
+    from runtime.qwen4_hc_kernels import (
+        install_qwen4_fast_hyper_connections,
+        install_qwen4_fast_qsa_attention,
+    )
 
     install_fast_moe_core_kernels(model)
     install_qwen4_fast_hyper_connections(model)
+    install_qwen4_fast_qsa_attention(model)
     patched = 0
 
     def _fast_qwen4_gdn_forward(
