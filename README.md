@@ -21,25 +21,26 @@ Modern CPUs do not require an entire binary to fit in L1/L2 cache before executi
 
 | Model | Total / Active | Host RAM | Cartridge Size | Allocated GPU VRAM | TTFT | Decode Throughput | Quality / Tooling |
 | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** *(`qwen4_moe`, `full_graph`)* | 35B / 3.0B (`256E` top-8 + `38.2 GiB` N-gram PLE) | 23.5 GiB (WSL2) | 59.2 GB | **14.6 GiB** (`192` L1 `INT3` + `64` L2 `INT3`, `256/256` mapped) | `0.37 s` *(warm)* / `0.94 s` *(18K warm)* | **65.7 – 78.0 tok/s** (`80–85%` 4-stream MTP `K=2`) | Structured `tool_calls`, `100%` TLB hit |
+| **`Qwen4-35B-A3B`** *(`qwen4_moe`, `full_graph`)* | 35B / 3.0B (`256E` top-8 + `38.2 GiB` N-gram PLE) | 23.5 GiB (WSL2) | 59.2 GB | **17.85 GiB** (`256/256` L1 `INT3` `all_resident`) | `0.28 s` *(warm)* / `0.94–2.1 s` *(18K warm)* | **89.4 – 115.1 tok/s** (`74.7` raw `K=0`, 4-stream MTP) | Structured `tool_calls`, `100%` L1 hit |
 | **`Qwen3.8-Flash-Next`** *(`qwen4_exp`)* | 167B / 6.0B (`512E` top-10 + `95.4 GiB` N-gram PLE) | 23.5 GiB (WSL2) | 166.0 GB | **17.82 GiB** (`67` L1 + `143` L2 `UINT3-WINA` + `302` L3) | `22.4 s` *(cold)* | **9.04 tok/s** (`2.55 tok/step`, `81.8%` 4-stream MTP) | Structured `tool_calls` |
 | **`Qwen3-Next-80B-A3B-Instruct`** *(Turbo Warm)* | 80B / 3.0B (`512E` top-10) | 32 GiB DDR5 | 44.0 GB | **18.80 GiB** (`186` L1 + `206` L2 `UINT3-WINA` + `120` L3) | `2.6 s` | **39.7 tok/s** (**`62.3` peak**) | **100%** GSM8K (5/5) |
 | **`Gemma-4-26B-A4B-it`** | 26B / 3.8B (`128E` top-8) | 32 GiB DDR5 | 15.3 GB | **8.15 GiB** (`48` L1 + `80` L2) | `523 ms` | **49.1 – 55.2 tok/s** | **100%** GSM8K (5/5) |
 | *Naive BF16 Layer Offloading* | 80B / 3.0B | 32 GiB DDR5 | 160 GB | 22.40 GiB | `14.2 s` | *0.38 tok/s* | 100% |
 
-### `Qwen4-35B-A3B` Live Context-Scaling Benchmarks (1× RTX 4090 24 GB + 23.5 GB RAM)
+### `Qwen4-35B-A3B` Live Context-Scaling Benchmarks (1× RTX 4090 24 GB)
 
-Served in zero-sync `full_graph` CUDA Graph mode with `TMMU_L1_BITS=3`, `TMMU_CPU_EMBED=1`, `MADV_RANDOM` NVMe-mmap N-gram PLE, and 4-stream Native MTP (`192` L1 VRAM + `64` L2 RAM = `256/256` experts mapped, `100.0%` stall-free TLB hit rate, `0.0 MB/tok` PCIe paging during decode):
+Served in zero-sync `full_graph` CUDA Graph mode with `TMMU_L1_BITS=3`, `TMMU_TLB_SLOTS=256` (`all_resident` on 24 GB GPUs, `0` PCIe traffic), `TMMU_CPU_EMBED=1`, `MADV_RANDOM` NVMe-mmap N-gram PLE, and 4-stream Native MTP:
 
 | Scenario | Prompt Tokens | Cache State | TTFT | Prefill Speed | Decode Speed |
 | :--- | ---: | :---: | ---: | ---: | ---: |
-| Warm code generation (256 tok gen) | `37` | Warm | **0.37 s** | — | **65.69 tok/s** (`84.8%` MTP) |
-| Medium context prose (192 tok gen) | `~2,600` | Warm | **3.38 s** | `~765 tok/s` | **76.08 – 77.99 tok/s** |
-| Long context (64 tok gen) | `17,741` | Cold | **21.21 s** | **`~836 tok/s`** | **49.15 tok/s** |
-| Long context (128 tok gen) | `17,744` | Warm (`17,700+` reused) | **0.94 s** | **`22.6×` faster** | **48.65+ tok/s** |
+| Warm code generation (`K=0`, no MTP) | `37` | Warm | **0.32 s** | — | **74.69 tok/s** (`13.4 ms/tok`) |
+| Warm code generation (`K=2` default) | `37` | Warm | **0.28 s** | — | **105.96 tok/s** (`9.4 ms/tok`, `82%` MTP) |
+| Warm code generation (`K=3` turbo) | `37` | Warm | **0.28 s** | — | **115.09 tok/s** (`8.7 ms/tok`, `75%` MTP) |
+| Medium context prose (192 tok gen) | `~2,600` | Warm | **3.07 s** | `~845 tok/s` | **89.38 tok/s** (`11.2 ms/tok`, `84%` MTP) |
+| Long context (128 tok gen) | `17,744` | Warm (`17,700+` reused) | **2.10 s** | — | **77.77 tok/s** (`12.9 ms/tok`, `98.6%` MTP) |
 
-- **Memory Footprint & Smaller-GPU Scaling:** **`14.6 GiB`** steady VRAM (`16.0 GiB` peak) out of `24.0 GiB` with only **`10.2 MiB / 1K tokens`** KV growth, plus `3.29 GiB` L2 expert RAM + `0.95 GiB` CPU `embed_tokens`. With `5.15 GiB` core VRAM and `47.6 MiB` per `UINT3` L1 slot across all 40 layers, `Qwen4-35B-A3B` scales down to **16 GB** (`160` L1 + `96` L2), **12 GB** (`96` L1 + `160` L2), and **8 GB** (`32` L1 + `224` L2) GPUs at `100%` VRAM+RAM residency.
-- **Zero-Readahead N-gram PLE (`MADV_RANDOM`) & Fused Kernels:** Disabling Linux sequential readahead + sorting/deduplicating prefill N-gram indices cut cold multi-thousand-token disk reads from `272.2 GiB` down to `69.0 MB` (`~4,000×` reduction); zero-barrier `int4`-vectorized `INT8` (`lm_head`: `14.5 ms -> 0.62 ms`), SMEM + 8-warp Split-K `UINT3-L1` MoE (`43.7 ms -> 8.85 ms` at `M=5`), 10× faster Split-K GQA `NativeMTP`, and `K=2, conf=0.55` MTP tuning boosted live decode more than **2×** (`33–37 -> 65.7–78.0 tok/s`).
+- **Memory Footprint & Smaller-GPU Scaling:** **`17.85 GiB`** steady VRAM (`19.25 GiB` peak after 18K context, `0.0 GiB` L2 RAM) on 24 GB GPUs (`256/256` `UINT3` L1 slots) with only **`10.2 MiB / 1K tokens`** KV growth. On smaller GPUs (or with `tlb_slots=192` @ `14.6 GiB` VRAM hitting `65.7–78.0 tok/s`), `Qwen4-35B-A3B` scales down to **16 GB** (`160` L1 + `96` L2), **12 GB** (`96` L1 + `160` L2), and **8 GB** (`32` L1 + `224` L2) cards at `100%` VRAM+RAM residency.
+- **Zero-Readahead N-gram PLE (`MADV_RANDOM`) & Fused NVRTC Kernels:** Disabling Linux sequential readahead + sorting/deduplicating prefill N-gram indices cut cold multi-thousand-token disk reads from `272.2 GiB` down to `69.0 MB` (`~4,000×` reduction); `dp4a.s32.s32` `INT8×INT8` GEMV (`lm_head`: `14.5 ms -> 0.56 ms`, `908 GB/s`), SMEM + 8-warp Split-K `UINT3-L1` MoE (`43.7 ms -> 8.85 ms`), fused NVRTC 4-stream hyper-connections + GDN gated-norm, and 10× faster Split-K GQA `NativeMTP` boosted live decode **`>3.2×`** (`33–37 -> 89.4–115.1 tok/s`, right at the INT8-trunk GDDR6X bandwidth ceiling).
 
 ### `Qwen3.8-Flash-Next` (`167B` / `335 GiB` BF16) on a Memory-Constrained Single RTX 4090 (`24 GB VRAM + 23.5 GB RAM`)
 
