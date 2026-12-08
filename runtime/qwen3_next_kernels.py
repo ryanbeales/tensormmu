@@ -1550,7 +1550,9 @@ def prepare_hybrid_cache_for_speculative_step(past_key_values: Any, num_draft_to
     if not layers:
         return
     for layer in layers:
-        if hasattr(layer, "activate_past_recording") and hasattr(layer, "recurrent_states"):
+        if hasattr(layer, "activate_past_recording") and (
+            hasattr(layer, "recurrent_states") or hasattr(layer, "compressed_states")
+        ):
             layer.activate_past_recording()
 
 
@@ -1603,6 +1605,10 @@ def finalize_or_rollback_hybrid_cache(past_key_values: Any, total_step_tokens: i
         else:
             if n_reject > 0 and hasattr(layer, "crop"):
                 layer.crop(-n_reject)
+            if hasattr(layer, "compression_history"):
+                layer.compression_history.clear()
+            if hasattr(layer, "record_past"):
+                layer.record_past = False
 
 
 def install_fast_moe_core_kernels(model: nn.Module) -> Dict[str, int]:
@@ -1697,7 +1703,10 @@ def install_fast_moe_core_kernels(model: nn.Module) -> Dict[str, int]:
 
     for mod in model.modules():
         cls_name = mod.__class__.__name__
-        if cls_name == "Qwen3NextRMSNorm":
+        if cls_name == "Qwen3NextRMSNorm" or (
+            cls_name in ("Qwen4MoeTextRMSNorm", "Qwen4ExpTextRMSNorm")
+            and getattr(mod, "group_size", None) is None
+        ):
             mod.forward = types.MethodType(_qwen_rmsnorm_forward, mod)
             counts["rmsnorm"] += 1
         elif cls_name == "Gemma4RMSNorm":

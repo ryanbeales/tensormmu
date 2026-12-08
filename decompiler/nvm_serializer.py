@@ -671,11 +671,13 @@ def _export_module_cpu_tensors(
 
 
 def _copy_tokenizer_and_configs(src_dir: str, dst_dir: str) -> None:
-    copy_Candidates = (
+    copy_candidates = (
         "config.json",
+        "configuration.json",
         "generation_config.json",
         "tokenizer.json",
         "tokenizer.model",
+        "tiktoken.model",
         "tokenizer_config.json",
         "special_tokens_map.json",
         "added_tokens.json",
@@ -683,11 +685,24 @@ def _copy_tokenizer_and_configs(src_dir: str, dst_dir: str) -> None:
         "merges.txt",
         "vocab.json",
         "preprocessor_config.json",
+        "processor_config.json",
+        "tokenization_qwen4.py",
+        "encoding_qwen4.py",
+        "qwen4_detector.py",
+        "processing_qwen4.py",
+        "README-tokenizer.md",
     )
-    for fn in copy_Candidates:
+    for fn in copy_candidates:
         sp = os.path.join(src_dir, fn)
         if os.path.isfile(sp):
             shutil.copy2(sp, os.path.join(dst_dir, fn))
+    if os.path.isdir(src_dir):
+        for fn in os.listdir(src_dir):
+            if fn.endswith(".py") and fn.startswith(("tokenization_", "encoding_", "configuration_", "processing_")):
+                sp = os.path.join(src_dir, fn)
+                dp = os.path.join(dst_dir, fn)
+                if os.path.isfile(sp) and not os.path.exists(dp):
+                    shutil.copy2(sp, dp)
 
 
 @torch.no_grad()
@@ -1536,7 +1551,7 @@ def _compile_native_mtp_from_reader(
     h_kv = int(getattr(sa, "num_key_value_heads", None) or getattr(cfg_obj, "num_key_value_heads", 2))
     d_h = int(getattr(sa, "head_dim", d_model // max(1, h_q)))
     arch_str = str(getattr(cfg_obj, "model_type", "qwen3_next"))
-    unit_off = "qwen3_next" in arch_str.lower() or "gemma" in arch_str.lower()
+    unit_off = any(k in arch_str.lower() for k in ("qwen3_next", "qwen4", "gemma"))
 
     meta: Dict[str, Any] = {
         "format_version": "tmmu_mtp_v1",

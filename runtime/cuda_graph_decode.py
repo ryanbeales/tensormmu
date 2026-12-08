@@ -20,6 +20,7 @@ Eliminates the ~70-76 ms/token Windows WDDM Python/ATen/`ctypes` kernel launch w
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -519,6 +520,623 @@ extern "C" __global__ void static_gqa_decode_split_int8_kernel(
         }
     }
 }
+
+// QSA (`Qwen4MoeTextQSAIndexer`) fused query RMSNorm+RoPE + block-compression update (`D_idx <= 256`, `D_idx % 32 == 0`)
+// Grid: `(M * H_idx + 1, 1, 1)`, Block: `32` (1 warp per block)
+extern "C" __global__ void qsa_prep_and_update_blocks_kernel(
+    const bf16_t* __restrict__ qk_bf16,   // [1, M, (H_idx + 1) * D_idx] contiguous
+    const bf16_t* __restrict__ cos_bf16,  // [1, M, rope_dim] contiguous
+    const bf16_t* __restrict__ sin_bf16,  // [1, M, rope_dim] contiguous
+    const bf16_t* __restrict__ q_ln_w,    // [D_idx] contiguous
+    const bf16_t* __restrict__ k_ln_w,    // [D_idx] contiguous
+    bf16_t* __restrict__ q_rot_out,       // [M, H_idx, D_idx] contiguous
+    bf16_t* __restrict__ tail_row,        // [C, state_dim] contiguous
+    bf16_t* __restrict__ step_window,     // [C + MAX_M, state_dim] contiguous
+    bf16_t* __restrict__ block_keys,      // [max_blocks, D_idx] contiguous
+    const int* __restrict__ past_len_ptr, // [1] GPU int32
+    int M,
+    int H_idx,
+    int D_idx,
+    int rope_dim,
+    int C,
+    int max_blocks,
+    float q_eps,
+    float k_eps
+) {
+    __shared__ float s_vec[256];
+    const int lane = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int qk_stride = (H_idx + 1) * D_idx;
+    const int half_rope = rope_dim >> 1;
+
+    if (bid < M * H_idx) {
+        const int m = bid / H_idx;
+        const int h = bid % H_idx;
+        const bf16_t* q_src = qk_bf16 + (long long)m * qk_stride + (long long)h * D_idx;
+
+        float sq_sum = 0.0f;
+        for (int d = lane; d < D_idx; d += 32) {
+            float xv = bf16_to_f32(q_src[d]);
+            sq_sum += xv * xv;
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            sq_sum += __shfl_xor_sync(0xffffffffu, sq_sum, mask);
+        }
+        const float inv_rms = rsqrtf(sq_sum / (float)D_idx + q_eps);
+        for (int d = lane; d < D_idx; d += 32) {
+            float xn = bf16_to_f32(q_src[d]) * inv_rms * (1.0f + bf16_to_f32(q_ln_w[d]));
+            s_vec[d] = bf16_to_f32(f32_to_bf16(xn));
+        }
+        __syncwarp();
+
+        const bf16_t* cos_ptr = cos_bf16 + (long long)m * rope_dim;
+        const bf16_t* sin_ptr = sin_bf16 + (long long)m * rope_dim;
+        bf16_t* dst_ptr = q_rot_out + ((long long)m * H_idx + h) * D_idx;
+        for (int d = lane; d < D_idx; d += 32) {
+            float out_v;
+            if (d < half_rope) {
+                float p1 = bf16_to_f32(f32_to_bf16(s_vec[d] * bf16_to_f32(cos_ptr[d])));
+                float p2 = bf16_to_f32(f32_to_bf16((-s_vec[d + half_rope]) * bf16_to_f32(sin_ptr[d])));
+                out_v = p1 + p2;
+            } else if (d < rope_dim) {
+                float p1 = bf16_to_f32(f32_to_bf16(s_vec[d] * bf16_to_f32(cos_ptr[d])));
+                float p2 = bf16_to_f32(f32_to_bf16(s_vec[d - half_rope] * bf16_to_f32(sin_ptr[d])));
+                out_v = p1 + p2;
+            } else {
+                out_v = s_vec[d];
+            }
+            dst_ptr[d] = f32_to_bf16(out_v);
+        }
+        return;
+    }
+
+    if (bid == M * H_idx) {
+        const int past_len = *past_len_ptr;
+        const int tail_len = past_len % C;
+        const int base_block = past_len / C;
+        const int state_dim = D_idx + 2 * rope_dim;
+
+        for (int s = 0; s < tail_len; ++s) {
+            const long long row_off = (long long)s * state_dim;
+            for (int col = lane; col < state_dim; col += 32) {
+                step_window[row_off + col] = tail_row[row_off + col];
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            const long long dst_off = (long long)(tail_len + m) * state_dim;
+            const bf16_t* k_src = qk_bf16 + (long long)m * qk_stride + (long long)H_idx * D_idx;
+            const bf16_t* c_src = cos_bf16 + (long long)m * rope_dim;
+            const bf16_t* s_src = sin_bf16 + (long long)m * rope_dim;
+            for (int d = lane; d < D_idx; d += 32) {
+                step_window[dst_off + d] = k_src[d];
+            }
+            for (int r = lane; r < rope_dim; r += 32) {
+                step_window[dst_off + D_idx + r] = c_src[r];
+                step_window[dst_off + D_idx + rope_dim + r] = s_src[r];
+            }
+        }
+        __syncwarp();
+
+        const int total_items = tail_len + M;
+        const int n_new_blocks = total_items / C;
+        const float inv_c = 1.0f / (float)C;
+
+        for (int g = 0; g < n_new_blocks; ++g) {
+            const int blk_idx = base_block + g;
+            if (blk_idx >= 0 && blk_idx < max_blocks) {
+                float sq_sum = 0.0f;
+                for (int d = lane; d < D_idx; d += 32) {
+                    float acc = 0.0f;
+                    for (int c = 0; c < C; ++c) {
+                        acc += bf16_to_f32(step_window[(long long)(g * C + c) * state_dim + d]);
+                    }
+                    float km = bf16_to_f32(f32_to_bf16(acc * inv_c));
+                    s_vec[d] = km;
+                    sq_sum += km * km;
+                }
+                #pragma unroll
+                for (int mask = 16; mask > 0; mask >>= 1) {
+                    sq_sum += __shfl_xor_sync(0xffffffffu, sq_sum, mask);
+                }
+                const float inv_rms = rsqrtf(sq_sum / (float)D_idx + k_eps);
+                for (int d = lane; d < D_idx; d += 32) {
+                    float kn = s_vec[d] * inv_rms * (1.0f + bf16_to_f32(k_ln_w[d]));
+                    s_vec[d] = bf16_to_f32(f32_to_bf16(kn));
+                }
+                __syncwarp();
+
+                const bf16_t* c_g0 = step_window + (long long)(g * C) * state_dim + D_idx;
+                const bf16_t* s_g0 = c_g0 + rope_dim;
+                bf16_t* bk_dst = block_keys + (long long)blk_idx * D_idx;
+                for (int d = lane; d < D_idx; d += 32) {
+                    float out_v;
+                    if (d < half_rope) {
+                        float p1 = bf16_to_f32(f32_to_bf16(s_vec[d] * bf16_to_f32(c_g0[d])));
+                        float p2 = bf16_to_f32(f32_to_bf16((-s_vec[d + half_rope]) * bf16_to_f32(s_g0[d])));
+                        out_v = p1 + p2;
+                    } else if (d < rope_dim) {
+                        float p1 = bf16_to_f32(f32_to_bf16(s_vec[d] * bf16_to_f32(c_g0[d])));
+                        float p2 = bf16_to_f32(f32_to_bf16(s_vec[d - half_rope] * bf16_to_f32(s_g0[d])));
+                        out_v = p1 + p2;
+                    } else {
+                        out_v = s_vec[d];
+                    }
+                    bk_dst[d] = f32_to_bf16(out_v);
+                }
+                __syncwarp();
+            }
+        }
+
+        if (M == 1) {
+            const int new_tail_len = total_items % C;
+            const int start_slot = n_new_blocks * C;
+            for (int s = 0; s < C; ++s) {
+                const long long dst_off = (long long)s * state_dim;
+                if (s < new_tail_len) {
+                    const long long src_off = (long long)(start_slot + s) * state_dim;
+                    for (int col = lane; col < state_dim; col += 32) {
+                        tail_row[dst_off + col] = step_window[src_off + col];
+                    }
+                } else {
+                    for (int col = lane; col < state_dim; col += 32) {
+                        tail_row[dst_off + col] = (bf16_t)0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// QSA compressed-block ReLU scoring (`D_idx <= 256`, `D_idx % 32 == 0`)
+// Grid: `((max_blocks + 3) / 4, 1, 1)`, Block: `128` (4 warps, 1 block key per warp shared across M queries)
+extern "C" __global__ void qsa_score_blocks_kernel(
+    const bf16_t* __restrict__ q_rot_bf16, // [M, H_idx, D_idx] contiguous
+    const bf16_t* __restrict__ block_keys, // [max_blocks, D_idx] contiguous
+    const int* __restrict__ past_len_ptr,  // [1] GPU int32
+    float* __restrict__ scores_out,        // [M, max_blocks] contiguous
+    int M,
+    int H_idx,
+    int D_idx,
+    int C,
+    int max_blocks,
+    float inv_sqrt_d
+) {
+    __shared__ float s_q[32][256];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int total_mh = M * H_idx;
+    const bool use_smem = (total_mh <= 32 && D_idx <= 256);
+
+    if (use_smem) {
+        const int total_q = total_mh * D_idx;
+        for (int idx = tid; idx < total_q; idx += 128) {
+            const int mh = idx / D_idx;
+            const int d = idx % D_idx;
+            s_q[mh][d] = bf16_to_f32(q_rot_bf16[idx]);
+        }
+    }
+    __syncthreads();
+
+    const int b = blockIdx.x * 4 + warp_id;
+    if (b >= max_blocks) return;
+
+    const float neg_inf = __int_as_float(0xff800000u);
+    const int past_len = *past_len_ptr;
+    const int max_complete = (past_len + M) / C;
+    if (b >= max_complete) {
+        if (lane == 0) {
+            for (int m = 0; m < M; ++m) {
+                scores_out[(long long)m * max_blocks + b] = neg_inf;
+            }
+        }
+        return;
+    }
+
+    const int e_per_lane = D_idx >> 5;
+    const bf16_t* bk_ptr = block_keys + (long long)b * D_idx;
+    float kf[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i < e_per_lane) {
+            kf[i] = bf16_to_f32(__ldg(&bk_ptr[lane + (i << 5)]));
+        } else {
+            kf[i] = 0.0f;
+        }
+    }
+
+    for (int m = 0; m < M; ++m) {
+        const int complete_m = (past_len + m + 1) / C;
+        if (b >= complete_m) {
+            if (lane == 0) {
+                scores_out[(long long)m * max_blocks + b] = neg_inf;
+            }
+            continue;
+        }
+        float sum_relu = 0.0f;
+        for (int h = 0; h < H_idx; ++h) {
+            const int mh = m * H_idx + h;
+            float dot = 0.0f;
+            if (use_smem) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (i < e_per_lane) {
+                        dot += s_q[mh][lane + (i << 5)] * kf[i];
+                    }
+                }
+            } else {
+                const bf16_t* qr = q_rot_bf16 + (long long)mh * D_idx;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (i < e_per_lane) {
+                        dot += bf16_to_f32(__ldg(&qr[lane + (i << 5)])) * kf[i];
+                    }
+                }
+            }
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+            }
+            if (dot > 0.0f) {
+                sum_relu += dot;
+            }
+        }
+        if (lane == 0) {
+            scores_out[(long long)m * max_blocks + b] = sum_relu * inv_sqrt_d;
+        }
+    }
+}
+
+// QSA Sparse Split-K Online-Softmax GQA Flash-Decoding (`BF16` KV cache)
+// Attends ONLY to `K_grp` selected `C`-token blocks + up to `C - 1` incomplete tail tokens!
+extern "C" __global__ void static_qsa_gqa_decode_split_kernel(
+    const bf16_t* __restrict__ q_bf16,        // [1, H_q, M, D] contiguous
+    const bf16_t* __restrict__ k_buf,         // [1, H_kv, max_seq, D] contiguous
+    const bf16_t* __restrict__ v_buf,         // [1, H_kv, max_seq, D] contiguous
+    const long long* __restrict__ top_groups, // [M, K_grp] contiguous int64
+    const float* __restrict__ top_vals,       // [M, K_grp] contiguous fp32
+    const int* __restrict__ past_len_ptr,     // [1] GPU int32
+    float* __restrict__ partial_lse,          // [M * H_q, NUM_SPLITS]
+    float* __restrict__ partial_out,          // [M * H_q, NUM_SPLITS, D]
+    int H_q,
+    int H_kv,
+    int M,
+    int D,
+    int max_seq,
+    int num_splits,
+    int C,
+    int K_grp,
+    float scaling
+) {
+    const int qm_idx = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int m = qm_idx / H_q;
+    const int qh = qm_idx % H_q;
+    const int n_rep = H_q / H_kv;
+    const int kh = qh / n_rep;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int e_per_lane = D >> 5;
+
+    const int past_len = *past_len_ptr;
+    const int end_k = past_len + m + 1;
+    const int complete_groups = end_k / C;
+    const int tail_start = complete_groups * C;
+    const int tail_len = end_k - tail_start;
+    const int grp_tokens = K_grp * C;
+    const int total_v = grp_tokens + tail_len;
+    const int chunk = (total_v + num_splits - 1) / num_splits;
+    const int v_begin = split_id * chunk;
+    const int v_end = (v_begin + chunk < total_v) ? (v_begin + chunk) : total_v;
+
+    const int split_linear = qm_idx * num_splits + split_id;
+    if (chunk <= 0 || v_begin >= v_end || end_k <= 0) {
+        if (tid == 0) {
+            partial_lse[split_linear] = -1e30f;
+        }
+        return;
+    }
+
+    float q_reg[16];
+    const long long q_base = ((long long)qh * (long long)M + (long long)m) * (long long)D;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            q_reg[i] = bf16_to_f32(q_bf16[q_base + lane + (i << 5)]) * scaling;
+        } else {
+            q_reg[i] = 0.0f;
+        }
+    }
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float acc_w[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        acc_w[i] = 0.0f;
+    }
+
+    const long long kv_head_base = (long long)kh * (long long)max_seq * (long long)D;
+    const long long tg_row_base = (long long)m * (long long)K_grp;
+    for (int v = v_begin + warp_id; v < v_end; v += 4) {
+        int kp;
+        if (v < grp_tokens) {
+            const int j = v / C;
+            const int c_off = v % C;
+            const float tv = __ldg(&top_vals[tg_row_base + j]);
+            const long long g = __ldg(&top_groups[tg_row_base + j]);
+            if (g < 0 || g >= (long long)complete_groups || !(tv > -1e29f)) {
+                continue;
+            }
+            kp = (int)g * C + c_off;
+        } else {
+            kp = tail_start + (v - grp_tokens);
+        }
+        if (kp < 0 || kp >= max_seq) continue;
+
+        const long long kp_base = kv_head_base + (long long)kp * (long long)D;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < e_per_lane) {
+                float kv = bf16_to_f32(__ldg(&k_buf[kp_base + lane + (i << 5)]));
+                dot += q_reg[i] * kv;
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+        }
+
+        const float m_new = fmaxf(m_w, dot);
+        const float exp_old = (m_w <= -1e29f) ? 0.0f : expf(m_w - m_new);
+        const float exp_cur = expf(dot - m_new);
+        l_w = l_w * exp_old + exp_cur;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < e_per_lane) {
+                float vv = bf16_to_f32(__ldg(&v_buf[kp_base + lane + (i << 5)]));
+                acc_w[i] = acc_w[i] * exp_old + exp_cur * vv;
+            }
+        }
+        m_w = m_new;
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_acc[4][512];
+    __shared__ float s_m_blk;
+    __shared__ float s_w[4];
+    __shared__ float s_inv_l;
+
+    if (lane == 0) {
+        s_m[warp_id] = m_w;
+        s_l[warp_id] = l_w;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            s_acc[warp_id][lane + (i << 5)] = acc_w[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float m_blk = -1e30f;
+        for (int w = 0; w < 4; ++w) {
+            if (s_l[w] > 0.0f && s_m[w] > m_blk) {
+                m_blk = s_m[w];
+            }
+        }
+        s_m_blk = m_blk;
+        if (m_blk <= -1e29f) {
+            partial_lse[split_linear] = -1e30f;
+            s_inv_l = 0.0f;
+            for (int w = 0; w < 4; ++w) s_w[w] = 0.0f;
+        } else {
+            float l_tot = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                float sc = (s_l[w] > 0.0f) ? expf(s_m[w] - m_blk) : 0.0f;
+                s_w[w] = sc;
+                l_tot += s_l[w] * sc;
+            }
+            partial_lse[split_linear] = m_blk + logf(fmaxf(l_tot, 1e-30f));
+            s_inv_l = 1.0f / fmaxf(l_tot, 1e-30f);
+        }
+    }
+    __syncthreads();
+
+    const float inv_l = s_inv_l;
+    if (inv_l > 0.0f) {
+        const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+        const long long out_base = (long long)split_linear * (long long)D;
+        for (int d = tid; d < D; d += 128) {
+            float sum_v = w0 * s_acc[0][d] + w1 * s_acc[1][d] + w2 * s_acc[2][d] + w3 * s_acc[3][d];
+            partial_out[out_base + d] = sum_v * inv_l;
+        }
+    }
+}
+
+// QSA Sparse Split-K Online-Softmax GQA Flash-Decoding with on-the-fly INT8 KV dequantization
+extern "C" __global__ void static_qsa_gqa_decode_split_int8_kernel(
+    const bf16_t* __restrict__ q_bf16,        // [1, H_q, M, D] contiguous
+    const signed char* __restrict__ k_buf,    // [1, H_kv, max_seq, D] contiguous int8
+    const signed char* __restrict__ v_buf,    // [1, H_kv, max_seq, D] contiguous int8
+    const float* __restrict__ k_scale,        // [1, H_kv, max_seq] contiguous fp32
+    const float* __restrict__ v_scale,        // [1, H_kv, max_seq] contiguous fp32
+    const long long* __restrict__ top_groups, // [M, K_grp] contiguous int64
+    const float* __restrict__ top_vals,       // [M, K_grp] contiguous fp32
+    const int* __restrict__ past_len_ptr,     // [1] GPU int32
+    float* __restrict__ partial_lse,          // [M * H_q, NUM_SPLITS]
+    float* __restrict__ partial_out,          // [M * H_q, NUM_SPLITS, D]
+    int H_q,
+    int H_kv,
+    int M,
+    int D,
+    int max_seq,
+    int num_splits,
+    int C,
+    int K_grp,
+    float scaling
+) {
+    const int qm_idx = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int m = qm_idx / H_q;
+    const int qh = qm_idx % H_q;
+    const int n_rep = H_q / H_kv;
+    const int kh = qh / n_rep;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int e_per_lane = D >> 5;
+
+    const int past_len = *past_len_ptr;
+    const int end_k = past_len + m + 1;
+    const int complete_groups = end_k / C;
+    const int tail_start = complete_groups * C;
+    const int tail_len = end_k - tail_start;
+    const int grp_tokens = K_grp * C;
+    const int total_v = grp_tokens + tail_len;
+    const int chunk = (total_v + num_splits - 1) / num_splits;
+    const int v_begin = split_id * chunk;
+    const int v_end = (v_begin + chunk < total_v) ? (v_begin + chunk) : total_v;
+
+    const int split_linear = qm_idx * num_splits + split_id;
+    if (chunk <= 0 || v_begin >= v_end || end_k <= 0) {
+        if (tid == 0) {
+            partial_lse[split_linear] = -1e30f;
+        }
+        return;
+    }
+
+    float q_reg[16];
+    const long long q_base = ((long long)qh * (long long)M + (long long)m) * (long long)D;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            q_reg[i] = bf16_to_f32(q_bf16[q_base + lane + (i << 5)]) * scaling;
+        } else {
+            q_reg[i] = 0.0f;
+        }
+    }
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float acc_w[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        acc_w[i] = 0.0f;
+    }
+
+    const long long kv_head_base = (long long)kh * (long long)max_seq * (long long)D;
+    const long long sc_head_base = (long long)kh * (long long)max_seq;
+    const long long tg_row_base = (long long)m * (long long)K_grp;
+    for (int v = v_begin + warp_id; v < v_end; v += 4) {
+        int kp;
+        if (v < grp_tokens) {
+            const int j = v / C;
+            const int c_off = v % C;
+            const float tv = __ldg(&top_vals[tg_row_base + j]);
+            const long long g = __ldg(&top_groups[tg_row_base + j]);
+            if (g < 0 || g >= (long long)complete_groups || !(tv > -1e29f)) {
+                continue;
+            }
+            kp = (int)g * C + c_off;
+        } else {
+            kp = tail_start + (v - grp_tokens);
+        }
+        if (kp < 0 || kp >= max_seq) continue;
+
+        const long long kp_base = kv_head_base + (long long)kp * (long long)D;
+        const float ks = __ldg(&k_scale[sc_head_base + kp]);
+        const float vs = __ldg(&v_scale[sc_head_base + kp]);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < e_per_lane) {
+                float kv = (float)(__ldg(&k_buf[kp_base + lane + (i << 5)]));
+                dot += q_reg[i] * kv;
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+        }
+        dot *= ks;
+
+        const float m_new = fmaxf(m_w, dot);
+        const float exp_old = (m_w <= -1e29f) ? 0.0f : expf(m_w - m_new);
+        const float exp_cur = expf(dot - m_new);
+        const float exp_cur_v = exp_cur * vs;
+        l_w = l_w * exp_old + exp_cur;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < e_per_lane) {
+                float vv = (float)(__ldg(&v_buf[kp_base + lane + (i << 5)]));
+                acc_w[i] = acc_w[i] * exp_old + exp_cur_v * vv;
+            }
+        }
+        m_w = m_new;
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_acc[4][512];
+    __shared__ float s_m_blk;
+    __shared__ float s_w[4];
+    __shared__ float s_inv_l;
+
+    if (lane == 0) {
+        s_m[warp_id] = m_w;
+        s_l[warp_id] = l_w;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            s_acc[warp_id][lane + (i << 5)] = acc_w[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float m_blk = -1e30f;
+        for (int w = 0; w < 4; ++w) {
+            if (s_l[w] > 0.0f && s_m[w] > m_blk) {
+                m_blk = s_m[w];
+            }
+        }
+        s_m_blk = m_blk;
+        if (m_blk <= -1e29f) {
+            partial_lse[split_linear] = -1e30f;
+            s_inv_l = 0.0f;
+            for (int w = 0; w < 4; ++w) s_w[w] = 0.0f;
+        } else {
+            float l_tot = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                float sc = (s_l[w] > 0.0f) ? expf(s_m[w] - m_blk) : 0.0f;
+                s_w[w] = sc;
+                l_tot += s_l[w] * sc;
+            }
+            partial_lse[split_linear] = m_blk + logf(fmaxf(l_tot, 1e-30f));
+            s_inv_l = 1.0f / fmaxf(l_tot, 1e-30f);
+        }
+    }
+    __syncthreads();
+
+    const float inv_l = s_inv_l;
+    if (inv_l > 0.0f) {
+        const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+        const long long out_base = (long long)split_linear * (long long)D;
+        for (int d = tid; d < D; d += 128) {
+            float sum_v = w0 * s_acc[0][d] + w1 * s_acc[1][d] + w2 * s_acc[2][d] + w3 * s_acc[3][d];
+            partial_out[out_base + d] = sum_v * inv_l;
+        }
+    }
+}
 """
 
 _COMPILED_STATIC_ATTN: Dict[int, Dict[str, Any]] = {}
@@ -546,6 +1164,10 @@ def _get_static_attn_kernels(device: torch.device) -> Dict[str, Any]:
                 "static_gqa_decode_reduce_kernel",
                 "static_kv_write_int8_kernel",
                 "static_gqa_decode_split_int8_kernel",
+                "qsa_prep_and_update_blocks_kernel",
+                "qsa_score_blocks_kernel",
+                "static_qsa_gqa_decode_split_kernel",
+                "static_qsa_gqa_decode_split_int8_kernel",
             ],
         )
         kd["libcuda"] = libcuda
@@ -765,6 +1387,352 @@ def static_kv_write_and_gqa_decode_cuda(
     return out_bf16
 
 
+_QSA_ATTN_WS: Dict[int, Dict[str, Any]] = {}
+
+
+def _get_qsa_attn_workspace(
+    device: torch.device,
+    max_blocks: int,
+    M: int,
+    H_idx: int,
+    D_idx: int,
+    K_grp: int,
+) -> Dict[str, Any]:
+    dev_idx = 0 if device.index is None else int(device.index)
+    ws = _QSA_ATTN_WS.get(dev_idx)
+    m_cap = max(MAX_FUSED_DECODE_TOKENS, int(M))
+    h_cap = max(8, int(H_idx))
+    d_cap = max(128, int(D_idx))
+    b_cap = max(512, int(max_blocks))
+    if (
+        ws is None
+        or int(ws["q_rot"].shape[0]) < m_cap
+        or int(ws["q_rot"].shape[1]) < h_cap
+        or int(ws["q_rot"].shape[2]) < d_cap
+    ):
+        ws = {
+            "q_rot": torch.empty((m_cap, h_cap, d_cap), dtype=torch.bfloat16, device=device),
+            "scores": {},
+            "topk": {},
+        }
+        _QSA_ATTN_WS[dev_idx] = ws
+
+    sc_key = (int(M), int(max_blocks))
+    if sc_key not in ws["scores"]:
+        ws["scores"][sc_key] = torch.empty((int(M), int(max_blocks)), dtype=torch.float32, device=device)
+
+    tk_key = (int(M), int(K_grp))
+    if tk_key not in ws["topk"]:
+        ws["topk"][tk_key] = (
+            torch.empty((int(M), int(K_grp)), dtype=torch.float32, device=device),
+            torch.empty((int(M), int(K_grp)), dtype=torch.int64, device=device),
+        )
+    return ws
+
+
+def static_qsa_kv_write_and_gqa_decode_cuda(
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    qk_indexer_proj: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    q_ln_weight: torch.Tensor,
+    k_ln_weight: torch.Tensor,
+    q_ln_eps: float,
+    k_ln_eps: float,
+    qsa_block_keys: torch.Tensor,
+    qsa_tail_row: torch.Tensor,
+    qsa_step_window_row: torch.Tensor,
+    index_n_heads: int,
+    index_head_dim: int,
+    compress_ratio: int,
+    token_budget: int,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    past_len_gpu_i32: torch.Tensor,
+    scaling: float,
+    k_scale: Optional[torch.Tensor] = None,
+    v_scale: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """CUDA-Graph-safe QSA (`Qwen4MoeTextQSAIndexer`) sparse KV write + top-2048 block selection + Split-K GQA."""
+    dev = query_states.device
+    q_c = query_states if query_states.is_contiguous() else query_states.contiguous()
+    k_c = key_states if key_states.is_contiguous() else key_states.contiguous()
+    v_c = value_states if value_states.is_contiguous() else value_states.contiguous()
+    qk_c = qk_indexer_proj if qk_indexer_proj.is_contiguous() else qk_indexer_proj.contiguous()
+    cos_c = cos if cos.is_contiguous() else cos.contiguous()
+    sin_c = sin if sin.is_contiguous() else sin.contiguous()
+
+    _, H_q, M, D = q_c.shape
+    H_kv = int(k_c.shape[1])
+    max_seq = int(k_buf.shape[2])
+    total_qm = M * H_q
+    use_int8 = (k_buf.dtype == torch.int8)
+
+    H_idx = int(index_n_heads)
+    D_idx = int(index_head_dim)
+    C = int(compress_ratio)
+    rope_dim = int(cos_c.shape[-1])
+    max_blocks = int(qsa_block_keys.shape[0])
+    K_grp = min(max(1, int(token_budget) // C), max_blocks)
+
+    ws = _get_static_attn_workspace(dev, max_qm=total_qm, max_d=D)
+    qsa_ws = _get_qsa_attn_workspace(dev, max_blocks=max_blocks, M=M, H_idx=H_idx, D_idx=D_idx, K_grp=K_grp)
+    scores_buf: torch.Tensor = qsa_ws["scores"][(M, max_blocks)]
+    top_vals_buf, top_groups_buf = qsa_ws["topk"][(M, K_grp)]
+    q_rot_buf: torch.Tensor = qsa_ws["q_rot"]
+
+    kd = _get_static_attn_kernels(dev)
+    libcuda = kd["libcuda"]
+    stream_h = torch.cuda.current_stream(dev)._as_parameter_
+
+    # 1. Write new KV positions `[past_len .. past_len + M - 1]`
+    p_kn = ctypes.c_void_p(k_c.data_ptr())
+    p_vn = ctypes.c_void_p(v_c.data_ptr())
+    p_kb = ctypes.c_void_p(k_buf.data_ptr())
+    p_vb = ctypes.c_void_p(v_buf.data_ptr())
+    p_pl = ctypes.c_void_p(past_len_gpu_i32.data_ptr())
+    c_Hkv = ctypes.c_int(H_kv)
+    c_M = ctypes.c_int(M)
+    c_D = ctypes.c_int(D)
+    c_mseq = ctypes.c_int(max_seq)
+
+    if use_int8:
+        assert k_scale is not None and v_scale is not None
+        p_ks = ctypes.c_void_p(k_scale.data_ptr())
+        p_vs = ctypes.c_void_p(v_scale.data_ptr())
+        w_args = (ctypes.c_void_p * 11)(
+            ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_ks), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vs), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+        )
+        res = libcuda.cuLaunchKernel(
+            kd["static_kv_write_int8_kernel"].func,
+            H_kv * M, 1, 1,
+            32, 1, 1,
+            0,
+            stream_h,
+            w_args,
+            None,
+        )
+        if res != 0:
+            raise RuntimeError(f"static_kv_write_int8_kernel failed with CUDA error {res}")
+    else:
+        w_args = (ctypes.c_void_p * 9)(
+            ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+        )
+        tot_kv = H_kv * M * D
+        res = libcuda.cuLaunchKernel(
+            kd["static_kv_write_bf16_kernel"].func,
+            (tot_kv + 255) // 256, 1, 1,
+            256, 1, 1,
+            0,
+            stream_h,
+            w_args,
+            None,
+        )
+        if res != 0:
+            raise RuntimeError(f"static_kv_write_bf16_kernel failed with CUDA error {res}")
+
+    # 2. Fused QSA query RMSNorm+RoPE + compressed 4-token block pooling & tail update
+    p_qk = ctypes.c_void_p(qk_c.data_ptr())
+    p_cos = ctypes.c_void_p(cos_c.data_ptr())
+    p_sin = ctypes.c_void_p(sin_c.data_ptr())
+    p_qln = ctypes.c_void_p(q_ln_weight.data_ptr())
+    p_kln = ctypes.c_void_p(k_ln_weight.data_ptr())
+    p_qrot = ctypes.c_void_p(q_rot_buf.data_ptr())
+    p_tail = ctypes.c_void_p(qsa_tail_row.data_ptr())
+    p_swin = ctypes.c_void_p(qsa_step_window_row.data_ptr())
+    p_bkeys = ctypes.c_void_p(qsa_block_keys.data_ptr())
+    c_Hidx = ctypes.c_int(H_idx)
+    c_Didx = ctypes.c_int(D_idx)
+    c_roped = ctypes.c_int(rope_dim)
+    c_C = ctypes.c_int(C)
+    c_mblk = ctypes.c_int(max_blocks)
+    c_qeps = ctypes.c_float(float(q_ln_eps))
+    c_keps = ctypes.c_float(float(k_ln_eps))
+
+    prep_args = (ctypes.c_void_p * 18)(
+        ctypes.cast(ctypes.byref(p_qk), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_cos), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_sin), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_qln), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_kln), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_qrot), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_tail), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_swin), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_bkeys), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_Hidx), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_Didx), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_roped), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_C), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_mblk), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_qeps), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_keps), ctypes.c_void_p),
+    )
+    res = libcuda.cuLaunchKernel(
+        kd["qsa_prep_and_update_blocks_kernel"].func,
+        M * H_idx + 1, 1, 1,
+        32, 1, 1,
+        0,
+        stream_h,
+        prep_args,
+        None,
+    )
+    if res != 0:
+        raise RuntimeError(f"qsa_prep_and_update_blocks_kernel failed with CUDA error {res}")
+
+    # 3. Score all completed compressed blocks (`sum_h relu(q_h . k_blk) / sqrt(D_idx)`) + top-K group selection
+    p_scores = ctypes.c_void_p(scores_buf.data_ptr())
+    c_isqrtd = ctypes.c_float(float(1.0 / math.sqrt(D_idx)))
+    sc_args = (ctypes.c_void_p * 10)(
+        ctypes.cast(ctypes.byref(p_qrot), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_bkeys), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_scores), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_Hidx), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_Didx), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_C), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_mblk), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_isqrtd), ctypes.c_void_p),
+    )
+    res = libcuda.cuLaunchKernel(
+        kd["qsa_score_blocks_kernel"].func,
+        (max_blocks + 3) // 4, 1, 1,
+        128, 1, 1,
+        0,
+        stream_h,
+        sc_args,
+        None,
+    )
+    if res != 0:
+        raise RuntimeError(f"qsa_score_blocks_kernel failed with CUDA error {res}")
+
+    torch.topk(scores_buf, k=K_grp, dim=-1, out=(top_vals_buf, top_groups_buf))
+
+    # 4. Sparse Split-K Online-Softmax GQA over `K_grp * C` selected tokens + incomplete tail
+    p_q = ctypes.c_void_p(q_c.data_ptr())
+    p_tgrp = ctypes.c_void_p(top_groups_buf.data_ptr())
+    p_tval = ctypes.c_void_p(top_vals_buf.data_ptr())
+    p_lse = ctypes.c_void_p(ws["lse"].data_ptr())
+    p_pout = ctypes.c_void_p(ws["out"].data_ptr())
+    c_Hq = ctypes.c_int(H_q)
+    c_splits = ctypes.c_int(NUM_KV_SPLITS)
+    c_Kgrp = ctypes.c_int(K_grp)
+    c_sc = ctypes.c_float(float(scaling))
+
+    if use_int8:
+        s_args = (ctypes.c_void_p * 19)(
+            ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_ks), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vs), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tgrp), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tval), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_lse), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pout), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_splits), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_C), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Kgrp), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+        )
+        res = libcuda.cuLaunchKernel(
+            kd["static_qsa_gqa_decode_split_int8_kernel"].func,
+            total_qm, NUM_KV_SPLITS, 1,
+            128, 1, 1,
+            0,
+            stream_h,
+            s_args,
+            None,
+        )
+        if res != 0:
+            raise RuntimeError(f"static_qsa_gqa_decode_split_int8_kernel failed with CUDA error {res}")
+    else:
+        s_args = (ctypes.c_void_p * 17)(
+            ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tgrp), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tval), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_lse), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_pout), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_splits), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_C), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_Kgrp), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+        )
+        res = libcuda.cuLaunchKernel(
+            kd["static_qsa_gqa_decode_split_kernel"].func,
+            total_qm, NUM_KV_SPLITS, 1,
+            128, 1, 1,
+            0,
+            stream_h,
+            s_args,
+            None,
+        )
+        if res != 0:
+            raise RuntimeError(f"static_qsa_gqa_decode_split_kernel failed with CUDA error {res}")
+
+    # 5. Reduce splits -> `[1, M, H_q, D]` BF16
+    out_bf16 = torch.empty((1, M, H_q, D), dtype=torch.bfloat16, device=dev)
+    p_out = ctypes.c_void_p(out_bf16.data_ptr())
+    c_tqm = ctypes.c_int(total_qm)
+    r_args = (ctypes.c_void_p * 6)(
+        ctypes.cast(ctypes.byref(p_lse), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_pout), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_out), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_tqm), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_splits), ctypes.c_void_p),
+    )
+    res = libcuda.cuLaunchKernel(
+        kd["static_gqa_decode_reduce_kernel"].func,
+        total_qm, 1, 1,
+        256, 1, 1,
+        0,
+        stream_h,
+        r_args,
+        None,
+    )
+    if res != 0:
+        raise RuntimeError(f"static_gqa_decode_reduce_kernel failed with CUDA error {res}")
+
+    return out_bf16
+
+
 class _StaticGDNCacheLayerView:
     """Zero-overhead static view compatible with `_fast_gdn_forward` during CUDA Graph capture."""
 
@@ -919,6 +1887,18 @@ class CUDAGraphDecodeRunner:
         self._last_step_tokens: List[int] = []
         self._active_ple_embed_gpu: Optional[torch.Tensor] = None
 
+        # Static QSA (`Qwen4MoeTextQSAIndexer`) compressed block keys & tail slabs
+        self.qsa_layer_pos: Dict[int, int] = {}
+        self.qsa_block_keys: Dict[int, torch.Tensor] = {}
+        self.qsa_tail_slab: Optional[torch.Tensor] = None
+        self.qsa_step_window_slab: Optional[torch.Tensor] = None
+        self.max_qsa_blocks: int = 0
+        self.qsa_compress_ratio: int = 4
+        self.qsa_n_heads: int = 4
+        self.qsa_head_dim: int = 128
+        self.qsa_rope_dim: int = 64
+        self.qsa_token_budget: int = 2048
+
         # Tiny pinned -> GPU step control packet (`past_len_i32` + `input_ids_i64` + `pos_ids_i64`)
         self._past_len_gpu: Optional[torch.Tensor] = None
         self._ctrl_pinned_i64: Optional[torch.Tensor] = None
@@ -978,6 +1958,21 @@ class CUDAGraphDecodeRunner:
         _get_static_attn_kernels(self.device)
         _get_static_attn_workspace(self.device, max_qm=MAX_FUSED_DECODE_TOKENS * 32, max_d=512)
 
+    def _is_compressed_qsa_layer(self, idx: int) -> bool:
+        sa = getattr(self.layers[idx], "self_attn", None)
+        idxr = getattr(sa, "indexer", None) if sa is not None else None
+        return (
+            idxr is not None
+            and hasattr(idxr, "index_qk_proj")
+            and hasattr(idxr, "compress_ratio")
+            and hasattr(idxr, "q_layernorm")
+            and hasattr(idxr, "k_layernorm")
+            and int(getattr(idxr, "index_kv_heads", 1)) == 1
+            and int(getattr(idxr, "compress_ratio", 0)) >= 2
+            and int(getattr(idxr, "index_head_dim", 128)) <= 256
+            and int(getattr(idxr, "index_head_dim", 128)) % 32 == 0
+        )
+
     def _current_layout_signature(self) -> Tuple[Any, ...]:
         moe_sig = tuple(
             (
@@ -990,7 +1985,7 @@ class CUDAGraphDecodeRunner:
             )
             for idx, m in sorted(self.moe_experts_by_layer.items())
         )
-        return (self.max_seq_cap, moe_sig)
+        return (self.max_seq_cap, self.max_qsa_blocks, moe_sig)
 
     @property
     def active_graph_mode(self) -> str:
@@ -1022,6 +2017,11 @@ class CUDAGraphDecodeRunner:
         self.ple_conv_state = None
         self.ple_step_conv_buf = None
         self.ple_token_history = None
+        self.qsa_layer_pos.clear()
+        self.qsa_block_keys.clear()
+        self.qsa_tail_slab = None
+        self.qsa_step_window_slab = None
+        self.max_qsa_blocks = 0
         self._graph_pool = None
         self.max_seq_cap = 0
         self.requested_max_total_len = 0
@@ -1034,6 +2034,12 @@ class CUDAGraphDecodeRunner:
                 if idx in self.k_scales:
                     ks_t = self.k_scales[idx]
                     total_alloc += 2 * int(ks_t.shape[1]) * int(ks_t.element_size())
+            for bk_t in self.qsa_block_keys.values():
+                total_alloc += max(
+                    1,
+                    (int(bk_t.shape[1]) * int(bk_t.element_size()) + max(1, self.qsa_compress_ratio) - 1)
+                    // max(1, self.qsa_compress_ratio),
+                )
             return max(1, total_alloc)
 
         total = 0
@@ -1057,6 +2063,9 @@ class CUDAGraphDecodeRunner:
                     total += 2 * int(h_kv_attr) * (d_h + 4)  # K + V in int8 + fp32 scale per head
                 else:
                     total += 2 * int(h_kv_attr) * d_h * 2  # K + V in bf16
+                if self._is_compressed_qsa_layer(idx):
+                    c_rat = max(1, int(sa.indexer.compress_ratio))
+                    total += (int(sa.indexer.index_head_dim) * 2 + c_rat - 1) // c_rat
         return max(1, total)
 
     def _safe_allocatable_seq_cap(self, desired_cap: int, min_cap: int) -> int:
@@ -1072,6 +2081,7 @@ class CUDAGraphDecodeRunner:
                     *self.v_bufs.values(),
                     *self.k_scales.values(),
                     *self.v_scales.values(),
+                    *self.qsa_block_keys.values(),
                 )
             )
             usable_b = max(0, int(free_b) + cur_kv_b - 512 * (1024 ** 2))
@@ -1137,6 +2147,19 @@ class CUDAGraphDecodeRunner:
                 self.v_scales[idx] = new_vs
                 del old_vs
 
+        if self.qsa_block_keys:
+            c_rat = max(1, int(self.qsa_compress_ratio))
+            new_max_blks = (new_cap + c_rat - 1) // c_rat + 4
+            valid_blks = min(valid // c_rat, int(self.max_qsa_blocks))
+            for idx in list(self.qsa_block_keys.keys()):
+                old_bk = self.qsa_block_keys[idx]
+                new_bk = torch.zeros((new_max_blks, int(old_bk.shape[1])), dtype=old_bk.dtype, device=self.device)
+                if valid_blks > 0:
+                    new_bk[:valid_blks].copy_(old_bk[:valid_blks])
+                self.qsa_block_keys[idx] = new_bk
+                del old_bk
+            self.max_qsa_blocks = new_max_blks
+
         self.max_seq_cap = new_cap
         return self.cur_seq_len + int(M) < self.max_seq_cap
 
@@ -1178,6 +2201,8 @@ class CUDAGraphDecodeRunner:
             self.v_bufs.clear()
             self.k_scales.clear()
             self.v_scales.clear()
+            self.qsa_block_keys.clear()
+            self.max_qsa_blocks = 0
             self.max_seq_cap = req_cap
 
         gdn_indices: List[int] = []
@@ -1322,6 +2347,71 @@ class CUDAGraphDecodeRunner:
                     self.ple_token_history = torch.full((1, ctx_len), eos_id, dtype=torch.long, device="cpu")
                 break
 
+        # Bind QSA (`Qwen4MoeTextQSAIndexer`) compressed block keys + incomplete group tails
+        qsa_indices = [idx for idx in range(self.num_layers) if self._is_compressed_qsa_layer(idx)]
+        if qsa_indices:
+            idxr0 = self.layers[qsa_indices[0]].self_attn.indexer
+            c_rat = int(idxr0.compress_ratio)
+            h_idx = int(idxr0.index_n_heads)
+            d_idx = int(idxr0.index_head_dim)
+            budget = int(idxr0.token_budget)
+
+            c_layer0 = pkv_layers[qsa_indices[0]]
+            tail_dict0 = getattr(c_layer0, "compression_tails", None)
+            tail0 = tail_dict0.get("indexer") if isinstance(tail_dict0, dict) else None
+            if tail0 is not None and int(tail0.shape[-1]) > d_idx:
+                rope_dim = (int(tail0.shape[-1]) - d_idx) // 2
+            else:
+                dummy_h = torch.zeros((1, 1, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+                dummy_p = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+                cos_tmp, _ = self._compute_rotary(dummy_h, dummy_p)
+                rope_dim = int(cos_tmp.shape[-1])
+
+            self.qsa_compress_ratio = c_rat
+            self.qsa_n_heads = h_idx
+            self.qsa_head_dim = d_idx
+            self.qsa_rope_dim = rope_dim
+            self.qsa_token_budget = budget
+
+            req_blks = (self.max_seq_cap + c_rat - 1) // c_rat + 4
+            if self.max_qsa_blocks < req_blks or len(self.qsa_block_keys) != len(qsa_indices):
+                self.invalidate_graphs()
+                self.qsa_block_keys.clear()
+                self.max_qsa_blocks = req_blks
+                for l_idx in qsa_indices:
+                    self.qsa_block_keys[l_idx] = torch.zeros(
+                        (req_blks, d_idx), dtype=torch.bfloat16, device=self.device
+                    )
+
+            state_dim = d_idx + 2 * rope_dim
+            n_qsa = len(qsa_indices)
+            win_len = c_rat + MAX_FUSED_DECODE_TOKENS
+            if self.qsa_tail_slab is None or tuple(self.qsa_tail_slab.shape) != (n_qsa, c_rat, state_dim):
+                self.invalidate_graphs()
+                self.qsa_tail_slab = torch.zeros((n_qsa, c_rat, state_dim), dtype=torch.bfloat16, device=self.device)
+                self.qsa_step_window_slab = torch.zeros(
+                    (n_qsa, win_len, state_dim), dtype=torch.bfloat16, device=self.device
+                )
+                self.qsa_layer_pos = {l_idx: q_pos for q_pos, l_idx in enumerate(qsa_indices)}
+
+            n_complete = int(seq_len) // c_rat
+            tail_len = int(seq_len) % c_rat
+            for q_pos, l_idx in enumerate(qsa_indices):
+                c_layer = pkv_layers[l_idx]
+                comp_dict = getattr(c_layer, "compressed_states", None)
+                tail_dict = getattr(c_layer, "compression_tails", None)
+                comp_src = comp_dict.get("indexer") if isinstance(comp_dict, dict) else None
+                tail_src = tail_dict.get("indexer") if isinstance(tail_dict, dict) else None
+                if n_complete > 0 and comp_src is not None:
+                    n_copy = min(n_complete, int(comp_src.shape[1]), self.max_qsa_blocks)
+                    self.qsa_block_keys[l_idx][:n_copy].copy_(comp_src[0, :n_copy])
+                if evict_source and isinstance(comp_dict, dict) and "indexer" in comp_dict:
+                    comp_dict["indexer"] = None
+                    del comp_src
+                self.qsa_tail_slab[q_pos].zero_()
+                if tail_len > 0 and tail_src is not None:
+                    self.qsa_tail_slab[q_pos, :tail_len].copy_(tail_src[0, :tail_len])
+
         self.cur_seq_len = int(seq_len)
         return True
 
@@ -1395,18 +2485,52 @@ class CUDAGraphDecodeRunner:
                 cos, sin = pos_embeddings
                 q_states, k_states = qwen4_rope(q_states, k_states, cos, sin)
 
-                attn_raw = static_kv_write_and_gqa_decode_cuda(
-                    query_states=q_states,
-                    key_states=k_states,
-                    value_states=v_states,
-                    k_buf=self.k_bufs[layer_idx],
-                    v_buf=self.v_bufs[layer_idx],
-                    past_len_gpu_i32=self._past_len_gpu,
-                    scaling=float(sa.scaling),
-                    sliding_window=0,
-                    k_scale=self.k_scales.get(layer_idx),
-                    v_scale=self.v_scales.get(layer_idx),
-                )
+                if (
+                    layer_idx in self.qsa_block_keys
+                    and self.qsa_tail_slab is not None
+                    and self.qsa_step_window_slab is not None
+                ):
+                    idxr = sa.indexer
+                    qk_proj = idxr.index_qk_proj(x_in)
+                    q_pos = self.qsa_layer_pos[layer_idx]
+                    attn_raw = static_qsa_kv_write_and_gqa_decode_cuda(
+                        query_states=q_states,
+                        key_states=k_states,
+                        value_states=v_states,
+                        qk_indexer_proj=qk_proj,
+                        cos=cos,
+                        sin=sin,
+                        q_ln_weight=idxr.q_layernorm.weight,
+                        k_ln_weight=idxr.k_layernorm.weight,
+                        q_ln_eps=float(getattr(idxr.q_layernorm, "eps", 1e-6)),
+                        k_ln_eps=float(getattr(idxr.k_layernorm, "eps", 1e-6)),
+                        qsa_block_keys=self.qsa_block_keys[layer_idx],
+                        qsa_tail_row=self.qsa_tail_slab[q_pos],
+                        qsa_step_window_row=self.qsa_step_window_slab[q_pos],
+                        index_n_heads=int(idxr.index_n_heads),
+                        index_head_dim=int(idxr.index_head_dim),
+                        compress_ratio=int(idxr.compress_ratio),
+                        token_budget=int(idxr.token_budget),
+                        k_buf=self.k_bufs[layer_idx],
+                        v_buf=self.v_bufs[layer_idx],
+                        past_len_gpu_i32=self._past_len_gpu,
+                        scaling=float(sa.scaling),
+                        k_scale=self.k_scales.get(layer_idx),
+                        v_scale=self.v_scales.get(layer_idx),
+                    )
+                else:
+                    attn_raw = static_kv_write_and_gqa_decode_cuda(
+                        query_states=q_states,
+                        key_states=k_states,
+                        value_states=v_states,
+                        k_buf=self.k_bufs[layer_idx],
+                        v_buf=self.v_bufs[layer_idx],
+                        past_len_gpu_i32=self._past_len_gpu,
+                        scaling=float(sa.scaling),
+                        sliding_window=0,
+                        k_scale=self.k_scales.get(layer_idx),
+                        v_scale=self.v_scales.get(layer_idx),
+                    )
                 attn_raw = attn_raw.reshape(*in_shape, -1)
                 attn_out = sa.o_proj(attn_raw * torch.sigmoid(gate))
             from runtime.qwen4_hc_kernels import qwen4_hc_residual_inject_cuda
@@ -1680,6 +2804,24 @@ class CUDAGraphDecodeRunner:
         conv_snap = self.conv_slab.clone() if self.conv_slab is not None else None
         rec_snap = self.rec_slab.clone() if self.rec_slab is not None else None
         ple_conv_snap = self.ple_conv_state.clone() if self.ple_conv_state is not None else None
+        qsa_tail_snap = self.qsa_tail_slab.clone() if self.qsa_tail_slab is not None else None
+        qsa_blk_snap: Dict[int, Tuple[int, int, torch.Tensor]] = {}
+        if self.qsa_block_keys:
+            c_rat = max(1, int(self.qsa_compress_ratio))
+            k_grp = min(max(1, int(self.qsa_token_budget) // c_rat), int(self.max_qsa_blocks))
+            _get_qsa_attn_workspace(
+                self.device,
+                max_blocks=int(self.max_qsa_blocks),
+                M=M,
+                H_idx=int(self.qsa_n_heads),
+                D_idx=int(self.qsa_head_dim),
+                K_grp=k_grp,
+            )
+            b0 = safe_past // c_rat
+            b_span = ((c_rat + M) // c_rat) + 2
+            for idx, bk in self.qsa_block_keys.items():
+                b1 = min(int(bk.shape[0]), b0 + b_span)
+                qsa_blk_snap[idx] = (b0, b1, bk[b0:b1].clone())
 
         self._write_step_inputs(plan, [1] * M, safe_past)
         embed_fn = self.model.get_input_embeddings()
@@ -1902,6 +3044,10 @@ class CUDAGraphDecodeRunner:
             self.rec_slab.copy_(rec_snap)
         if ple_conv_snap is not None and self.ple_conv_state is not None:
             self.ple_conv_state.copy_(ple_conv_snap)
+        if qsa_tail_snap is not None and self.qsa_tail_slab is not None:
+            self.qsa_tail_slab.copy_(qsa_tail_snap)
+        for idx, (b0, b1, bk_saved) in qsa_blk_snap.items():
+            self.qsa_block_keys[idx][b0:b1].copy_(bk_saved)
         self.cur_seq_len = saved_past
 
         self._plans_by_m[M] = plan
@@ -2042,6 +3188,16 @@ class CUDAGraphDecodeRunner:
             if M > 1 and self.ple_conv_state is not None and self.ple_step_conv_buf is not None:
                 s_len = int(self.ple_conv_state.shape[-1])
                 self.ple_conv_state.copy_(self.ple_step_conv_buf[..., v_add : v_add + s_len])
+            if M > 1 and self.qsa_tail_slab is not None and self.qsa_step_window_slab is not None:
+                c_rat = max(1, int(self.qsa_compress_ratio))
+                tot_valid = (int(self.cur_seq_len) % c_rat) + v_add
+                start_slot = (tot_valid // c_rat) * c_rat
+                new_tail_len = tot_valid % c_rat
+                self.qsa_tail_slab.zero_()
+                if new_tail_len > 0:
+                    self.qsa_tail_slab[:, :new_tail_len, :].copy_(
+                        self.qsa_step_window_slab[:, start_slot : start_slot + new_tail_len, :]
+                    )
             if self.ple_token_history is not None and v_add > 0 and self._last_step_tokens:
                 ctx_len = int(self.ple_token_history.shape[-1])
                 accepted = self._last_step_tokens[:v_add]

@@ -23,6 +23,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import gc
 import heapq
@@ -53,6 +54,7 @@ from runtime.speculative_vm import (
 from tensormmu.hardware_safety import FitAssessment, assess_cartridge_fit
 from tensormmu.tool_parser import (
     ParsedToolCall,
+    Qwen4NativeChatFormatter,
     ToolAwareStreamFilter,
     anthropic_messages_to_openai,
     extract_allowed_tool_names,
@@ -162,7 +164,7 @@ def _clone_cache_tree_to_device(
             _clone_cache_tree_to_device(x, target_dev, quantize_kv=quantize_kv, _attr_name=_attr_name) for x in obj
         )
     if isinstance(obj, dict):
-        return {
+        cloned_dict = {
             k: _clone_cache_tree_to_device(
                 v,
                 target_dev,
@@ -171,6 +173,9 @@ def _clone_cache_tree_to_device(
             )
             for k, v in obj.items()
         }
+        if isinstance(obj, collections.defaultdict):
+            return collections.defaultdict(obj.default_factory, cloned_dict)
+        return cloned_dict
     if isinstance(obj, set):
         return {_clone_cache_tree_to_device(x, target_dev, quantize_kv=quantize_kv, _attr_name=_attr_name) for x in obj}
     if hasattr(obj, "__dict__") and not isinstance(obj, torch.nn.Module):
@@ -336,44 +341,144 @@ class _IncrementalTokenTextDecoder:
 
 
 def _strip_known_special(text: str) -> str:
-    for sp in ("<bos>", "<eos>", "<end_of_turn>", "<turn|>", "<|eot_id|>", "<|im_end|>", "<pad>"):
+    for sp in ("<bos>", "<eos>", "<end_of_turn>", "<turn|>", "<|eot_id|>", "<|im_end|>", "<|endoftext|>", "<pad>"):
         text = text.replace(sp, "")
     return text
 
 
-def _split_thinking_and_answer(raw_ids: Sequence[int], tokenizer: Any) -> Tuple[Optional[str], str, str]:
-    """Extracts `(reasoning_or_None, answer_clean, raw_answer_with_special)` for Gemma 4 & Qwen3-Next."""
+def _tok_id_or_none(tokenizer: Any, tok_str: str) -> Optional[int]:
+    if tokenizer is None or not hasattr(tokenizer, "convert_tokens_to_ids"):
+        return None
+    unk = getattr(tokenizer, "unk_token_id", -1)
+    tid = tokenizer.convert_tokens_to_ids(tok_str)
+    if isinstance(tid, int) and tid >= 0 and tid != unk:
+        return int(tid)
+    return None
+
+
+def _split_thinking_and_answer(
+    raw_ids: Sequence[int],
+    tokenizer: Any,
+    prompt_opened_thought: bool = False,
+) -> Tuple[Optional[str], str, str]:
+    """Extracts `(reasoning_or_None, answer_clean, raw_answer_with_special)` for Qwen4, Qwen3-Next, and Gemma 4."""
     id_list = list(raw_ids)
+    if not id_list:
+        return None, "", ""
+
+    gemma_open_id = _tok_id_or_none(tokenizer, "<|channel>thought")
+    gemma_close_id = _tok_id_or_none(tokenizer, "<channel|>")
+    think_open_id = _tok_id_or_none(tokenizer, "<think>")
+    think_close_id = _tok_id_or_none(tokenizer, "</think>")
+    tool_open_ids = {
+        tid
+        for tid in (
+            _tok_id_or_none(tokenizer, "<tool_call>"),
+            _tok_id_or_none(tokenizer, "<|tool_call>"),
+        )
+        if tid is not None
+    }
+
+    # 1. Exact special-token ID split for Gemma 4 (`<channel|>`)
+    if gemma_close_id is not None and gemma_close_id in id_list:
+        pos = id_list.index(gemma_close_id)
+        t_ids = id_list[:pos]
+        if t_ids and gemma_open_id is not None and t_ids[0] == gemma_open_id:
+            t_ids = t_ids[1:]
+        ans_ids = id_list[pos + 1 :]
+        thought_clean = _strip_known_special(tokenizer.decode(t_ids, skip_special_tokens=True)).replace(
+            "<|channel>thought", ""
+        ).strip()
+        rest_clean = tokenizer.decode(ans_ids, skip_special_tokens=True).lstrip("\n")
+        rest_raw = tokenizer.decode(ans_ids, skip_special_tokens=False)
+        return (thought_clean if thought_clean else None), rest_clean, rest_raw
+
+    # 2. Exact special-token ID split for Qwen4 / Qwen3 (`</think>`, e.g. special token 248069)
+    if think_close_id is not None and think_close_id in id_list:
+        pos = id_list.index(think_close_id)
+        t_ids = id_list[:pos]
+        if t_ids and think_open_id is not None and t_ids[0] == think_open_id:
+            t_ids = t_ids[1:]
+        ans_ids = id_list[pos + 1 :]
+        thought_clean = _strip_known_special(tokenizer.decode(t_ids, skip_special_tokens=True)).replace(
+            "<think>", ""
+        ).strip()
+        rest_clean = tokenizer.decode(ans_ids, skip_special_tokens=True).lstrip("\n")
+        rest_raw = tokenizer.decode(ans_ids, skip_special_tokens=False)
+        return (thought_clean if thought_clean else None), rest_clean, rest_raw
+
     raw_with_spec = tokenizer.decode(id_list, skip_special_tokens=False)
     clean_full = tokenizer.decode(id_list, skip_special_tokens=True)
 
-    # Gemma 4 thinking block (`<|channel>thought...<channel|>`)
+    # 3. Text fallback when `<channel|>` or `</think>` is multi-token BPE text rather than a single special ID
     if "<channel|>" in raw_with_spec:
-        if "<|channel>thought" in raw_with_spec:
-            _, after_open = raw_with_spec.split("<|channel>thought", 1)
-        else:
-            after_open = raw_with_spec
+        after_open = (
+            raw_with_spec.split("<|channel>thought", 1)[1]
+            if "<|channel>thought" in raw_with_spec
+            else raw_with_spec
+        )
         thought_part, rest_raw = after_open.split("<channel|>", 1)
         thought_clean = _strip_known_special(thought_part).lstrip("\n").strip()
-        # Decode answer tokens cleanly if `<channel|>` is a single token ID
-        chan_id = tokenizer.convert_tokens_to_ids("<channel|>") if hasattr(tokenizer, "convert_tokens_to_ids") else -1
-        if isinstance(chan_id, int) and chan_id in id_list:
-            pos = id_list.index(chan_id)
-            rest_clean = tokenizer.decode(id_list[pos + 1 :], skip_special_tokens=True).lstrip("\n")
+        rest_clean = _strip_known_special(rest_raw).lstrip("\n")
+        return (thought_clean if thought_clean else None), rest_clean, rest_raw
+
+    if "</think>" in raw_with_spec:
+        after_open_raw = raw_with_spec.split("<think>", 1)[1] if "<think>" in raw_with_spec else raw_with_spec
+        thought_raw, rest_raw = after_open_raw.split("</think>", 1)
+        if "</think>" in clean_full:
+            after_open_clean = clean_full.split("<think>", 1)[1] if "<think>" in clean_full else clean_full
+            thought_part, rest_part = after_open_clean.split("</think>", 1)
+            thought_clean = thought_part.strip()
+            rest_clean = rest_part.lstrip("\n")
         else:
+            thought_clean = _strip_known_special(thought_raw).strip()
             rest_clean = _strip_known_special(rest_raw).lstrip("\n")
         return (thought_clean if thought_clean else None), rest_clean, rest_raw
 
-    # Qwen3 / DeepSeek thinking block (`<think>...</think>`)
-    if "</think>" in clean_full:
-        if "<think>" in clean_full:
-            _, after_open = clean_full.split("<think>", 1)
-        else:
-            after_open = clean_full
-        thought_part, rest_part = after_open.split("</think>", 1)
-        _, rest_raw = raw_with_spec.split("</think>", 1) if "</think>" in raw_with_spec else ("", rest_part)
-        thought_clean = thought_part.strip()
-        return (thought_clean if thought_clean else None), rest_part.lstrip("\n"), rest_raw
+    # 4. Unclosed thinking block (`</think>` omitted before `<tool_call>` or truncated at `max_tokens`/`<|im_end|>`)
+    opened_thought = bool(
+        prompt_opened_thought
+        or (think_open_id is not None and id_list[0] == think_open_id)
+        or (gemma_open_id is not None and id_list[0] == gemma_open_id)
+        or raw_with_spec.lstrip().startswith(("<think>", "<|channel>thought"))
+    )
+    if opened_thought:
+        tc_pos = next((i for i, t in enumerate(id_list) if t in tool_open_ids), None)
+        if tc_pos is not None:
+            t_ids = id_list[:tc_pos]
+            if t_ids and t_ids[0] in (think_open_id, gemma_open_id):
+                t_ids = t_ids[1:]
+            ans_ids = id_list[tc_pos:]
+            thought_clean = (
+                _strip_known_special(tokenizer.decode(t_ids, skip_special_tokens=True))
+                .replace("<think>", "")
+                .replace("<|channel>thought", "")
+                .strip()
+            )
+            rest_clean = tokenizer.decode(ans_ids, skip_special_tokens=True).lstrip("\n")
+            rest_raw = tokenizer.decode(ans_ids, skip_special_tokens=False)
+            return (thought_clean if thought_clean else None), rest_clean, rest_raw
+
+        for mk in ("<tool_call>", "<|tool_call>"):
+            mk_pos = raw_with_spec.find(mk)
+            if mk_pos != -1:
+                thought_raw = raw_with_spec[:mk_pos]
+                rest_raw = raw_with_spec[mk_pos:]
+                thought_clean = (
+                    _strip_known_special(thought_raw)
+                    .replace("<think>", "")
+                    .replace("<|channel>thought", "")
+                    .strip()
+                )
+                return (thought_clean if thought_clean else None), _strip_known_special(rest_raw).lstrip("\n"), rest_raw
+
+        thought_clean = (
+            _strip_known_special(clean_full)
+            .replace("<think>", "")
+            .replace("<|channel>thought", "")
+            .strip()
+        )
+        return (thought_clean if thought_clean else None), "", ""
 
     return None, clean_full, raw_with_spec
 
@@ -409,6 +514,7 @@ class TensorMMUEngine:
 
         self.model: Optional[torch.nn.Module] = None
         self.tokenizer: Any = None
+        self.qwen4_formatter: Optional[Qwen4NativeChatFormatter] = None
         self.paged_layers: Dict[int, Any] = {}
         self.lut_pool: Any = None
         self.ple_offloader: Any = None
@@ -633,6 +739,7 @@ class TensorMMUEngine:
             self.lut_pool = None
             self.model = None
             self.tokenizer = None
+            self.qwen4_formatter = None
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
@@ -743,6 +850,7 @@ class TensorMMUEngine:
 
             self.model = model
             self.tokenizer = tokenizer
+            self.qwen4_formatter = Qwen4NativeChatFormatter.try_from_cartridge(cart_dir, hf_tokenizer=tokenizer)
             self.paged_layers = paged_layers
             self.lut_pool = lut_pool
             self.ple_offloader = ple_off
@@ -891,6 +999,7 @@ class TensorMMUEngine:
             "has_eagle_draft_head": self.draft_head is not None,
             "has_native_mtp": self.native_mtp is not None,
             "has_lookahead_bank": self.lookahead_bank is not None,
+            "has_qwen4_native_encoder": self.qwen4_formatter is not None,
             "confidence_gated_moe": self.confidence_gated_moe,
             "hardware_fit": self.fit_assessment.to_dict() if self.fit_assessment is not None else None,
             "requests_served": self.requests_served,
@@ -904,11 +1013,24 @@ class TensorMMUEngine:
         tools: Optional[Sequence[Dict[str, Any]]] = None,
         tool_choice: Any = None,
         enable_thinking: bool = False,
+        reasoning_effort: Optional[str] = None,
     ) -> Tuple[torch.Tensor, bool]:
         """Formats `messages` + optional `tools` into token IDs; returns `(prompt_ids_gpu, tools_active)`."""
         self._last_shared_prefix_len = 0
         norm_tools, forced_instr = normalize_openai_tools(tools, tool_choice=tool_choice)
         norm_msgs = normalize_chat_messages_with_tools(messages, forced_tool_instruction=forced_instr)
+
+        if self.qwen4_formatter is not None:
+            tok_ids, sys_prefix_len = self.qwen4_formatter.encode_chat_prompt(
+                norm_msgs,
+                norm_tools,
+                enable_thinking=bool(enable_thinking),
+                reasoning_effort=reasoning_effort,
+            )
+            if sys_prefix_len >= _PREFIX_CACHE_MIN_TOKENS and len(tok_ids) > sys_prefix_len:
+                self._last_shared_prefix_len = sys_prefix_len
+            prompt_ids_gpu = torch.tensor([tok_ids], dtype=torch.long, device=self.device)
+            return prompt_ids_gpu, bool(norm_tools)
 
         if hasattr(self.tokenizer, "apply_chat_template") and getattr(self.tokenizer, "chat_template", None):
             tpl_kwargs: Dict[str, Any] = {
@@ -962,6 +1084,17 @@ class TensorMMUEngine:
                     out.add(int(tid))
         return out
 
+    def _resolve_tool_open_token_ids(self) -> Set[int]:
+        """Returns special token IDs that open a tool call (`<tool_call>`, `<|tool_call>`)."""
+        out: Set[int] = set()
+        if self.tokenizer is not None and hasattr(self.tokenizer, "convert_tokens_to_ids"):
+            unk = getattr(self.tokenizer, "unk_token_id", -1)
+            for tok_str in ("<tool_call>", "<|tool_call>"):
+                tid = self.tokenizer.convert_tokens_to_ids(tok_str)
+                if isinstance(tid, int) and tid >= 0 and tid != unk:
+                    out.add(int(tid))
+        return out
+
     def _prompt_opens_thought_block(self, prompt_ids: torch.Tensor) -> bool:
         """True iff the rendered prompt suffix actually ends inside an open `<think>` or `<|channel>thought` block."""
         if self.tokenizer is None or prompt_ids.numel() == 0:
@@ -982,6 +1115,9 @@ class TensorMMUEngine:
                 return cid, (close_ids if close_ids else [cid])
             tid = self.tokenizer.convert_tokens_to_ids("</think>")
             if isinstance(tid, int) and tid >= 0 and tid != unk:
+                if self.qwen4_formatter is not None:
+                    nl_ids = self.tokenizer.encode("\n", add_special_tokens=False)
+                    return tid, ([*nl_ids, int(tid)] if nl_ids else [int(tid)])
                 close_ids = self.tokenizer.encode("\n</think>\n\n", add_special_tokens=False)
                 return tid, (close_ids if close_ids else [tid])
         return None, []
@@ -1032,6 +1168,7 @@ class TensorMMUEngine:
 
         thought_end_id, force_close_ids = self._resolve_thought_close_spec(enable_thinking)
         thought_open_ids = self._resolve_thought_open_token_ids() if enable_thinking else set()
+        tool_open_ids = self._resolve_tool_open_token_ids() if tools_active else set()
         eff_think_budget = (
             int(thinking_token_budget)
             if thinking_token_budget is not None
@@ -1387,7 +1524,7 @@ class TensorMMUEngine:
                     and first_tok in thought_open_ids
                 ):
                     still_thinking = True
-                elif still_thinking and first_tok == thought_end_id:
+                elif still_thinking and (first_tok == thought_end_id or first_tok in tool_open_ids):
                     still_thinking = False
                 gen_ids.append(first_tok)
                 if on_step_tokens is not None:
@@ -1716,7 +1853,10 @@ class TensorMMUEngine:
                         emitted_visible.append(sampled_tok)
 
                 if emitted_visible:
-                    if still_thinking and thought_end_id in emitted_visible:
+                    if still_thinking and (
+                        thought_end_id in emitted_visible
+                        or any(t in tool_open_ids for t in emitted_visible)
+                    ):
                         still_thinking = False
                     gen_ids.extend(emitted_visible)
                     seq_ids.extend(emitted_visible)
@@ -2066,6 +2206,56 @@ def _resolve_thinking_options(body: Dict[str, Any], default_budget: int) -> Tupl
     return enable, max(256, budget)
 
 
+def _resolve_thinking_and_effort(
+    body: Dict[str, Any],
+    default_budget: int,
+    *,
+    is_qwen4: bool = False,
+    max_tokens: int = DEFAULT_AGENT_MAX_TOKENS,
+    has_tools: bool = False,
+) -> Tuple[bool, int, Optional[str]]:
+    """Resolves `(enable_thinking, thinking_budget, raw_reasoning_effort)` with Qwen4 adaptive-thinking defaults."""
+    ct_kwargs = body.get("chat_template_kwargs") or {}
+    anth_think = body.get("thinking")
+    has_explicit_enable = ("enable_thinking" in body) or ("enable_thinking" in ct_kwargs)
+    raw_effort_val = (
+        body.get("reasoning_effort")
+        if body.get("reasoning_effort") is not None
+        else ct_kwargs.get("reasoning_effort")
+    )
+    effort = str(raw_effort_val or "").strip().lower()
+    has_explicit_anth = isinstance(anth_think, dict) and ("type" in anth_think)
+
+    if has_explicit_enable:
+        enable = bool(body.get("enable_thinking", ct_kwargs.get("enable_thinking")))
+    elif is_qwen4 and not effort and not has_explicit_anth:
+        # Qwen4 trains with adaptive thinking ON (`reasoning_effort='high'`) by default;
+        # only auto-suppress on tiny non-tool auxiliary calls (e.g. `max_tokens <= 256` title generation).
+        enable = not (int(max_tokens) <= 256 and not has_tools)
+    else:
+        enable = False
+
+    budget = int(body.get("thinking_token_budget") or ct_kwargs.get("thinking_token_budget") or default_budget)
+
+    if effort in _EFFORT_TO_BUDGET:
+        enable = True
+        if body.get("thinking_token_budget") is None and ct_kwargs.get("thinking_token_budget") is None:
+            budget = _EFFORT_TO_BUDGET[effort]
+    elif effort in ("none", "off"):
+        enable = False
+
+    if isinstance(anth_think, dict):
+        t_mode = str(anth_think.get("type", "disabled")).lower()
+        if t_mode == "enabled":
+            enable = True
+            if anth_think.get("budget_tokens") is not None:
+                budget = int(anth_think["budget_tokens"])
+        elif t_mode == "disabled":
+            enable = False
+
+    return enable, max(256, budget), (effort or None)
+
+
 def _format_sse_event(event_name: str, payload: Dict[str, Any]) -> bytes:
     return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
@@ -2385,8 +2575,19 @@ def create_openai_web_app(
                 if not engine.is_ready:
                     return _not_ready_response(anthropic_format=False)
                 model_id = await _maybe_swap_model_locked(req_model)
+                enable_thinking, thinking_budget, eff_effort = _resolve_thinking_and_effort(
+                    body,
+                    engine.default_thinking_budget,
+                    is_qwen4=engine.qwen4_formatter is not None,
+                    max_tokens=max_tokens,
+                    has_tools=bool(allowed_tool_names),
+                )
                 prompt_ids, tools_active = engine.format_chat_prompt_ids(
-                    messages, tools=raw_tools, tool_choice=tool_choice, enable_thinking=enable_thinking
+                    messages,
+                    tools=raw_tools,
+                    tool_choice=tool_choice,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=eff_effort,
                 )
                 prompt_tok_cnt = int(prompt_ids.shape[-1])
                 is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (prompt_tok_cnt < 4096)
@@ -2412,7 +2613,10 @@ def create_openai_web_app(
                     ),
                 )
 
-            reasoning_txt, answer_txt, raw_ans_spec = _split_thinking_and_answer(stats.generated_ids, engine.tokenizer)
+            prompt_opened = bool(enable_thinking and engine._prompt_opens_thought_block(prompt_ids))
+            reasoning_txt, answer_txt, raw_ans_spec = _split_thinking_and_answer(
+                stats.generated_ids, engine.tokenizer, prompt_opened_thought=prompt_opened
+            )
             answer_txt, _ = _trim_at_stop_strings(answer_txt, stop_strings)
             parsed_tools: List[ParsedToolCall] = []
             if tools_active:
@@ -2420,6 +2624,7 @@ def create_openai_web_app(
                     answer_txt,
                     raw_with_special=raw_ans_spec,
                     allowed_tool_names=allowed_tool_names,
+                    tools=raw_tools,
                 )
 
             msg_obj: Dict[str, Any] = {
@@ -2474,8 +2679,19 @@ def create_openai_web_app(
 
         async with gpu_lock.acquire(priority=req_priority):
             model_id = await _maybe_swap_model_locked(req_model)
+            enable_thinking, thinking_budget, eff_effort = _resolve_thinking_and_effort(
+                body,
+                engine.default_thinking_budget,
+                is_qwen4=engine.qwen4_formatter is not None,
+                max_tokens=max_tokens,
+                has_tools=bool(allowed_tool_names),
+            )
             prompt_ids, tools_active = engine.format_chat_prompt_ids(
-                messages, tools=raw_tools, tool_choice=tool_choice, enable_thinking=enable_thinking
+                messages,
+                tools=raw_tools,
+                tool_choice=tool_choice,
+                enable_thinking=enable_thinking,
+                reasoning_effort=eff_effort,
             )
             prompt_tok_cnt = int(prompt_ids.shape[-1])
             is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (prompt_tok_cnt < 4096)
@@ -2498,11 +2714,13 @@ def create_openai_web_app(
 
             thought_end_id, _ = engine._resolve_thought_close_spec(enable_thinking)
             thought_open_ids = engine._resolve_thought_open_token_ids() if enable_thinking else set()
-            in_thought = (
+            tool_open_ids = engine._resolve_tool_open_token_ids() if tools_active else set()
+            prompt_opened_thought = bool(
                 thought_end_id is not None
                 and enable_thinking
                 and engine._prompt_opens_thought_block(prompt_ids)
             )
+            in_thought = prompt_opened_thought
             saw_first_tok = False
 
             def _push_cb(step_toks: List[int]) -> None:
@@ -2549,11 +2767,21 @@ def create_openai_web_app(
                             in_thought = True
                     ans_toks: List[int] = []
                     if in_thought:
-                        if thought_end_id in item:
-                            split_pos = item.index(thought_end_id)  # type: ignore[arg-type]
-                            r_delta = reason_dec.push(item[:split_pos], final=True).replace("<think>", "")
+                        end_pos = (
+                            item.index(thought_end_id)
+                            if (thought_end_id is not None and thought_end_id in item)
+                            else None
+                        )
+                        tc_pos = next((i for i, t in enumerate(item) if t in tool_open_ids), None)
+                        if end_pos is not None and (tc_pos is None or end_pos < tc_pos):
+                            r_delta = reason_dec.push(item[:end_pos], final=True).replace("<think>", "")
                             in_thought = False
-                            ans_toks = item[split_pos + 1 :]
+                            ans_toks = item[end_pos + 1 :]
+                        elif tc_pos is not None:
+                            r_delta = reason_dec.push(item[:tc_pos], final=True).replace("<think>", "")
+                            in_thought = False
+                            tool_filter.suppressed = True
+                            ans_toks = []
                         else:
                             r_delta = reason_dec.push(item, final=False).replace("<think>", "")
                         if r_delta:
@@ -2568,10 +2796,17 @@ def create_openai_web_app(
                     else:
                         ans_toks = item
 
-                    if not ans_toks:
+                    if not ans_toks or tool_filter.suppressed:
                         continue
-                    raw_delta = inc_dec.push(ans_toks, final=False)
-                    delta_txt = tool_filter.push_delta(raw_delta)
+                    tc_ans_pos = next((i for i, t in enumerate(ans_toks) if t in tool_open_ids), None)
+                    if tc_ans_pos is not None:
+                        pre_toks = ans_toks[:tc_ans_pos]
+                        raw_delta = inc_dec.push(pre_toks, final=True)
+                        delta_txt = tool_filter.push_delta(raw_delta) + tool_filter.flush()
+                        tool_filter.suppressed = True
+                    else:
+                        raw_delta = inc_dec.push(ans_toks, final=False)
+                        delta_txt = tool_filter.push_delta(raw_delta)
                     if stop_strings and delta_txt:
                         full_now = inc_dec.full_text
                         trimmed, matched = _trim_at_stop_strings(full_now, stop_strings)
@@ -2603,11 +2838,22 @@ def create_openai_web_app(
                 stats, finish_reason = await gen_fut
                 parsed_tools = []
                 if tools_active:
-                    _, full_ans, raw_ans_spec = _split_thinking_and_answer(stats.generated_ids, engine.tokenizer)
+                    _, full_ans, raw_ans_spec = _split_thinking_and_answer(
+                        stats.generated_ids,
+                        engine.tokenizer,
+                        prompt_opened_thought=prompt_opened_thought,
+                    )
+                    allow_unwrapped = bool(
+                        tool_filter.suppressed
+                        or "<tool_call>" in raw_ans_spec
+                        or "<|tool_call>" in raw_ans_spec
+                        or "<function=" in full_ans
+                    )
                     _, parsed_tools = parse_tool_calls_from_output(
                         full_ans,
                         raw_with_special=raw_ans_spec,
-                        allowed_tool_names=allowed_tool_names if tool_filter.suppressed else None,
+                        allowed_tool_names=allowed_tool_names if allow_unwrapped else None,
+                        tools=raw_tools,
                     )
 
                 if parsed_tools:
@@ -2671,15 +2917,22 @@ def create_openai_web_app(
         body = await request.json()
         anth_msgs = body.get("messages") or []
         canon_msgs = anthropic_messages_to_openai(body.get("system"), anth_msgs)
-        enable_thinking, _ = _resolve_thinking_options(body, engine.default_thinking_budget)
         async with gpu_lock.acquire(priority=0):
             if not engine.is_ready:
                 return _not_ready_response(anthropic_format=True)
+            enable_thinking, _, eff_effort = _resolve_thinking_and_effort(
+                body,
+                engine.default_thinking_budget,
+                is_qwen4=engine.qwen4_formatter is not None,
+                max_tokens=int(body.get("max_tokens") or engine.default_max_tokens),
+                has_tools=bool(body.get("tools")),
+            )
             prompt_ids, _ = engine.format_chat_prompt_ids(
                 canon_msgs,
                 tools=body.get("tools"),
                 tool_choice=body.get("tool_choice"),
                 enable_thinking=enable_thinking,
+                reasoning_effort=eff_effort,
             )
         return web.json_response({"input_tokens": int(prompt_ids.shape[-1])})
 
@@ -2718,8 +2971,19 @@ def create_openai_web_app(
                 if not engine.is_ready:
                     return _not_ready_response(anthropic_format=True)
                 model_id = await _maybe_swap_model_locked(req_model)
+                enable_thinking, thinking_budget, eff_effort = _resolve_thinking_and_effort(
+                    body,
+                    engine.default_thinking_budget,
+                    is_qwen4=engine.qwen4_formatter is not None,
+                    max_tokens=max_tokens,
+                    has_tools=bool(allowed_tool_names),
+                )
                 prompt_ids, tools_active = engine.format_chat_prompt_ids(
-                    canon_msgs, tools=raw_tools, tool_choice=tool_choice, enable_thinking=enable_thinking
+                    canon_msgs,
+                    tools=raw_tools,
+                    tool_choice=tool_choice,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=eff_effort,
                 )
                 in_toks = int(prompt_ids.shape[-1])
                 is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (in_toks < 4096)
@@ -2743,7 +3007,10 @@ def create_openai_web_app(
                     ),
                 )
 
-            reasoning_txt, answer_txt, raw_ans_spec = _split_thinking_and_answer(stats.generated_ids, engine.tokenizer)
+            prompt_opened_anth = bool(enable_thinking and engine._prompt_opens_thought_block(prompt_ids))
+            reasoning_txt, answer_txt, raw_ans_spec = _split_thinking_and_answer(
+                stats.generated_ids, engine.tokenizer, prompt_opened_thought=prompt_opened_anth
+            )
             answer_txt, matched_stop = _trim_at_stop_strings(answer_txt, stop_strings)
             parsed_tools = []
             if tools_active:
@@ -2751,6 +3018,7 @@ def create_openai_web_app(
                     answer_txt,
                     raw_with_special=raw_ans_spec,
                     allowed_tool_names=allowed_tool_names,
+                    tools=raw_tools,
                 )
 
             content_blocks: List[Dict[str, Any]] = []
@@ -2801,8 +3069,19 @@ def create_openai_web_app(
 
         async with gpu_lock.acquire(priority=req_priority):
             model_id = await _maybe_swap_model_locked(req_model)
+            enable_thinking, thinking_budget, eff_effort = _resolve_thinking_and_effort(
+                body,
+                engine.default_thinking_budget,
+                is_qwen4=engine.qwen4_formatter is not None,
+                max_tokens=max_tokens,
+                has_tools=bool(allowed_tool_names),
+            )
             prompt_ids, tools_active = engine.format_chat_prompt_ids(
-                canon_msgs, tools=raw_tools, tool_choice=tool_choice, enable_thinking=enable_thinking
+                canon_msgs,
+                tools=raw_tools,
+                tool_choice=tool_choice,
+                enable_thinking=enable_thinking,
+                reasoning_effort=eff_effort,
             )
             in_toks = int(prompt_ids.shape[-1])
             is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (in_toks < 4096)
@@ -2836,11 +3115,13 @@ def create_openai_web_app(
 
             thought_end_id, _ = engine._resolve_thought_close_spec(enable_thinking)
             thought_open_ids = engine._resolve_thought_open_token_ids() if enable_thinking else set()
-            in_thought = (
+            tool_open_ids = engine._resolve_tool_open_token_ids() if tools_active else set()
+            prompt_opened_thought = bool(
                 thought_end_id is not None
                 and enable_thinking
                 and engine._prompt_opens_thought_block(prompt_ids)
             )
+            in_thought = prompt_opened_thought
             saw_first_tok = False
             cur_block_idx = 0
             thought_block_open = False
@@ -2889,11 +3170,23 @@ def create_openai_web_app(
                             in_thought = True
                     ans_toks: List[int] = []
                     if in_thought:
-                        if thought_end_id in item:
-                            split_pos = item.index(thought_end_id)  # type: ignore[arg-type]
+                        end_pos = (
+                            item.index(thought_end_id)
+                            if (thought_end_id is not None and thought_end_id in item)
+                            else None
+                        )
+                        tc_pos = next((i for i, t in enumerate(item) if t in tool_open_ids), None)
+                        if end_pos is not None or tc_pos is not None:
+                            if end_pos is not None and (tc_pos is None or end_pos < tc_pos):
+                                split_pos = end_pos
+                                ans_toks = item[split_pos + 1 :]
+                            else:
+                                assert tc_pos is not None
+                                split_pos = tc_pos
+                                tool_filter.suppressed = True
+                                ans_toks = []
                             r_delta = reason_dec.push(item[:split_pos], final=True).replace("<think>", "")
                             in_thought = False
-                            ans_toks = item[split_pos + 1 :]
                             if r_delta:
                                 if not thought_block_open:
                                     await resp.write(
@@ -2964,10 +3257,17 @@ def create_openai_web_app(
                     else:
                         ans_toks = item
 
-                    if not ans_toks:
+                    if not ans_toks or tool_filter.suppressed:
                         continue
-                    raw_delta = inc_dec.push(ans_toks, final=False)
-                    delta_txt = tool_filter.push_delta(raw_delta)
+                    tc_ans_pos = next((i for i, t in enumerate(ans_toks) if t in tool_open_ids), None)
+                    if tc_ans_pos is not None:
+                        pre_toks = ans_toks[:tc_ans_pos]
+                        raw_delta = inc_dec.push(pre_toks, final=True)
+                        delta_txt = tool_filter.push_delta(raw_delta) + tool_filter.flush()
+                        tool_filter.suppressed = True
+                    else:
+                        raw_delta = inc_dec.push(ans_toks, final=False)
+                        delta_txt = tool_filter.push_delta(raw_delta)
                     if stop_strings and delta_txt:
                         full_now = inc_dec.full_text
                         trimmed, m_stop = _trim_at_stop_strings(full_now, stop_strings)
@@ -3043,11 +3343,22 @@ def create_openai_web_app(
                 stats, finish_reason = await gen_fut
                 parsed_tools = []
                 if tools_active:
-                    _, full_ans, raw_ans_spec = _split_thinking_and_answer(stats.generated_ids, engine.tokenizer)
+                    _, full_ans, raw_ans_spec = _split_thinking_and_answer(
+                        stats.generated_ids,
+                        engine.tokenizer,
+                        prompt_opened_thought=prompt_opened_thought,
+                    )
+                    allow_unwrapped = bool(
+                        tool_filter.suppressed
+                        or "<tool_call>" in raw_ans_spec
+                        or "<|tool_call>" in raw_ans_spec
+                        or "<function=" in full_ans
+                    )
                     _, parsed_tools = parse_tool_calls_from_output(
                         full_ans,
                         raw_with_special=raw_ans_spec,
-                        allowed_tool_names=allowed_tool_names if tool_filter.suppressed else None,
+                        allowed_tool_names=allowed_tool_names if allow_unwrapped else None,
+                        tools=raw_tools,
                     )
 
                 if parsed_tools:
