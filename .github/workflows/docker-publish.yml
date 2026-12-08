@@ -9,6 +9,7 @@ on:
     paths-ignore:
       - "docs/**"
       - "benchmarks/**"
+      - "deploy/**"
       - "*.md"
       - ".github/workflows/pages.yml"
   pull_request:
@@ -17,6 +18,7 @@ on:
     paths-ignore:
       - "docs/**"
       - "benchmarks/**"
+      - "deploy/**"
       - "*.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -37,14 +39,19 @@ jobs:
       packages: write
 
     steps:
-      - name: Free runner disk space for CUDA + PyTorch layers
+      - name: Ensure sufficient runner disk space
         run: |
-          sudo rm -rf /usr/share/dotnet \
-                      /usr/local/lib/android \
-                      /opt/ghc \
-                      /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h
+          avail_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          echo "Available root disk: ${avail_gb}G"
+          if [ "${avail_gb:-100}" -lt 40 ]; then
+            echo "Free disk < 40G; removing unused preinstalled SDKs in parallel..."
+            sudo rm -rf /usr/share/dotnet &
+            sudo rm -rf /usr/local/lib/android &
+            sudo rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL &
+            wait
+            sudo docker image prune --all --force || true
+            df -h /
+          fi
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,6 +75,7 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
+            type=ref,event=tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
@@ -79,7 +87,140 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha
+            ${{ github.event_name != 'pull_request' && format('type=registry,ref={0}/{1}:main', env.REGISTRY, github.repository) || '' }}
+          cache-to: |
+            type=gha,mode=max,ignore-error=true
+            ${{ github.event_name != 'pull_request' && 'type=inline' || '' }}
+
+      - name: Remove old package versions from GitHub Packages
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          KEEP_RECENT_SHA: "2"
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.parse
+
+          registry = os.environ["REGISTRY"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+          owner_type = os.environ.get("OWNER_TYPE", "User")
+          keep_recent_sha = int(os.environ.get("KEEP_RECENT_SHA", "2"))
+
+          pkg_name = repo.split("/", 1)[1] if "/" in repo else repo
+          encoded_pkg = urllib.parse.quote(pkg_name, safe="")
+          scope_prefix = "orgs" if owner_type.lower() == "organization" else "users"
+          base_endpoint = f"/{scope_prefix}/{owner}/packages/container/{encoded_pkg}/versions"
+
+          res = subprocess.run(
+              ["gh", "api", "--paginate", "--slurp", f"{base_endpoint}?per_page=100"],
+              capture_output=True,
+              text=True,
+          )
+          if res.returncode != 0:
+              print(f"::warning::Skipping GHCR cleanup (could not list versions): {res.stderr.strip()}")
+              sys.exit(0)
+
+          pages = json.loads(res.stdout or "[]")
+          versions = [v for page in pages for v in (page if isinstance(page, list) else [page])]
+          versions.sort(key=lambda v: v.get("created_at", ""), reverse=True)
+
+          kept_versions = []
+          candidates = []
+          sha_only_kept = 0
+
+          for v in versions:
+              tags = (v.get("metadata", {}).get("container", {}) or {}).get("tags") or []
+              non_sha_tags = [t for t in tags if not t.startswith("sha-")]
+              if non_sha_tags:
+                  kept_versions.append(v)
+              elif tags and sha_only_kept < keep_recent_sha:
+                  kept_versions.append(v)
+                  sha_only_kept += 1
+              else:
+                  candidates.append(v)
+
+          protected_digests = set()
+          inspect_all_ok = True
+          image_repo_lower = f"{registry}/{repo}".lower()
+
+          for v in kept_versions:
+              digest = v.get("name", "")
+              if not digest.startswith("sha256:"):
+                  continue
+              protected_digests.add(digest)
+              insp = subprocess.run(
+                  ["docker", "buildx", "imagetools", "inspect", "--raw", f"{image_repo_lower}@{digest}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if insp.returncode == 0 and insp.stdout.strip():
+                  try:
+                      manifest = json.loads(insp.stdout)
+                      for m in manifest.get("manifests") or []:
+                          if m.get("digest"):
+                              protected_digests.add(m["digest"])
+                  except json.JSONDecodeError:
+                      inspect_all_ok = False
+              else:
+                  inspect_all_ok = False
+
+          to_delete = []
+          for v in candidates:
+              digest = v.get("name", "")
+              tags = (v.get("metadata", {}).get("container", {}) or {}).get("tags") or []
+              if digest in protected_digests:
+                  continue
+              if not tags and not inspect_all_ok:
+                  continue
+              to_delete.append(v)
+
+          print(
+              f"GHCR versions: total={len(versions)}, keeping={len(versions) - len(to_delete)} "
+              f"(protected digests={len(protected_digests)}), deleting={len(to_delete)}"
+          )
+          if not to_delete:
+              sys.exit(0)
+
+          def delete_version(v):
+              vid = v["id"]
+              tags = (v.get("metadata", {}).get("container", {}) or {}).get("tags") or []
+              label = ",".join(tags) if tags else "untagged"
+              r = subprocess.run(
+                  ["gh", "api", "--method", "DELETE", f"{base_endpoint}/{vid}"],
+                  capture_output=True,
+                  text=True,
+              )
+              return vid, label, v.get("name", "")[:19], r.returncode, r.stderr.strip()
+
+          deleted = 0
+          forbidden = False
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+              for vid, label, short_dig, rc, err in pool.map(delete_version, to_delete):
+                  if rc == 0:
+                      deleted += 1
+                      print(f"  Deleted version {vid} ({label}, {short_dig})")
+                  else:
+                      if "403" in err or "Admin" in err:
+                          forbidden = True
+                      print(f"  Could not delete version {vid} ({label}): {err}")
+
+          if forbidden:
+              print(
+                  "::warning::GITHUB_TOKEN received 403 deleting GHCR package versions. "
+                  "Ensure this repository has 'Admin' role in Package Settings -> Manage Actions access."
+              )
+          print(f"GHCR cleanup complete: removed {deleted}/{len(to_delete)} old package versions.")
+          PY
