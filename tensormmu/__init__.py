@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def ensure_torch_cuda_nvrtc_utils() -> None:

@@ -18,7 +18,7 @@ This guide documents how TensorMMU compiles, quantizes, and serves **`Qwen/Qwen4
 4. **Layer-1 Hashed N-Gram Per-Layer Embedding (`PLE`):** A **`38.15 GiB`** `BF16` multi-head hashed N-gram lookup table + gated dilated depthwise convolution injected at Layer 1.
 5. **Native 4-Stream Multi-Token Prediction (`mtp.*`):** Official 1-layer sparse-MoE (`256` experts) speculative drafter operating directly on the 4-stream hyper-connection state.
 
-In naive `BF16`, loading `Qwen4-35B-A3B` + its N-gram PLE table requires **`> 110 GiB` of VRAM**. TensorMMU runs the entire model at **`114.8 – 128.3 tok/s`** inside **`17.73 GiB` VRAM** on a single 24 GB RTX 4090 — and scales down to **8 GB GPUs** via L2 Zero-Copy paging.
+In naive `BF16`, loading `Qwen4-35B-A3B` + its N-gram PLE table requires **`> 110 GiB` of VRAM**. TensorMMU runs the entire model at **`140.9 – 212.0 tok/s`** (`DFlash2` `block_size=8`) or **`114.8 – 128.3 tok/s`** (`NativeMTP` `K=2`) inside **`17.73 – 18.10 GiB` VRAM** on a single 24 GB RTX 4090 — and scales down to **8 GB GPUs** via L2 Zero-Copy paging.
 
 ---
 
@@ -78,9 +78,12 @@ Measured live inside Kubernetes on **WSL2 (`1× RTX 4090 24 GB`, `22.45 GiB` usa
 
 | Workload | Prompt Tokens | Cache State | TTFT | Decode Throughput | Notes |
 | :--- | ---: | :---: | ---: | ---: | :--- |
-| **Code Generation (`K=0`, raw)** | `~40` | Warm | `0.48 s` | **`91.82 tok/s`** (`10.89 ms/tok`) | No MTP drafting |
-| **Code Generation (`K=2` default)** | `~40` | Warm | **`0.29 s`** | **`128.31 tok/s`** (`7.79 ms/tok`) | `2.22–2.32 tok/step`, `78–84%` MTP accept |
-| **Medium Context Prose (`K=0` / `K=2`)** | `~2,600` | Warm | **`1.22 s`** | **`114.83 tok/s`** (`85.86` raw `K=0`) | **`~2,130` prefill tok/s** (`8.71 ms/tok` decode) |
+| **GSM8K Math Reasoning (`DFlash2` `B=8`, CoT)** | `~60` | Warm | `0.36 s` | **`211.99 tok/s`** (`4.72 ms/tok`) | **`5.95 tok/step`**, `72.1%` accept (`77.5` raw `K=0`) |
+| **HumanEval Python + CoT (`DFlash2` `B=8`, 1024 tok)** | `~75` | Warm | **`0.31 s`** | **`146.94 tok/s`** (`6.81 ms/tok`) | **`4.69 tok/step`**, `52.8%` accept (`83.3` raw `K=0`) |
+| **Code Generation — Dijkstra / LRU (`DFlash2` `B=8`)** | `~65` | Warm | `0.33 s` | **`140.89 – 146.54 tok/s`** | **`4.71–4.73 tok/step`**, `53.1–53.4%` accept |
+| **Code Generation (`K=0`, raw)** | `~40` | Warm | `0.48 s` | **`91.82 tok/s`** (`10.89 ms/tok`) | No drafting |
+| **Code Generation (`K=2` Native MTP)** | `~40` | Warm | **`0.29 s`** | **`128.31 tok/s`** (`7.79 ms/tok`) | `2.22–2.32 tok/step`, `78–84%` MTP accept |
+| **Medium Context Spec & Prose (`DFlash2` / `K=2`)** | `~2,600` | Warm | **`1.22 s`** | **`111.32 – 114.83 tok/s`** | **`~2,130` prefill tok/s** (`79.8–85.9` raw `K=0`) |
 | **18K Long Context (Cold)** | `~18,000` | Cold | **`10.46 s`** | **`61.77 tok/s`** | **`~1,720` prefill tok/s** (`2.3×` faster Tensor-Core + Split-V) |
 | **18K Long Context (Warm Prefix)** | `~18,000` | Warm (`CPU LRU`) | **`2.63 s`** | **`72.76 tok/s`** | `13.74 ms/tok`, `78.5%` MTP accept |
 | **55K Agent/Cron Context (Cold)** | `~55,000` | Cold | **`43.24 s`** | **`33.90 tok/s`** *(64-tok reply)* | `~1,270` prefill tok/s (`10.5×` faster vs `455.5s`); `19.85 GiB` peak VRAM |
