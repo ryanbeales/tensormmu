@@ -278,6 +278,7 @@ extern "C" __global__ void qwen3_next_gdn_splitv_prefill_kernel(
     const float* init_state_f32,            // [B, H, 128, V] or nullptr
     bf16_t* __restrict__ raw_out_bf16,      // [B, S, H, V]
     float* final_state_f32,                 // [B, H, 128, V] or nullptr
+    float* __restrict__ step_states_f32,    // [S, B, H, 128, V] or nullptr
     int B,
     int S,
     int H,
@@ -379,6 +380,13 @@ extern "C" __global__ void qwen3_next_gdn_splitv_prefill_kernel(
             out_acc = fmaf(sd, sq[d], out_acc);
         }
         raw_out_bf16[v_base + v_col] = f32_to_bf16(out_acc);
+        if (step_states_f32 != nullptr) {
+            const long long step_base = ((long long)t * (B * H) + bh) * 128LL * (long long)V;
+            #pragma unroll
+            for (int d = 0; d < 128; ++d) {
+                step_states_f32[step_base + (long long)d * V + v_col] = s_col[d];
+            }
+        }
         __syncwarp();
     }
 
@@ -390,16 +398,16 @@ extern "C" __global__ void qwen3_next_gdn_splitv_prefill_kernel(
     }
 }
 
-// Fuses fix_query_key_value_ordering + conv_state update/record + 4-tap depthwise conv1d + silu + beta/g!
+// Fuses QKVZ/BA ordering (Qwen3-Next interleaved or Qwen4 flat) + conv_state update/record + 4-tap depthwise conv1d + silu + beta/g!
 extern "C" __global__ void qwen3_next_gdn_prep_conv_kernel(
-    const bf16_t* __restrict__ proj_qkvz,          // [B, S, P_qkvz]
-    const bf16_t* __restrict__ proj_ba,            // [B, S, 2 * H_v]
+    const bf16_t* __restrict__ proj_qkvz,          // [B, S, P_qkvz] (row stride `qkvz_row_stride`)
+    const bf16_t* __restrict__ proj_ba,            // [B, S, 2 * H_v] (row stride `ba_row_stride`)
     bf16_t* __restrict__ conv_state,               // [B, conv_dim, 4] (updated in-place when !is_rec_past)
     bf16_t* __restrict__ step_conv_buf,            // [B, conv_dim, max_step_w] (written when is_rec_past)
     const bf16_t* __restrict__ conv_w,             // [conv_dim, 4]
     const bf16_t* __restrict__ conv_bias,          // [conv_dim] or nullptr
     const float* __restrict__ A_log_f32,           // [H_v]
-    const bf16_t* __restrict__ dt_bias_bf16,       // [H_v]
+    const float* __restrict__ dt_bias_f32,         // [H_v]
     bf16_t* __restrict__ q_out,                    // [B, S, H_k, K]
     bf16_t* __restrict__ k_out,                    // [B, S, H_k, K]
     bf16_t* __restrict__ v_out,                    // [B, S, H_v, V]
@@ -413,7 +421,10 @@ extern "C" __global__ void qwen3_next_gdn_prep_conv_kernel(
     int K,
     int V,
     int is_rec_past,
-    int step_conv_stride
+    int step_conv_stride,
+    int flat_layout,
+    int qkvz_row_stride,
+    int ba_row_stride
 ) {
     const int key_dim = H_k * K;
     const int value_dim = H_v * V;
@@ -426,34 +437,47 @@ extern "C" __global__ void qwen3_next_gdn_prep_conv_kernel(
     const int c = idx % conv_dim;
     const int n_rep = H_v / H_k;
     const int group_qkvz = 2 * K + 2 * n_rep * V;
-    const int P_qkvz = H_k * group_qkvz;
 
     // Decode channel mapping inside proj_qkvz[b, t, :]
     int qkvz_col = 0;
     int target_kind = 0; // 0=q, 1=k, 2=v
     int target_offset = 0;
-    if (c < key_dim) {
-        const int kh = c / K;
-        const int kd = c % K;
-        qkvz_col = kh * group_qkvz + kd;
-        target_kind = 0;
-        target_offset = c;
-    } else if (c < 2 * key_dim) {
-        const int c1 = c - key_dim;
-        const int kh = c1 / K;
-        const int kd = c1 % K;
-        qkvz_col = kh * group_qkvz + K + kd;
-        target_kind = 1;
-        target_offset = c1;
+    if (flat_layout) {
+        qkvz_col = c;
+        if (c < key_dim) {
+            target_kind = 0;
+            target_offset = c;
+        } else if (c < 2 * key_dim) {
+            target_kind = 1;
+            target_offset = c - key_dim;
+        } else {
+            target_kind = 2;
+            target_offset = c - 2 * key_dim;
+        }
     } else {
-        const int c2 = c - 2 * key_dim;
-        const int vh = c2 / V;
-        const int vd = c2 % V;
-        const int kh = vh / n_rep;
-        const int vr = vh % n_rep;
-        qkvz_col = kh * group_qkvz + 2 * K + vr * V + vd;
-        target_kind = 2;
-        target_offset = c2;
+        if (c < key_dim) {
+            const int kh = c / K;
+            const int kd = c % K;
+            qkvz_col = kh * group_qkvz + kd;
+            target_kind = 0;
+            target_offset = c;
+        } else if (c < 2 * key_dim) {
+            const int c1 = c - key_dim;
+            const int kh = c1 / K;
+            const int kd = c1 % K;
+            qkvz_col = kh * group_qkvz + K + kd;
+            target_kind = 1;
+            target_offset = c1;
+        } else {
+            const int c2 = c - 2 * key_dim;
+            const int vh = c2 / V;
+            const int vd = c2 % V;
+            const int kh = vh / n_rep;
+            const int vr = vh % n_rep;
+            qkvz_col = kh * group_qkvz + 2 * K + vr * V + vd;
+            target_kind = 2;
+            target_offset = c2;
+        }
     }
 
     const long long cs_base = (long long)idx * 4LL;
@@ -464,7 +488,7 @@ extern "C" __global__ void qwen3_next_gdn_prep_conv_kernel(
     x_win[3] = conv_state[cs_base + 3];
 
     for (int t = 0; t < S; ++t) {
-        const long long qkvz_base = ((long long)b * S + t) * (long long)P_qkvz;
+        const long long qkvz_base = ((long long)b * S + t) * (long long)qkvz_row_stride;
         x_win[4 + t] = proj_qkvz[qkvz_base + qkvz_col];
     }
 
@@ -507,29 +531,41 @@ extern "C" __global__ void qwen3_next_gdn_prep_conv_kernel(
 
     // Also extract z [B, S, H_v, V] on threads c < value_dim
     if (c < value_dim) {
-        const int vh = c / V;
-        const int vd = c % V;
-        const int kh = vh / n_rep;
-        const int vr = vh % n_rep;
-        const int z_col = kh * group_qkvz + 2 * K + n_rep * V + vr * V + vd;
+        int z_col;
+        if (flat_layout) {
+            z_col = conv_dim + c;
+        } else {
+            const int vh = c / V;
+            const int vd = c % V;
+            const int kh = vh / n_rep;
+            const int vr = vh % n_rep;
+            z_col = kh * group_qkvz + 2 * K + n_rep * V + vr * V + vd;
+        }
         for (int t = 0; t < S; ++t) {
             const long long bt = (long long)b * S + t;
-            z_out[bt * value_dim + c] = proj_qkvz[bt * (long long)P_qkvz + z_col];
+            z_out[bt * value_dim + c] = proj_qkvz[bt * (long long)qkvz_row_stride + z_col];
         }
     }
 
     // Also compute beta & g [B, S, H_v] on threads c < H_v
     if (c < H_v) {
         const int vh = c;
-        const int kh = vh / n_rep;
-        const int vr = vh % n_rep;
-        const int b_col = kh * (2 * n_rep) + vr;
-        const int a_col = kh * (2 * n_rep) + n_rep + vr;
+        int b_col;
+        int a_col;
+        if (flat_layout) {
+            b_col = vh;
+            a_col = H_v + vh;
+        } else {
+            const int kh = vh / n_rep;
+            const int vr = vh % n_rep;
+            b_col = kh * (2 * n_rep) + vr;
+            a_col = kh * (2 * n_rep) + n_rep + vr;
+        }
         const float neg_exp_A = -expf(A_log_f32[vh]);
-        const float dt_b = bf16_to_f32(dt_bias_bf16[vh]);
+        const float dt_b = dt_bias_f32[vh];
         for (int t = 0; t < S; ++t) {
             const long long bt = (long long)b * S + t;
-            const long long ba_base = bt * (long long)(2 * H_v);
+            const long long ba_base = bt * (long long)ba_row_stride;
             const float b_val = bf16_to_f32(proj_ba[ba_base + b_col]);
             const float a_val = bf16_to_f32(proj_ba[ba_base + a_col]);
             beta_out[bt * H_v + vh] = f32_to_bf16(1.0f / (1.0f + expf(-b_val)));
@@ -1270,9 +1306,9 @@ def qwen3_next_gated_delta_rule_cuda(
     c_neps = ctypes.c_float(float(norm_eps))
     c_gact = ctypes.c_int(int(gate_act_kind))
 
-    # Multi-SM Split-V Prefill Fastpath (`S >= 16, K == 128, V % 32 == 0`): 128 CTAs x 1 warp (zero barriers, zero spill!)
-    if S >= 16 and K == 128 and (V % 32) == 0 and step_states_out is None:
-        args_sv = (ctypes.c_void_p * 16)(
+    # Multi-SM Split-V Fastpath (`S >= 2, K == 128, V % 32 == 0`): 128 CTAs x 1 warp (100% SM occupancy, zero barriers, optional speculative `step_states_out`!)
+    if S >= 2 and K == 128 and (V % 32) == 0:
+        args_sv = (ctypes.c_void_p * 17)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_k), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_v), ctypes.c_void_p),
@@ -1281,6 +1317,7 @@ def qwen3_next_gated_delta_rule_cuda(
             ctypes.cast(ctypes.byref(p_init), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_out), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_fin), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_step), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_B), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_S), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_H), ctypes.c_void_p),
@@ -1350,6 +1387,15 @@ def qwen3_next_gated_delta_rule_cuda(
     return out, final_f32
 
 
+def _as_row_strided_3d_bf16(t: torch.Tensor, B: int, S: int) -> Tuple[torch.Tensor, int]:
+    if t.dtype != torch.bfloat16:
+        t = t.to(torch.bfloat16)
+    if t.ndim == 3 and int(t.stride(2)) == 1 and (B == 1 or int(t.stride(0)) == S * int(t.stride(1))):
+        return t, int(t.stride(1))
+    tc = t.contiguous()
+    return tc, int(tc.stride(1))
+
+
 def _launch_gdn_prep_conv_cuda(
     proj_qkvz: torch.Tensor,
     proj_ba: torch.Tensor,
@@ -1358,12 +1404,13 @@ def _launch_gdn_prep_conv_cuda(
     conv_w_2d: torch.Tensor,
     conv_bias: Optional[torch.Tensor],
     a_log_f32: torch.Tensor,
-    dt_bias_bf16: torch.Tensor,
+    dt_bias_f32: torch.Tensor,
     H_k: int,
     H_v: int,
     K: int,
     V: int,
     is_rec_past: bool,
+    flat_layout: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dev = proj_qkvz.device
     B, S, _ = proj_qkvz.shape
@@ -1379,8 +1426,8 @@ def _launch_gdn_prep_conv_cuda(
     libcuda = kd["libcuda"]
     stream_h = torch.cuda.current_stream(dev)._as_parameter_
 
-    qkvz_c = proj_qkvz if proj_qkvz.is_contiguous() else proj_qkvz.contiguous()
-    ba_c = proj_ba if proj_ba.is_contiguous() else proj_ba.contiguous()
+    qkvz_c, qkvz_st = _as_row_strided_3d_bf16(proj_qkvz, B, S)
+    ba_c, ba_st = _as_row_strided_3d_bf16(proj_ba, B, S)
 
     p_qkvz = ctypes.c_void_p(qkvz_c.data_ptr())
     p_ba = ctypes.c_void_p(ba_c.data_ptr())
@@ -1389,7 +1436,7 @@ def _launch_gdn_prep_conv_cuda(
     p_cw = ctypes.c_void_p(conv_w_2d.data_ptr())
     p_cb = ctypes.c_void_p(conv_bias.data_ptr() if conv_bias is not None else 0)
     p_alog = ctypes.c_void_p(a_log_f32.data_ptr())
-    p_dtb = ctypes.c_void_p(dt_bias_bf16.data_ptr())
+    p_dtb = ctypes.c_void_p(dt_bias_f32.data_ptr())
     p_qo = ctypes.c_void_p(q_out.data_ptr())
     p_ko = ctypes.c_void_p(k_out.data_ptr())
     p_vo = ctypes.c_void_p(v_out.data_ptr())
@@ -1405,8 +1452,11 @@ def _launch_gdn_prep_conv_cuda(
     c_V = ctypes.c_int(V)
     c_rec = ctypes.c_int(1 if is_rec_past else 0)
     c_stride = ctypes.c_int(int(step_conv_buf.shape[-1]) if step_conv_buf is not None else 0)
+    c_flat = ctypes.c_int(1 if flat_layout else 0)
+    c_qkvz_st = ctypes.c_int(qkvz_st)
+    c_ba_st = ctypes.c_int(ba_st)
 
-    args = (ctypes.c_void_p * 22)(
+    args = (ctypes.c_void_p * 25)(
         ctypes.cast(ctypes.byref(p_qkvz), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_ba), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_cs), ctypes.c_void_p),
@@ -1429,6 +1479,9 @@ def _launch_gdn_prep_conv_cuda(
         ctypes.cast(ctypes.byref(c_V), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_rec), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_stride), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_flat), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_qkvz_st), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_ba_st), ctypes.c_void_p),
     )
 
     conv_dim = 2 * H_k * K + H_v * V
@@ -1796,10 +1849,10 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
             if alog_f32 is None or alog_f32.device != hidden_states.device:
                 alog_f32 = self.A_log.float().contiguous()
                 self._nvm_alog_f32 = alog_f32
-            dtb_bf16 = getattr(self, "_nvm_dt_bias_bf16", None)
-            if dtb_bf16 is None or dtb_bf16.device != hidden_states.device:
-                dtb_bf16 = self.dt_bias.to(torch.bfloat16).contiguous()
-                self._nvm_dt_bias_bf16 = dtb_bf16
+            dtb_f32 = getattr(self, "_nvm_dt_bias_f32", None)
+            if dtb_f32 is None or dtb_f32.device != hidden_states.device:
+                dtb_f32 = self.dt_bias.float().contiguous()
+                self._nvm_dt_bias_f32 = dtb_f32
 
             B_cur = int(hidden_states.shape[0])
             step_conv_buf: Optional[torch.Tensor] = None
@@ -1843,7 +1896,7 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
                 conv_w_2d=cw_2d,
                 conv_bias=self.conv1d.bias,
                 a_log_f32=alog_f32,
-                dt_bias_bf16=dtb_bf16,
+                dt_bias_f32=dtb_f32,
                 H_k=self.num_k_heads,
                 H_v=self.num_v_heads,
                 K=self.head_k_dim,
@@ -1894,10 +1947,10 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
             if alog_f32 is None or alog_f32.device != hidden_states.device:
                 alog_f32 = self.A_log.float().contiguous()
                 self._nvm_alog_f32 = alog_f32
-            dtb_bf16 = getattr(self, "_nvm_dt_bias_bf16", None)
-            if dtb_bf16 is None or dtb_bf16.device != hidden_states.device:
-                dtb_bf16 = self.dt_bias.to(torch.bfloat16).contiguous()
-                self._nvm_dt_bias_bf16 = dtb_bf16
+            dtb_f32 = getattr(self, "_nvm_dt_bias_f32", None)
+            if dtb_f32 is None or dtb_f32.device != hidden_states.device:
+                dtb_f32 = self.dt_bias.float().contiguous()
+                self._nvm_dt_bias_f32 = dtb_f32
 
             B_cur = int(hidden_states.shape[0])
             if cache_layer is not None:
@@ -2188,15 +2241,14 @@ def install_qwen4_exp_fast_gdn(model: nn.Module, gdn_in_proj_dtype: Optional[str
             is_rec_past = False
             cache_layer = None
 
+        ck = int(self.conv_kernel_size)
+        proj_qkvz_flat: Optional[torch.Tensor] = None
+        proj_ba_flat: Optional[torch.Tensor] = None
         qkvz_quant = getattr(self, "_nvm_fused_qkvz_quant", None)
         fused_ba_w = getattr(self, "_nvm_fused_ba_w", None)
         if qkvz_quant is not None and fused_ba_w is not None:
-            proj_qkvz = qkvz_quant(hidden_states)
-            proj_ba = F.linear(hidden_states, fused_ba_w)
-            qkv_raw, z_raw = torch.split(proj_qkvz, self._nvm_fused_qkvz_splits, dim=-1)
-            b, a = torch.split(proj_ba, self._nvm_fused_ba_splits, dim=-1)
-            mixed_qkv = qkv_raw.transpose(1, 2)
-            z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
+            proj_qkvz_flat = qkvz_quant(hidden_states)
+            proj_ba_flat = F.linear(hidden_states, fused_ba_w)
         else:
             fused_w = getattr(self, "_nvm_fused_in_proj_w", None)
             if (
@@ -2252,24 +2304,132 @@ def install_qwen4_exp_fast_gdn(model: nn.Module, gdn_in_proj_dtype: Optional[str
             qkvz_quant = getattr(self, "_nvm_fused_qkvz_quant", None)
             fused_ba_w = getattr(self, "_nvm_fused_ba_w", None)
             if qkvz_quant is not None and fused_ba_w is not None:
-                proj_qkvz = qkvz_quant(hidden_states)
-                proj_ba = F.linear(hidden_states, fused_ba_w)
-                qkv_raw, z_raw = torch.split(proj_qkvz, self._nvm_fused_qkvz_splits, dim=-1)
-                b, a = torch.split(proj_ba, self._nvm_fused_ba_splits, dim=-1)
-                mixed_qkv = qkv_raw.transpose(1, 2)
-                z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
+                proj_qkvz_flat = qkvz_quant(hidden_states)
+                proj_ba_flat = F.linear(hidden_states, fused_ba_w)
             elif fused_w is not None and hidden_states.dtype == fused_w.dtype and hidden_states.device == fused_w.device:
                 proj_all = F.linear(hidden_states, fused_w)
-                qkv_raw, z_raw, b, a = torch.split(proj_all, self._nvm_fused_in_proj_splits, dim=-1)
-                mixed_qkv = qkv_raw.transpose(1, 2)
-                z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
-            else:
-                mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
-                z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
-                b = self.in_proj_b(hidden_states)
-                a = self.in_proj_a(hidden_states)
+                d_qkv_s, d_z_s, _, _ = self._nvm_fused_in_proj_splits
+                p_qkvz_dim = d_qkv_s + d_z_s
+                proj_qkvz_flat = proj_all[:, :, :p_qkvz_dim]
+                proj_ba_flat = proj_all[:, :, p_qkvz_dim:]
 
-        ck = int(self.conv_kernel_size)
+        # Fused NVRTC Decode & Speculative-Verification Fastpath (`1 <= M <= 16`, flat Qwen4 QKVZ/BA layout):
+        # Collapses ~18 PyTorch elementwise/transpose/contiguous/cuDNN-grouped-conv launches into 1 NVRTC kernel!
+        if (
+            proj_qkvz_flat is not None
+            and proj_ba_flat is not None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and conv_state is not None
+            and ck == 4
+            and 1 <= seq_len <= 16
+            and self.head_k_dim <= 128
+            and self.head_v_dim <= 256
+        ):
+            cw_2d = getattr(self, "_nvm_conv_w_2d", None)
+            if cw_2d is None or cw_2d.device != hidden_states.device:
+                cw_2d = self.conv1d.weight.squeeze(1).to(torch.bfloat16).contiguous()
+                self._nvm_conv_w_2d = cw_2d
+            cb_bf16 = None
+            if self.conv1d.bias is not None:
+                cb_bf16 = getattr(self, "_nvm_conv_b_bf16", None)
+                if cb_bf16 is None or cb_bf16.device != hidden_states.device:
+                    cb_bf16 = self.conv1d.bias.to(torch.bfloat16).contiguous()
+                    self._nvm_conv_b_bf16 = cb_bf16
+            alog_f32 = getattr(self, "_nvm_alog_f32", None)
+            if alog_f32 is None or alog_f32.device != hidden_states.device:
+                alog_f32 = self.A_log.float().contiguous()
+                self._nvm_alog_f32 = alog_f32
+            dtb_f32 = getattr(self, "_nvm_dt_bias_f32", None)
+            if dtb_f32 is None or dtb_f32.device != hidden_states.device:
+                dtb_f32 = self.dt_bias.float().contiguous()
+                self._nvm_dt_bias_f32 = dtb_f32
+
+            step_conv_buf_q4: Optional[torch.Tensor] = None
+            step_rec_buf_q4: Optional[torch.Tensor] = None
+            if is_rec_past and cache_layer is not None:
+                existing_cb = getattr(cache_layer, "_nvm_step_conv_states", None)
+                need_w = 4 + max(8, seq_len)
+                if (
+                    existing_cb is None
+                    or existing_cb.shape[0] != batch_size
+                    or existing_cb.shape[1] != self.conv_dim
+                    or existing_cb.shape[2] < 4 + seq_len
+                ):
+                    existing_cb = torch.empty(
+                        (batch_size, self.conv_dim, need_w),
+                        dtype=torch.bfloat16,
+                        device=hidden_states.device,
+                    )
+                    cache_layer._nvm_step_conv_states = existing_cb
+                step_conv_buf_q4 = existing_cb
+                cache_layer._nvm_step_conv_len = seq_len
+
+                if recurrent_state is not None and seq_len > 1:
+                    existing_rb = getattr(cache_layer, "_nvm_step_recurrent_states", None)
+                    req_shape = (seq_len, batch_size, self.num_v_heads, self.head_k_dim, self.head_v_dim)
+                    if existing_rb is None or existing_rb.shape[0] < seq_len or existing_rb.shape[1:] != req_shape[1:]:
+                        existing_rb = torch.empty(
+                            (max(8, seq_len), batch_size, self.num_v_heads, self.head_k_dim, self.head_v_dim),
+                            dtype=torch.float32,
+                            device=hidden_states.device,
+                        )
+                        cache_layer._nvm_step_recurrent_states = existing_rb
+                    step_rec_buf_q4 = existing_rb[:seq_len]
+                    cache_layer._nvm_step_recurrent_len = seq_len
+
+            q_c, k_c, v_c, z_c, g_c, beta_c = _launch_gdn_prep_conv_cuda(
+                proj_qkvz=proj_qkvz_flat,
+                proj_ba=proj_ba_flat,
+                conv_state=conv_state,
+                step_conv_buf=step_conv_buf_q4,
+                conv_w_2d=cw_2d,
+                conv_bias=cb_bf16,
+                a_log_f32=alog_f32,
+                dt_bias_f32=dtb_f32,
+                H_k=int(self.key_dim // self.head_k_dim),
+                H_v=int(self.num_v_heads),
+                K=int(self.head_k_dim),
+                V=int(self.head_v_dim),
+                is_rec_past=is_rec_past,
+                flat_layout=True,
+            )
+
+            g_act_kind = 1 if getattr(self.norm, "activation", "silu") == "sigmoid" else 0
+            core_attn_out, last_recurrent_state = qwen3_next_gated_delta_rule_cuda(
+                query=q_c,
+                key=k_c,
+                value=v_c,
+                g=g_c,
+                beta=beta_c,
+                initial_state=recurrent_state,
+                output_final_state=cache is not None,
+                use_qk_l2norm_in_kernel=True,
+                step_states_out=step_rec_buf_q4,
+                z_gate=z_c,
+                norm_weight=self.norm.weight,
+                norm_eps=float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6))),
+                inplace_initial_state=True,
+                gate_act_kind=g_act_kind,
+            )
+            if (
+                cache is not None
+                and last_recurrent_state is not None
+                and last_recurrent_state is not recurrent_state
+            ):
+                cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
+            return self.out_proj(core_attn_out.view(batch_size, seq_len, -1))
+
+        if proj_qkvz_flat is not None and proj_ba_flat is not None:
+            qkv_raw, z_raw = torch.split(proj_qkvz_flat, [self.conv_dim, self.value_dim], dim=-1)
+            b, a = torch.split(proj_ba_flat, [self.num_v_heads, self.num_v_heads], dim=-1)
+            mixed_qkv = qkv_raw.transpose(1, 2)
+            z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
+        else:
+            mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+            z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
+            b = self.in_proj_b(hidden_states)
+            a = self.in_proj_a(hidden_states)
         if conv_state is not None and seq_len == 1 and not is_rec_past:
             # Fast in-place single-token causal depthwise conv1d update on GPU (`~0.015 ms`, CUDA-Graph-safe)
             conv_state[:, :, :-1].copy_(conv_state[:, :, 1:].clone())

@@ -266,11 +266,16 @@ class _DFlashTargetTapHooks:
 
         for slot_i, lid in enumerate(drafter.target_layer_ids):
             next_hc = None
+            hook_target = dec_layers[lid]
             if self.hc_count > 1 and self.hc_tap_mode == "post_next_hc_mix":
                 if lid + 1 < len(dec_layers):
-                    next_hc = getattr(dec_layers[lid + 1], "attn_hyper_connection", None)
-                else:
-                    next_hc = final_mixer
+                    next_lyr = dec_layers[lid + 1]
+                    next_hc = getattr(next_lyr, "attn_hyper_connection", None)
+                    if next_hc is not None and getattr(next_lyr, "ple", None) is None:
+                        hook_target = next_hc
+                        next_hc = None
+                elif final_mixer is not None:
+                    hook_target = final_mixer
 
             def _make_hook(s_idx: int, nhc: Any):
                 def _fn(_mod: Any, _inp: Any, out: Any) -> None:
@@ -293,7 +298,7 @@ class _DFlashTargetTapHooks:
 
                 return _fn
 
-            self._handles.append(dec_layers[lid].register_forward_hook(_make_hook(slot_i, next_hc)))
+            self._handles.append(hook_target.register_forward_hook(_make_hook(slot_i, next_hc)))
 
     def arm(self, rel_start: int = 0) -> None:
         self.enabled = True
@@ -1025,7 +1030,8 @@ class TensorMMUEngine:
                 w_out = self.model(input_ids=w_ids, attention_mask=torch.ones_like(w_ids), use_cache=True)
                 runner_warm = getattr(self.model, "_nvm_graph_runner", None)
                 if runner_warm is not None and runner_warm.is_supported:
-                    warm_cap = 26624 if runner_warm._kv_bytes_per_token() <= 32768 else 8192
+                    env_warm_cap = os.environ.get("TMMU_WARM_KV_CAP", "").strip()
+                    warm_cap = int(env_warm_cap) if env_warm_cap else 4096
                     if runner_warm.bind_prefill_cache(
                         w_out.past_key_values, seq_len=2, max_total_len=max(32768, warm_cap), min_init_cap=warm_cap
                     ):

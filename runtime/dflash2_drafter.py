@@ -76,7 +76,7 @@ def contract_target_layer_hidden(
     hidden_states: torch.Tensor,
     hc_count: int,
     target_hidden_size: int,
-    hc_tap_mode: str = "layer_output_mean",
+    hc_tap_mode: str = "post_next_hc_mix",
     next_hc_module: Optional[nn.Module] = None,
 ) -> torch.Tensor:
     """Contracts a target layer output (`[B, T, D]` or 4-stream `[B, T, hc * D]`) to `[B, T, D]`."""
@@ -87,7 +87,7 @@ def contract_target_layer_hidden(
         if hc_tap_mode == "post_next_hc_mix" and next_hc_module is not None:
             out = next_hc_module(hidden_states)
             return out[0] if isinstance(out, tuple) else out
-        # Standard SGLang / SpecForge `hc_contract` (`layer_output_mean`): mean across HC streams in native dtype
+        # Optional `layer_output_mean` fallback: raw mean across HC streams in native dtype
         return hidden_states.unflatten(-1, (int(hc_count), int(target_hidden_size))).mean(dim=-2)
     raise ValueError(
         f"Unexpected target hidden shape {tuple(hidden_states.shape)} "
@@ -814,7 +814,7 @@ class DFlash2DraftModule(nn.Module):
         self.hc_tap_mode = str(
             os.environ.get("TMMU_DFLASH_HC_TAP", "").strip()
             or _val("hidden_source", None)
-            or "layer_output_mean"
+            or "post_next_hc_mix"
         )
 
         self.conv_kernel_size = _val("conv_kernel_size", None)
