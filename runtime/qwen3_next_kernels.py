@@ -2033,11 +2033,123 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
     return patched
 
 
-def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
-    """Installs fused NVRTC GDN recurrence + GPU depthwise conv1d + Top-K Router kernels on `Qwen4Exp` (`Qwen3.8-Flash-Next`).
+def get_gdn_in_proj_dtype() -> str:
+    """Returns active `GatedDeltaNet` `in_proj` weight precision mode:
+    - `'bf16'` (default): unquantized 16-bit `BF16` (`0` quantization drift over 100K+ tokens).
+    - `'int8'`: opt-in fast mode (`dp4a`/`vec16` `INT8` on `in_proj_qkv+z`, saving ~1.50 GiB VRAM on 35B while keeping `in_proj_b+a` decay gates in exact `BF16`).
+    - `'int4'`: opt-in compact mode (group-64 `UINT4` on `in_proj_qkv+z`, saving ~2.11 GiB VRAM on 35B while keeping `in_proj_b+a` decay gates in exact `BF16`).
+    """
+    import os
+
+    raw = os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "bf16").strip().lower()
+    if raw in ("int8", "i8", "8", "q8"):
+        return "int8"
+    if raw in ("int4", "uint4", "u4", "4", "q4"):
+        return "int4"
+    return "bf16"
+
+
+@torch.no_grad()
+def quantize_qwen4_gdn_in_proj_weights(
+    gdn_mod: nn.Module,
+    w_qkv: torch.Tensor,
+    w_z: torch.Tensor,
+    w_b: torch.Tensor,
+    w_a: torch.Tensor,
+    quant_mode: str,
+    device: torch.device,
+    dtype: torch.dtype = torch.bfloat16,
+    lut_pool: Any = None,
+    group_size: int = 64,
+) -> None:
+    """Fuses `[w_qkv; w_z]` into a single `PhaseCQuantLinear` (`int8`/`int4`) and keeps `[w_b; w_a]` in exact `BF16`."""
+    from runtime.gpu_page_tlb import (
+        SharedQuantLUTPool,
+        quantize_and_pack_uint4_group,
+        quantize_int8_rowwise,
+    )
+    from runtime.quant_linear_phase_c import PhaseCQuantLinear
+
+    d_qkv, d_in = int(w_qkv.shape[0]), int(w_qkv.shape[1])
+    d_z = int(w_z.shape[0])
+    d_b = int(w_b.shape[0])
+    d_a = int(w_a.shape[0])
+    dev_str = str(device)
+
+    w_qkvz_f32 = torch.cat(
+        [
+            w_qkv.detach().to(device=device, dtype=torch.float32),
+            w_z.detach().to(device=device, dtype=torch.float32),
+        ],
+        dim=0,
+    )
+    if quant_mode == "int8":
+        q_w, sc_bf = quantize_int8_rowwise(
+            w_qkvz_f32, s_in=None, target_device=dev_str, scale_dtype=dtype
+        )
+        del w_qkvz_f32
+        qlin = PhaseCQuantLinear(
+            in_features=d_in,
+            out_features=d_qkv + d_z,
+            quant_mode="int8",
+            q_weight=q_w,
+            scale=sc_bf,
+            wmin=None,
+            bias=None,
+            group_size=group_size,
+            lut_pool=lut_pool,
+        )
+    elif quant_mode == "int4":
+        eff_pool = lut_pool if lut_pool is not None else SharedQuantLUTPool(device=device, dtype=dtype)
+        p_u8, mn_bf, sc_bf, _ = quantize_and_pack_uint4_group(
+            w_qkvz_f32,
+            s_in=None,
+            group_size=group_size,
+            target_device=dev_str,
+            scale_dtype=dtype,
+        )
+        del w_qkvz_f32
+        qlin = PhaseCQuantLinear(
+            in_features=d_in,
+            out_features=d_qkv + d_z,
+            quant_mode="int4",
+            q_weight=p_u8,
+            scale=sc_bf,
+            wmin=mn_bf,
+            bias=None,
+            group_size=group_size,
+            lut_pool=eff_pool,
+        )
+    else:
+        del w_qkvz_f32
+        raise ValueError(f"Unsupported GDN in_proj quant_mode '{quant_mode}'.")
+
+    fused_ba = torch.cat(
+        [
+            w_b.detach().to(device=device, dtype=dtype),
+            w_a.detach().to(device=device, dtype=dtype),
+        ],
+        dim=0,
+    ).contiguous()
+
+    gdn_mod.in_proj_qkv = nn.Identity()
+    gdn_mod.in_proj_z = nn.Identity()
+    gdn_mod.in_proj_b = nn.Identity()
+    gdn_mod.in_proj_a = nn.Identity()
+    gdn_mod.add_module("_nvm_fused_qkvz_quant", qlin)
+    gdn_mod.register_buffer("_nvm_fused_ba_w", fused_ba, persistent=False)
+    gdn_mod._nvm_fused_qkvz_splits = (d_qkv, d_z)  # type: ignore[attr-defined]
+    gdn_mod._nvm_fused_ba_splits = (d_b, d_a)  # type: ignore[attr-defined]
+    gdn_mod._nvm_fused_in_proj_w = None  # type: ignore[attr-defined]
+
+
+def install_qwen4_exp_fast_gdn(model: nn.Module, gdn_in_proj_dtype: Optional[str] = None) -> int:
+    """Installs fused NVRTC GDN recurrence + GPU depthwise conv1d + Top-K Router kernels on `Qwen4Exp` / `Qwen4Moe`.
 
     Eliminates HuggingFace's slow pure-Python `chunk_gated_delta_rule` / `causal_conv1d_fn` fallback loops across
-    all 36 GatedDeltaNet layers while preserving `output_gate_type='sigmoid'` and speculative rollback parity.
+    all GatedDeltaNet layers while preserving `output_gate_type='sigmoid'` and speculative rollback parity.
+    By default keeps `in_proj` in full 16-bit `BF16`; when `gdn_in_proj_dtype` / `TMMU_GDN_IN_PROJ_DTYPE` is
+    `'int8'` or `'int4'`, runs `[in_proj_qkv; in_proj_z]` via NVRTC `dp4a`/`vec16`/`uint4` while keeping `[in_proj_b; in_proj_a]` in `BF16`.
     """
     import torch.nn.functional as F
 
@@ -2046,6 +2158,7 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
         install_qwen4_fast_qsa_attention,
     )
 
+    eff_proj_dtype = (gdn_in_proj_dtype or get_gdn_in_proj_dtype()).strip().lower()
     install_fast_moe_core_kernels(model)
     install_qwen4_fast_hyper_connections(model)
     install_qwen4_fast_qsa_attention(model)
@@ -2075,54 +2188,86 @@ def install_qwen4_exp_fast_gdn(model: nn.Module) -> int:
             is_rec_past = False
             cache_layer = None
 
-        fused_w = getattr(self, "_nvm_fused_in_proj_w", None)
-        if (
-            fused_w is None
-            and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
-            and not torch.cuda.is_current_stream_capturing()
-            and isinstance(self.in_proj_qkv, nn.Linear)
-            and isinstance(self.in_proj_z, nn.Linear)
-            and isinstance(self.in_proj_b, nn.Linear)
-            and isinstance(self.in_proj_a, nn.Linear)
-            and self.in_proj_qkv.bias is None
-            and self.in_proj_z.bias is None
-            and self.in_proj_b.bias is None
-            and self.in_proj_a.bias is None
-            and self.in_proj_qkv.weight.is_cuda
-            and self.in_proj_qkv.weight.dtype == torch.bfloat16
-        ):
-            d_qkv = int(self.in_proj_qkv.out_features)
-            d_z = int(self.in_proj_z.out_features)
-            d_b = int(self.in_proj_b.out_features)
-            d_a = int(self.in_proj_a.out_features)
-            fused_w = torch.cat(
-                [
-                    self.in_proj_qkv.weight.data,
-                    self.in_proj_z.weight.data,
-                    self.in_proj_b.weight.data,
-                    self.in_proj_a.weight.data,
-                ],
-                dim=0,
-            ).contiguous()
-            # Re-bind the 4 sub-linear weights as zero-copy slices so original slabs free immediately (`0 B` extra VRAM!)
-            self.in_proj_qkv.weight = nn.Parameter(fused_w[:d_qkv], requires_grad=False)
-            self.in_proj_z.weight = nn.Parameter(fused_w[d_qkv : d_qkv + d_z], requires_grad=False)
-            self.in_proj_b.weight = nn.Parameter(fused_w[d_qkv + d_z : d_qkv + d_z + d_b], requires_grad=False)
-            self.in_proj_a.weight = nn.Parameter(fused_w[d_qkv + d_z + d_b :], requires_grad=False)
-            self._nvm_fused_in_proj_w = fused_w
-            self._nvm_fused_in_proj_splits = (d_qkv, d_z, d_b, d_a)
-
-        if fused_w is not None and hidden_states.dtype == fused_w.dtype and hidden_states.device == fused_w.device:
-            proj_all = F.linear(hidden_states, fused_w)
-            qkv_raw, z_raw, b, a = torch.split(proj_all, self._nvm_fused_in_proj_splits, dim=-1)
+        qkvz_quant = getattr(self, "_nvm_fused_qkvz_quant", None)
+        fused_ba_w = getattr(self, "_nvm_fused_ba_w", None)
+        if qkvz_quant is not None and fused_ba_w is not None:
+            proj_qkvz = qkvz_quant(hidden_states)
+            proj_ba = F.linear(hidden_states, fused_ba_w)
+            qkv_raw, z_raw = torch.split(proj_qkvz, self._nvm_fused_qkvz_splits, dim=-1)
+            b, a = torch.split(proj_ba, self._nvm_fused_ba_splits, dim=-1)
             mixed_qkv = qkv_raw.transpose(1, 2)
             z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
         else:
-            mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
-            z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
-            b = self.in_proj_b(hidden_states)
-            a = self.in_proj_a(hidden_states)
+            fused_w = getattr(self, "_nvm_fused_in_proj_w", None)
+            if (
+                fused_w is None
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.bfloat16
+                and not torch.cuda.is_current_stream_capturing()
+                and isinstance(self.in_proj_qkv, nn.Linear)
+                and isinstance(self.in_proj_z, nn.Linear)
+                and isinstance(self.in_proj_b, nn.Linear)
+                and isinstance(self.in_proj_a, nn.Linear)
+                and self.in_proj_qkv.bias is None
+                and self.in_proj_z.bias is None
+                and self.in_proj_b.bias is None
+                and self.in_proj_a.bias is None
+                and self.in_proj_qkv.weight.is_cuda
+                and self.in_proj_qkv.weight.dtype == torch.bfloat16
+            ):
+                active_dt = get_gdn_in_proj_dtype()
+                if active_dt in ("int8", "int4"):
+                    quantize_qwen4_gdn_in_proj_weights(
+                        self,
+                        self.in_proj_qkv.weight.data,
+                        self.in_proj_z.weight.data,
+                        self.in_proj_b.weight.data,
+                        self.in_proj_a.weight.data,
+                        quant_mode=active_dt,
+                        device=hidden_states.device,
+                        dtype=torch.bfloat16,
+                    )
+                else:
+                    d_qkv = int(self.in_proj_qkv.out_features)
+                    d_z = int(self.in_proj_z.out_features)
+                    d_b = int(self.in_proj_b.out_features)
+                    d_a = int(self.in_proj_a.out_features)
+                    fused_w = torch.cat(
+                        [
+                            self.in_proj_qkv.weight.data,
+                            self.in_proj_z.weight.data,
+                            self.in_proj_b.weight.data,
+                            self.in_proj_a.weight.data,
+                        ],
+                        dim=0,
+                    ).contiguous()
+                    # Re-bind the 4 sub-linear weights as zero-copy slices so original slabs free immediately (`0 B` extra VRAM!)
+                    self.in_proj_qkv.weight = nn.Parameter(fused_w[:d_qkv], requires_grad=False)
+                    self.in_proj_z.weight = nn.Parameter(fused_w[d_qkv : d_qkv + d_z], requires_grad=False)
+                    self.in_proj_b.weight = nn.Parameter(fused_w[d_qkv + d_z : d_qkv + d_z + d_b], requires_grad=False)
+                    self.in_proj_a.weight = nn.Parameter(fused_w[d_qkv + d_z + d_b :], requires_grad=False)
+                    self._nvm_fused_in_proj_w = fused_w
+                    self._nvm_fused_in_proj_splits = (d_qkv, d_z, d_b, d_a)
+
+            qkvz_quant = getattr(self, "_nvm_fused_qkvz_quant", None)
+            fused_ba_w = getattr(self, "_nvm_fused_ba_w", None)
+            if qkvz_quant is not None and fused_ba_w is not None:
+                proj_qkvz = qkvz_quant(hidden_states)
+                proj_ba = F.linear(hidden_states, fused_ba_w)
+                qkv_raw, z_raw = torch.split(proj_qkvz, self._nvm_fused_qkvz_splits, dim=-1)
+                b, a = torch.split(proj_ba, self._nvm_fused_ba_splits, dim=-1)
+                mixed_qkv = qkv_raw.transpose(1, 2)
+                z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
+            elif fused_w is not None and hidden_states.dtype == fused_w.dtype and hidden_states.device == fused_w.device:
+                proj_all = F.linear(hidden_states, fused_w)
+                qkv_raw, z_raw, b, a = torch.split(proj_all, self._nvm_fused_in_proj_splits, dim=-1)
+                mixed_qkv = qkv_raw.transpose(1, 2)
+                z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
+            else:
+                mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+                z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
+                b = self.in_proj_b(hidden_states)
+                a = self.in_proj_a(hidden_states)
 
         ck = int(self.conv_kernel_size)
         if conv_state is not None and seq_len == 1 and not is_rec_past:

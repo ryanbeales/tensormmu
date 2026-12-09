@@ -85,6 +85,7 @@ def pick_default_cartridge(checkpoints_dir: str) -> Optional[str]:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
+    os.environ["TMMU_GDN_IN_PROJ_DTYPE"] = str(args.gdn_in_proj_dtype).strip().lower()
     target = args.target
     existing = find_existing_cartridge(target, checkpoints_dir=args.checkpoints_dir)
     if existing is not None:
@@ -136,6 +137,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     os.environ["TMMU_L2_WINA_RATIO"] = str(max(0.20, min(1.0, float(args.l2_wina_ratio))))
     os.environ["TMMU_L2_WINA_BITS"] = str(3 if int(args.l2_wina_bits) == 3 else 4)
     os.environ["TMMU_COLD_DROP_WEIGHT"] = str(max(0.0, min(0.20, float(args.cold_drop_weight))))
+    os.environ["TMMU_GDN_IN_PROJ_DTYPE"] = str(args.gdn_in_proj_dtype).strip().lower()
+    if args.dflash_model:
+        os.environ["TMMU_DFLASH_MODEL"] = str(args.dflash_model).strip()
     model_spec = args.model or args.nvm_dir or os.environ.get("TMMU_MODEL", "").strip()
     if not model_spec:
         picked = pick_default_cartridge(args.checkpoints_dir)
@@ -169,6 +173,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         tlb_strategy=args.tlb_strategy,
         page_storage=args.page_storage,
         draft_mode=args.draft_mode,
+        dflash_model=args.dflash_model,
         confidence_gated_moe=not args.no_confidence_gated_moe,
         auto_swap_model=args.auto_swap_model,
         default_max_tokens=args.max_tokens,
@@ -205,14 +210,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 tlb_strategy=args.tlb_strategy,
                 page_storage=args.page_storage,
                 draft_mode=args.draft_mode,
+                dflash_model=args.dflash_model,
             )
             st = engine.status_dict()
+            df_tag = f" ({st.get('dflash_model')})" if st.get("has_dflash2") else ""
             print(
                 f"\n[TensorMMU READY] Serving `{st['active_model']}` on http://{args.host}:{args.port}\n"
                 f"  OpenAI Endpoint    : http://{args.host}:{args.port}/v1/chat/completions\n"
                 f"  Anthropic Endpoint : http://{args.host}:{args.port}/v1/messages\n"
                 f"  K8s Probes         : /livez (200) | /readyz (200) | Playground: / | Architecture: /about\n"
                 f"  Agent Defaults     : max_tokens={engine.default_max_tokens} | thinking_budget={engine.default_thinking_budget}\n"
+                f"  Precision & Draft  : gdn_in_proj={st.get('gdn_in_proj_dtype')} | draft_mode={st.get('draft_mode')}{df_tag}\n"
                 f"  CUDA Graph Mode    : {st.get('cuda_graph_mode')} | Allocated VRAM: {st.get('cuda_allocated_mb')} MiB\n",
                 flush=True,
             )
@@ -254,6 +262,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--device", type=str, default=os.environ.get("TMMU_DEVICE", "cuda:0"))
     p_chk.add_argument("--vm-mode", type=str, default="vm_paged", choices=["vm_paged", "all_resident"])
     p_chk.add_argument("--tlb-slots", type=int, default=None)
+    p_chk.add_argument(
+        "--gdn-in-proj-dtype",
+        type=str,
+        default=os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "bf16"),
+        choices=["bf16", "int8", "int4"],
+        help="Runtime GatedDeltaNet in_proj dtype for VRAM fit calculation (default: bf16; opt-in: int8, int4).",
+    )
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON fit report.")
 
     # 2. `tmmu compile`
@@ -322,7 +337,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--draft-mode",
         type=str,
         default=os.environ.get("TMMU_DRAFT_MODE", "two_tier"),
-        choices=["two_tier", "mtp_only", "pld_only", "eagle_only", "none"],
+        choices=["two_tier", "dflash", "dflash_only", "mtp_only", "pld_only", "eagle_only", "none"],
+        help="Speculative decoding strategy (use `dflash` for 8-token DFlash2 block-diffusion drafting).",
+    )
+    p_srv.add_argument(
+        "--dflash-model",
+        type=str,
+        default=os.environ.get("TMMU_DFLASH_MODEL") or None,
+        help="Optional DFlash2 block-diffusion drafter HF repo ID or local path (e.g. incoai/Qwen4-35B-A3B-DFlash2).",
+    )
+    p_srv.add_argument(
+        "--gdn-in-proj-dtype",
+        type=str,
+        default=os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "bf16"),
+        choices=["bf16", "int8", "int4"],
+        help="GatedDeltaNet in_proj precision: bf16 (default, unquantized precision) or opt-in int8/int4 (-1.5..-2.1 GiB VRAM, zero recompile).",
     )
     p_srv.add_argument("--no-confidence-gated-moe", action="store_true")
     p_srv.add_argument("--auto-swap-model", action="store_true", default=_env_bool("TMMU_AUTO_SWAP_MODEL"))

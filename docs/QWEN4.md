@@ -35,7 +35,7 @@ Whole-model `Q3_K` / `Q4_K` quantization treats every matrix equally, degrading 
 | **PLE Gate, Conv1d & Norms** | Layer `1` | **16-bit (`BF16`)** | GPU VRAM | `~18 MiB` | **Left unquantized** |
 | **4-Stream Hyper-Connections** | `81 × GatedResidual` | **16-bit (`BF16`)** + **`FP32`** accum | GPU VRAM (`qwen4_hc` NVRTC) | `~52 MiB` | **Left unquantized** (fused into NVRTC kernels) |
 | **GDN Recurrent State & `A_log`** | `30` layers | **32-bit (`FP32`)** | GPU VRAM (`[1, 32, 128, 128]`) | **`60 MiB` flat** (`0 B/tok`) | **Left unquantized** (prevents drift over 100K tok) |
-| **GDN Input Projections, `conv1d` & `RMSNormGated`** | `30` layers (`in_proj_qkv/z/b/a`) | **16-bit (`BF16`)** | GPU VRAM (fused single `in_proj` + Split-V NVRTC) | `~3.21 GiB` | **Left unquantized + fused** (feeds recurrent delta rule) |
+| **GDN Input Projections, `conv1d` & `RMSNormGated`** | `30` layers (`in_proj_qkv/z/b/a`) | **16-bit (`BF16`) default** *(opt-in `--gdn-in-proj-dtype int8\|int4` keeps `b/a` gates in `BF16`)* | GPU VRAM (fused single `in_proj` + Split-V NVRTC) | `~3.21 GiB` *(`1.71 GiB` in `int8` / `1.10 GiB` in `int4`)* | **Default unquantized + zero-recompile opt-in `INT8`/`INT4`** |
 | **GDN Output Projection** (`out_proj`) | `30` layers (`4096 -> 2048`) | **8-bit (`INT8`)** row-wise + `BF16` scale | GPU VRAM (`dp4a` / `vec16`) | `~240 MiB` | **Quantized + tuned** |
 | **QSA Attention Projections** (`q/k/v/o_proj`) | `10` layers | **8-bit (`INT8`)** row-wise + `BF16` scale | GPU VRAM (`dp4a` / `vec16`) | `~380 MiB` | **Quantized + tuned** |
 | **QSA Indexer + `q_norm` / `k_norm`** | `10` layers | **16-bit (`BF16`)** | GPU VRAM (Flash-Sparse-QSA) | `~22 MiB` | **Left unquantized** (exact top-`2048` block recall) |
@@ -44,6 +44,7 @@ Whole-model `Q3_K` / `Q4_K` quantization treats every matrix equally, degrading 
 | **Routed MoE Specialists** (`256/layer`) | **`10,240` experts** | **3-bit (`UINT3`)** group-`64` + `BF16` `(wmin, scale)` (`3.50 bpw` eff.; `UINT4` on disk / `32+ GB` GPUs) | **GPU L1 VRAM** (`256/256` on 24 GB; tiered `L1+L2` on 8–16 GB) | **`12.66 GiB`** (`UINT3`) / `16.30 GiB` (`UINT4`) | **Quantized + NVRTC Split-K tuned** |
 | **Output Vocab Head** (`lm_head`) | `2048 -> 248,320` | **8-bit (`INT8`)** row-wise + `BF16` scale | GPU VRAM (`dp4a` @ `908 GB/s`) | `~485 MiB` | **Quantized + `dp4a` tuned** (`23×` faster) |
 | **Native 4-Stream `MTP` Drafter** | `1` layer + `256` experts | **`INT8`** core + **`BF16`** HC + **4-bit (`UINT4`)** group-`64` experts | GPU VRAM (`100%` L1 resident) | `~534 MiB` | **Quantized + confidence-tuned** (`K=2, 0.55`) |
+| **Optional `DFlash2` Block-Diffusion Drafter** | `5` GQA layers (`395M`, `block_size=8`) | **16-bit (`BF16`)** weights & `2048`-win KV *(opt-in `TMMU_DFLASH_DTYPE=int8`)* | GPU VRAM (+ opt-in Zero-Copy RAM codebooks) | `~755 MiB` *(`~512 MiB` w/ ZC codebooks; replaces `MTP`)* | **Lossless 7-token parallel block drafting (`--draft-mode dflash`)** |
 | **Vision / Multimodal Towers** | Unused for text/code | **Stripped at compile time** | — | `0 B` | **Removed** (saves `~0.9 GiB` VRAM) |
 | **Active Decode KV Cache** | `10` QSA + `1` MTP | **`INT8`** per-(head, tok) (`BF16` for MTP) | GPU VRAM (+ `INT8` CPU LRU) | **`12.16 MiB / 1K` tok** | **Quantized + Split-K GQA tuned** |
 
@@ -64,6 +65,8 @@ Whole-model `Q3_K` / `Q4_K` quantization treats every matrix equally, degrading 
 | **Fused NVRTC 4-Stream Hyper-Connection & GDN Gated-Norm Kernels** | `runtime/qwen4_hc_kernels.py`, `runtime/qwen3_next_kernels.py` | Collapses ~1,600 PyTorch launches across `81` `GatedResidual` blocks (`2.85 -> 0.90 ms` at `M=1`) + fuses `RMSNormGated(sigmoid)` into GDN recurrence |
 | **Fused NVRTC Online Flash-Sparse-QSA GQA Prefill Kernel** | `runtime/qwen4_hc_kernels.py` | Replaces HF's `[1, 1, T, L]` dense mask + `3.62 GiB` FP32 SDPA fallback: **`622.5 ms -> 9.68 ms/layer`** at 48K (`64×` faster, **`0 B`** scratch VRAM, `cos=1.000000` vs FP32 gold); **`55K` cold prefill `455.5s -> 43.2s` (`10.5×` faster)** |
 | **Chained Multi-Step `K`-Draft `NativeMTP` CUDA Graph + Zero-Copy Embed** | `runtime/native_mtp.py`, `runtime/mmap_ngram.py` | Captures all `K` (`1..6`) MTP draft steps + Zero-Copy GPU embedding lookups into **one** sync-free CUDA Graph; Split-K GQA cuts 18K MTP attn `10.2 -> 1.0 ms` |
+| **CUDA-Graphed `DFlash2` Block-Diffusion Drafter (`block_size=8`)** | `runtime/dflash2_drafter.py`, `runtime/cuda_graph_decode.py` | Taps target layers `[19, 23, 27, 31, 35]` inside target CUDA Graphs (`0` extra syncs) and drafts `7` parallel tokens via NVRTC dynamic causal conv + 2-stage 248K-vocab `CandidateSelector` (zero FlashInfer/Triton) |
+| **Zero-Recompile Opt-In `INT8` / `INT4` GDN `in_proj`** | `runtime/qwen3_next_kernels.py`, `decompiler/nvm_serializer.py` | Preserves 100% `BF16` by default; passing `--gdn-in-proj-dtype int8\|int4` stream-quantizes `[in_proj_qkv; in_proj_z]` (`-1.50..-2.11 GiB` VRAM, faster `dp4a`/`vec16` GEMV) while keeping `[in_proj_b; in_proj_a]` decay gates in `BF16` |
 | **Incremental KV Eviction & Prefill Allocator Slack Guard** | `runtime/cuda_graph_decode.py`, `runtime/openai_server.py` | Evicts `BF16` prefill `DynamicCache` layer-by-layer as `INT8` static KV binds, keeping `55K` peak VRAM at **`19.85 GiB`** (`+2.12 GiB` delta, zero WSL2 WDDM paging) |
 | **CUDA 12.8 (`cu128`) + Forward-Compatible NVRTC PTX Fallback** | `runtime/nvrtc_utils.py`, `Dockerfile` | Native cubin + PTX fallback across Ampere (`sm_80/86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100/120`) |
 
@@ -141,6 +144,25 @@ docker run --gpus all --shm-size=8g -p 8000:8000 \
   -e TMMU_MTP_WARM_K="2" \
   -e TMMU_MTP_MIN_CONF="0.55" \
   ghcr.io/ryanbeales/tensormmu:latest
+```
+
+### 24 GB GPUs — High-Throughput `DFlash2` Block-Diffusion + Opt-In `INT8` GDN `in_proj`
+
+Keep the exact same compiled `.tmmu` cartridge and choose between **Default Maximum Precision (`--gdn-in-proj-dtype bf16`)** and **Opt-In Maximum Speed / Low VRAM (`--gdn-in-proj-dtype int8`)** at serve time:
+
+```bash
+# 1. Precision-First + DFlash2 8-Token Block-Diffusion (100% BF16 GDN + lossless 7-draft verification):
+TMMU_L1_BITS="3" TMMU_TLB_SLOTS="256" TMMU_CPU_EMBED="1" \
+  tmmu serve --model Qwen/Qwen4-35B-A3B \
+  --draft-mode dflash --dflash-model incoai/Qwen4-35B-A3B-DFlash2 \
+  --port 8000
+
+# 2. Maximum Speed + Extra 1.50 GiB Context/VRAM Headroom (INT8 GDN qkv+z, BF16 b+a decay gates, DFlash2):
+TMMU_L1_BITS="3" TMMU_TLB_SLOTS="256" TMMU_CPU_EMBED="1" \
+  tmmu serve --model Qwen/Qwen4-35B-A3B \
+  --draft-mode dflash --dflash-model incoai/Qwen4-35B-A3B-DFlash2 \
+  --gdn-in-proj-dtype int8 \
+  --port 8000
 ```
 
 ### 32+ GB GPUs (RTX 5090 / L40S / H100 — Lossless `UINT4` `all_resident` or Max-Speed `UINT3`)

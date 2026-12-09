@@ -450,6 +450,8 @@ class SpeculativeDecodeStats:
     lookahead_precision_pct: float = 0.0
     lookahead_coverage_pct: float = 0.0
     effective_stall_free_hit_pct: float = 0.0
+    dflash_proposed: int = 0
+    dflash_accepted: int = 0
 
 
 class SpeculativeVMGenerator:
@@ -472,7 +474,7 @@ class SpeculativeVMGenerator:
         min_cum_prob: float = 0.01,
         confidence_gated_moe: bool = True,
     ) -> None:
-        if draft_mode not in ("none", "pld_only", "eagle_only", "mtp_only", "two_tier"):
+        if draft_mode not in ("none", "pld_only", "eagle_only", "mtp_only", "dflash", "dflash_only", "two_tier"):
             raise ValueError(f"Unsupported draft_mode '{draft_mode}'.")
         self.model = model
         self.tokenizer = tokenizer

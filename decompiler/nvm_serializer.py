@@ -2372,6 +2372,39 @@ def load_nvm_cartridge(
                     for suf in ("q_weight", "scale", "wmin", "bias"):
                         consumed.add(f"{q_rel}.{suf}")
 
+                from runtime.qwen3_next_kernels import (
+                    get_gdn_in_proj_dtype,
+                    quantize_qwen4_gdn_in_proj_weights,
+                )
+
+                gdn_proj_dt = get_gdn_in_proj_dtype()
+                if (
+                    gdn_proj_dt in ("int8", "int4")
+                    and dev.type == "cuda"
+                    and hasattr(layer_mod, "linear_attn")
+                    and layer_mod.linear_attn is not None
+                ):
+                    q4_keys = (
+                        "linear_attn.in_proj_qkv.weight",
+                        "linear_attn.in_proj_z.weight",
+                        "linear_attn.in_proj_b.weight",
+                        "linear_attn.in_proj_a.weight",
+                    )
+                    if all(kk in bnd_sd and kk not in consumed for kk in q4_keys):
+                        quantize_qwen4_gdn_in_proj_weights(
+                            layer_mod.linear_attn,
+                            bnd_sd["linear_attn.in_proj_qkv.weight"],
+                            bnd_sd["linear_attn.in_proj_z.weight"],
+                            bnd_sd["linear_attn.in_proj_b.weight"],
+                            bnd_sd["linear_attn.in_proj_a.weight"],
+                            quant_mode=gdn_proj_dt,
+                            device=dev,
+                            dtype=dtype,
+                            lut_pool=lut_pool,
+                            group_size=int(manifest.get("attn_group_size", 64)),
+                        )
+                        consumed.update(q4_keys)
+
                 for k, t_cpu in bnd_sd.items():
                     if k in consumed:
                         continue
@@ -2411,6 +2444,59 @@ def load_nvm_cartridge(
                     setattr(q_parent, q_attr, qlin)
                     for suf in ("q_weight", "scale", "wmin", "bias"):
                         consumed.add(f"{q_rel}.{suf}")
+
+                # Optional runtime-selectable `INT8`/`INT4` GatedDeltaNet `in_proj` (`--gdn-in-proj-dtype int8|int4`):
+                # Stream-quantizes `[in_proj_qkv; in_proj_z]` one layer at a time (`0` recompile, `-1.50..-2.11 GiB` peak & steady VRAM!)
+                # while keeping `[in_proj_b; in_proj_a]` decay gates in exact unquantized `BF16` (and defaulting to 100% `BF16`).
+                from runtime.qwen3_next_kernels import (
+                    get_gdn_in_proj_dtype,
+                    quantize_qwen4_gdn_in_proj_weights,
+                )
+
+                gdn_proj_dt = get_gdn_in_proj_dtype()
+                if (
+                    gdn_proj_dt in ("int8", "int4")
+                    and dev.type == "cuda"
+                    and hasattr(layer_mod, "linear_attn")
+                    and layer_mod.linear_attn is not None
+                ):
+                    q4_keys = (
+                        "linear_attn.in_proj_qkv.weight",
+                        "linear_attn.in_proj_z.weight",
+                        "linear_attn.in_proj_b.weight",
+                        "linear_attn.in_proj_a.weight",
+                    )
+                    if all(kk in layer_sd and kk not in consumed for kk in q4_keys):
+                        quantize_qwen4_gdn_in_proj_weights(
+                            layer_mod.linear_attn,
+                            layer_sd["linear_attn.in_proj_qkv.weight"],
+                            layer_sd["linear_attn.in_proj_z.weight"],
+                            layer_sd["linear_attn.in_proj_b.weight"],
+                            layer_sd["linear_attn.in_proj_a.weight"],
+                            quant_mode=gdn_proj_dt,
+                            device=dev,
+                            dtype=dtype,
+                            lut_pool=lut_pool,
+                            group_size=int(manifest.get("attn_group_size", 64)),
+                        )
+                        consumed.update(q4_keys)
+                    elif (
+                        "linear_attn.in_proj_qkvz.weight" in layer_sd
+                        and "linear_attn.in_proj_qkvz.weight" not in consumed
+                    ):
+                        w_qkvz_cpu = layer_sd["linear_attn.in_proj_qkvz.weight"]
+                        tmp_lin = nn.Linear(int(w_qkvz_cpu.shape[1]), int(w_qkvz_cpu.shape[0]), bias=False)
+                        tmp_lin.weight = nn.Parameter(w_qkvz_cpu, requires_grad=False)
+                        layer_mod.linear_attn.in_proj_qkvz = PhaseCQuantLinear.from_linear(
+                            tmp_lin,
+                            quant_mode=gdn_proj_dt,
+                            group_size=int(manifest.get("attn_group_size", 64)),
+                            target_device=str(dev),
+                            scale_dtype=dtype,
+                            lut_pool=lut_pool,
+                        )
+                        del tmp_lin
+                        consumed.add("linear_attn.in_proj_qkvz.weight")
 
                 for k, t_cpu in layer_sd.items():
                     if k in consumed:

@@ -40,9 +40,15 @@ from aiohttp import web
 
 from decompiler.nvm_serializer import load_nvm_cartridge
 from runtime.cuda_graph_decode import get_kv_cache_dtype
+from runtime.dflash2_drafter import (
+    DFlash2DraftModule,
+    contract_target_layer_hidden,
+    resolve_default_dflash_repo,
+)
 from runtime.moe_expert_tlb import SparseMoETLBExperts, auto_configure_moe_l2_zero_copy
 from runtime.moe_lookahead_router import LookaheadRouterBank
 from runtime.native_mtp import NativeMTPModule
+from runtime.qwen3_next_kernels import get_gdn_in_proj_dtype
 from runtime.speculative_vm import (
     EagleLiteDraftHead,
     PromptLookupDrafter,
@@ -216,7 +222,7 @@ def _estimate_cache_tree_bytes(obj: Any) -> int:
 
 
 class _PrefixCacheEntry:
-    __slots__ = ("token_ids", "pkv_cpu", "h_tail_cpu", "mtp_kv_cpu", "nbytes", "pinned_system")
+    __slots__ = ("token_ids", "pkv_cpu", "h_tail_cpu", "mtp_kv_cpu", "dflash_kv_cpu", "nbytes", "pinned_system")
 
     def __init__(
         self,
@@ -226,13 +232,95 @@ class _PrefixCacheEntry:
         mtp_kv_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]],
         nbytes: int,
         pinned_system: bool = False,
+        dflash_kv_cpu: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None,
     ) -> None:
         self.token_ids = token_ids
         self.pkv_cpu = pkv_cpu
         self.h_tail_cpu = h_tail_cpu
         self.mtp_kv_cpu = mtp_kv_cpu
+        self.dflash_kv_cpu = dflash_kv_cpu
         self.nbytes = int(nbytes)
         self.pinned_system = bool(pinned_system)
+
+
+class _DFlashTargetTapHooks:
+    """Captures and contracts DFlash2 `target_layer_ids` outputs during chunked prefill or eager fallback."""
+
+    def __init__(self, model: torch.nn.Module, drafter: DFlash2DraftModule) -> None:
+        from decompiler.hooks import resolve_decoder_layers
+
+        dec_layers = resolve_decoder_layers(model)
+        text_cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+        self.hc_count = int(getattr(text_cfg, "hc_count", 1) or 1)
+        self.hidden_size = int(text_cfg.hidden_size)
+        self.hc_tap_mode = drafter.hc_tap_mode
+        self.enabled: bool = False
+        self.rel_start: int = 0
+        self.num_slots = len(drafter.target_layer_ids)
+        self._slots: List[Optional[torch.Tensor]] = [None] * self.num_slots
+        self._handles: List[Any] = []
+
+        base_m = getattr(model, "model", model)
+        lm_inner = getattr(base_m, "language_model", base_m)
+        final_mixer = getattr(lm_inner, "hyper_connection_mixer", None)
+
+        for slot_i, lid in enumerate(drafter.target_layer_ids):
+            next_hc = None
+            if self.hc_count > 1 and self.hc_tap_mode == "post_next_hc_mix":
+                if lid + 1 < len(dec_layers):
+                    next_hc = getattr(dec_layers[lid + 1], "attn_hyper_connection", None)
+                else:
+                    next_hc = final_mixer
+
+            def _make_hook(s_idx: int, nhc: Any):
+                def _fn(_mod: Any, _inp: Any, out: Any) -> None:
+                    if not self.enabled:
+                        return
+                    h_raw = out[0] if isinstance(out, tuple) else out
+                    if not isinstance(h_raw, torch.Tensor):
+                        return
+                    h_sub = h_raw[:, self.rel_start :, :] if self.rel_start > 0 else h_raw
+                    if int(h_sub.shape[1]) <= 0:
+                        self._slots[s_idx] = None
+                        return
+                    self._slots[s_idx] = contract_target_layer_hidden(
+                        h_sub.detach(),
+                        hc_count=self.hc_count,
+                        target_hidden_size=self.hidden_size,
+                        hc_tap_mode=self.hc_tap_mode,
+                        next_hc_module=nhc,
+                    )
+
+                return _fn
+
+            self._handles.append(dec_layers[lid].register_forward_hook(_make_hook(slot_i, next_hc)))
+
+    def arm(self, rel_start: int = 0) -> None:
+        self.enabled = True
+        self.rel_start = max(0, int(rel_start))
+        for i in range(self.num_slots):
+            self._slots[i] = None
+
+    def disarm(self) -> None:
+        self.enabled = False
+        self.rel_start = 0
+        for i in range(self.num_slots):
+            self._slots[i] = None
+
+    def pop_concat(self) -> Optional[torch.Tensor]:
+        if any(s is None for s in self._slots):
+            self.disarm()
+            return None
+        cat = torch.cat([s for s in self._slots if s is not None], dim=-1)
+        for i in range(self.num_slots):
+            self._slots[i] = None
+        return cat
+
+    def close(self) -> None:
+        self.disarm()
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
 
 
 def _has_eagle_draft_head(nvm_dir: str) -> bool:
@@ -496,6 +584,7 @@ class TensorMMUEngine:
         tlb_strategy: Optional[str] = None,
         page_storage: Optional[str] = None,
         draft_mode: str = "two_tier",
+        dflash_model: Optional[str] = None,
         confidence_gated_moe: bool = True,
         auto_swap_model: bool = False,
         default_max_tokens: int = DEFAULT_AGENT_MAX_TOKENS,
@@ -521,6 +610,8 @@ class TensorMMUEngine:
         self.manifest: Dict[str, Any] = {}
         self.draft_head: Optional[EagleLiteDraftHead] = None
         self.native_mtp: Optional[NativeMTPModule] = None
+        self.dflash_drafter: Optional[DFlash2DraftModule] = None
+        self.dflash_model_spec: Optional[str] = dflash_model or (os.environ.get("TMMU_DFLASH_MODEL", "").strip() or None)
         self.lookahead_bank: Optional[LookaheadRouterBank] = None
         self.pld_drafter = PromptLookupDrafter()
         self.fit_assessment: Optional[FitAssessment] = None
@@ -554,6 +645,7 @@ class TensorMMUEngine:
                 tlb_strategy=tlb_strategy,
                 page_storage=page_storage,
                 draft_mode=draft_mode,
+                dflash_model=self.dflash_model_spec,
             )
 
     @property
@@ -678,6 +770,7 @@ class TensorMMUEngine:
         mtp_kv_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]],
         pinned_system: bool = False,
         replace_entry: Optional[_PrefixCacheEntry] = None,
+        dflash_kv_cpu: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None,
     ) -> None:
         if os.environ.get("TMMU_DISABLE_PREFIX_CACHE", "").strip() == "1":
             return
@@ -694,7 +787,12 @@ class TensorMMUEngine:
             for e in self._prefix_cache_lru
             if e is not replace_entry and not (len(e.token_ids) == len(token_ids) and e.token_ids == token_ids)
         ]
-        nb = _estimate_cache_tree_bytes(pkv_cpu) + _estimate_cache_tree_bytes(h_tail_cpu) + _estimate_cache_tree_bytes(mtp_kv_cpu)
+        nb = (
+            _estimate_cache_tree_bytes(pkv_cpu)
+            + _estimate_cache_tree_bytes(h_tail_cpu)
+            + _estimate_cache_tree_bytes(mtp_kv_cpu)
+            + _estimate_cache_tree_bytes(dflash_kv_cpu)
+        )
         entry = _PrefixCacheEntry(
             list(token_ids),
             pkv_cpu,
@@ -702,6 +800,7 @@ class TensorMMUEngine:
             mtp_kv_cpu,
             nb,
             pinned_system=eff_pinned,
+            dflash_kv_cpu=dflash_kv_cpu,
         )
         self._prefix_cache_lru.append(entry)
         while len(self._prefix_cache_lru) > _PREFIX_CACHE_MAX_ENTRIES or (
@@ -734,6 +833,9 @@ class TensorMMUEngine:
             if self.native_mtp is not None:
                 self.native_mtp.release()
                 self.native_mtp = None
+            if self.dflash_drafter is not None:
+                self.dflash_drafter.release()
+                self.dflash_drafter = None
             self.lookahead_bank = None
             self.ple_offloader = None
             self.lut_pool = None
@@ -755,6 +857,7 @@ class TensorMMUEngine:
         tlb_strategy: Optional[str] = None,
         page_storage: Optional[str] = None,
         draft_mode: Optional[str] = None,
+        dflash_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         cart_dir = os.path.abspath(nvm_dir)
         if not os.path.isfile(os.path.join(cart_dir, "manifest.json")):
@@ -816,8 +919,47 @@ class TensorMMUEngine:
                 )
 
             req_draft = draft_mode if draft_mode is not None else self.draft_mode
+            eff_dflash_spec = dflash_model if dflash_model is not None else self.dflash_model_spec
+            if dflash_model is not None:
+                self.dflash_model_spec = dflash_model or None
+
+            dflash_drafter: Optional[DFlash2DraftModule] = None
+            if req_draft not in ("none", "mtp_only", "pld_only", "eagle_only"):
+                cand_dflash = eff_dflash_spec
+                if not cand_dflash:
+                    if req_draft in ("dflash", "dflash_only"):
+                        cand_dflash = resolve_default_dflash_repo(manifest.get("source_model", ""), cart_dir)
+                    else:
+                        for sub_df in ("dflash2", "dflash"):
+                            loc_df = os.path.join(cart_dir, sub_df)
+                            if os.path.isfile(os.path.join(loc_df, "config.json")) and os.path.isfile(
+                                os.path.join(loc_df, "model.safetensors")
+                            ):
+                                cand_dflash = loc_df
+                                break
+                if cand_dflash:
+                    self.set_bootstrap_state("loading", f"Loading DFlash2 block-diffusion drafter `{cand_dflash}`...")
+                    dflash_drafter = DFlash2DraftModule.load_pretrained(
+                        model_id_or_path=cand_dflash,
+                        main_model=model,
+                        device=self.device,
+                        dtype=torch.bfloat16,
+                        lut_pool=lut_pool,
+                    )
+                    runner_df = getattr(model, "_nvm_graph_runner", None)
+                    if runner_df is not None:
+                        runner_df.configure_aux_hidden_capture(
+                            dflash_drafter.target_layer_ids,
+                            hc_tap_mode=dflash_drafter.hc_tap_mode,
+                        )
+
+            keep_mtp_with_dflash = os.environ.get("TMMU_KEEP_MTP_WITH_DFLASH", "0").strip() == "1"
+            need_mtp = req_draft == "mtp_only" or (
+                req_draft not in ("none", "pld_only", "eagle_only", "dflash_only")
+                and (dflash_drafter is None or keep_mtp_with_dflash)
+            )
             native_mtp: Optional[NativeMTPModule] = None
-            if req_draft != "none" and NativeMTPModule.has_saved_mtp(cart_dir):
+            if need_mtp and NativeMTPModule.has_saved_mtp(cart_dir):
                 native_mtp = NativeMTPModule.load_from_cartridge(
                     cartridge_dir=cart_dir,
                     main_model=model,
@@ -838,9 +980,13 @@ class TensorMMUEngine:
                 if runner_init is not None:
                     runner_init.invalidate_graphs()
 
-            if req_draft == "mtp_only" and native_mtp is None:
+            if req_draft == "dflash_only" and dflash_drafter is None:
                 eff_draft = "none"
-            elif req_draft in ("two_tier", "eagle_only") and draft_head is None and native_mtp is None:
+            elif req_draft == "dflash" and dflash_drafter is None:
+                eff_draft = "two_tier" if (native_mtp is not None or draft_head is not None) else "pld_only"
+            elif req_draft == "mtp_only" and native_mtp is None:
+                eff_draft = "none"
+            elif req_draft in ("two_tier", "eagle_only") and draft_head is None and native_mtp is None and dflash_drafter is None:
                 eff_draft = "pld_only" if req_draft == "two_tier" else "none"
             else:
                 eff_draft = req_draft
@@ -857,6 +1003,7 @@ class TensorMMUEngine:
             self.manifest = manifest
             self.draft_head = draft_head
             self.native_mtp = native_mtp
+            self.dflash_drafter = dflash_drafter
             self.lookahead_bank = lookahead_bank
             self.active_nvm_dir = cart_dir
             self.active_model_id = model_id
@@ -867,7 +1014,12 @@ class TensorMMUEngine:
             self.page_storage = eff_storage
             self.draft_mode = eff_draft
 
-            self.set_bootstrap_state("loading", f"Capturing initial M=1..4 CUDA Graphs for `{model_id}`...")
+            warm_m_list = (
+                [1, self.dflash_drafter.block_size]
+                if (self.dflash_drafter is not None and self.draft_mode in ("dflash", "dflash_only", "two_tier"))
+                else ([1, 2, 3, 4] if self.draft_mode != "none" else [1])
+            )
+            self.set_bootstrap_state("loading", f"Capturing initial M={warm_m_list} CUDA Graphs for `{model_id}`...")
             with torch.no_grad():
                 w_ids = torch.tensor([[1, 2]], dtype=torch.long, device=self.device)
                 w_out = self.model(input_ids=w_ids, attention_mask=torch.ones_like(w_ids), use_cache=True)
@@ -877,7 +1029,10 @@ class TensorMMUEngine:
                     if runner_warm.bind_prefill_cache(
                         w_out.past_key_values, seq_len=2, max_total_len=max(32768, warm_cap), min_init_cap=warm_cap
                     ):
-                        runner_warm.ensure_captured([1, 2, 3, 4] if self.draft_mode != "none" else [1])
+                        runner_warm.ensure_captured(warm_m_list)
+                if self.dflash_drafter is not None and torch.cuda.is_available() and str(self.device).startswith("cuda"):
+                    self.dflash_drafter.ensure_kv_capacity(4096)
+                    self.dflash_drafter._capture_draft_graph()
                 del w_out
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
@@ -923,7 +1078,18 @@ class TensorMMUEngine:
                 torch.cuda.empty_cache()
 
         if draft_mode is not None:
-            if draft_mode in ("two_tier", "eagle_only") and self.draft_head is None:
+            if draft_mode == "dflash_only" and self.dflash_drafter is None:
+                self.draft_mode = "none"
+            elif draft_mode == "dflash" and self.dflash_drafter is None:
+                self.draft_mode = "two_tier" if (self.native_mtp is not None or self.draft_head is not None) else "pld_only"
+            elif draft_mode == "mtp_only" and self.native_mtp is None:
+                self.draft_mode = "none"
+            elif (
+                draft_mode in ("two_tier", "eagle_only")
+                and self.draft_head is None
+                and self.native_mtp is None
+                and self.dflash_drafter is None
+            ):
                 self.draft_mode = "pld_only" if draft_mode == "two_tier" else "none"
             else:
                 self.draft_mode = draft_mode
@@ -990,6 +1156,7 @@ class TensorMMUEngine:
             "all_experts_mapped": all_mapped,
             "cuda_graph_mode": graph_mode,
             "kv_cache_dtype": get_kv_cache_dtype(),
+            "gdn_in_proj_dtype": get_gdn_in_proj_dtype(),
             "max_pages_per_layer": max_pages,
             "tlb_strategy": self.tlb_strategy,
             "page_storage": self.page_storage,
@@ -998,6 +1165,9 @@ class TensorMMUEngine:
             "default_thinking_budget": self.default_thinking_budget,
             "has_eagle_draft_head": self.draft_head is not None,
             "has_native_mtp": self.native_mtp is not None,
+            "has_dflash2": self.dflash_drafter is not None,
+            "dflash_model": self.dflash_drafter.source_id if self.dflash_drafter is not None else None,
+            "dflash_block_size": self.dflash_drafter.block_size if self.dflash_drafter is not None else None,
             "has_lookahead_bank": self.lookahead_bank is not None,
             "has_qwen4_native_encoder": self.qwen4_formatter is not None,
             "confidence_gated_moe": self.confidence_gated_moe,
@@ -1217,6 +1387,7 @@ class TensorMMUEngine:
 
         prompt_list = prompt_ids[0].tolist()
         prefix_reused_tokens = 0
+        dflash_hooks: Optional[_DFlashTargetTapHooks] = None
 
         if freeze_l1_promotion:
             for mlp in self.paged_layers.values():
@@ -1228,17 +1399,36 @@ class TensorMMUEngine:
             p_mask = torch.ones_like(prompt_ids, dtype=torch.long, device=dev)
             base_trunk = getattr(self.model, "model", None)
             lm_head_mod = getattr(self.model, "lm_head", None)
-            mtp_active = self.native_mtp is not None and use_greedy_spec and eff_draft_mode in ("two_tier", "mtp_only")
+            dflash_active = (
+                self.dflash_drafter is not None
+                and use_greedy_spec
+                and eff_draft_mode in ("dflash", "dflash_only", "two_tier")
+            )
+            mtp_active = (
+                self.native_mtp is not None
+                and not dflash_active
+                and use_greedy_spec
+                and eff_draft_mode in ("two_tier", "mtp_only")
+            )
+            if dflash_active and self.dflash_drafter is not None:
+                dflash_hooks = _DFlashTargetTapHooks(self.model, self.dflash_drafter)
             prefill_cancelled = False
+            block_dflash_kv_cpu: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None
             if base_trunk is not None and lm_head_mod is not None:
                 seq_len_p = int(prompt_ids.shape[1])
                 prefill_chunk = 1024 if seq_len_p > 32768 else (2048 if seq_len_p > 20480 else 4096)
                 cpu_dev = torch.device("cpu")
                 hit_entry = self._find_best_prefix_entry(prompt_list)
+                if hit_entry is not None:
+                    if (dflash_active and hit_entry.dflash_kv_cpu is None) or (
+                        mtp_active and hit_entry.mtp_kv_cpu is None
+                    ):
+                        hit_entry = None
                 start_offset = 0
                 pkv = None
                 h_prev_tail_gpu: Optional[torch.Tensor] = None
                 hit_mtp_kv_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+                hit_dflash_kv_cpu: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None
 
                 if hit_entry is not None:
                     start_offset = len(hit_entry.token_ids)
@@ -1246,6 +1436,7 @@ class TensorMMUEngine:
                     pkv = _clone_cache_tree_to_device(hit_entry.pkv_cpu, dev)
                     h_prev_tail_gpu = hit_entry.h_tail_cpu.to(device=dev)
                     hit_mtp_kv_cpu = hit_entry.mtp_kv_cpu
+                    hit_dflash_kv_cpu = hit_entry.dflash_kv_cpu
 
                 # If this prompt exceeds the pre-allocated CUDA-Graph KV slab (or free VRAM is tight before a large cold prefill),
                 # release the stale static KV slab BEFORE `base_trunk` runs (`bind_prefill_cache` reallocates it afterward anyway!).
@@ -1272,6 +1463,13 @@ class TensorMMUEngine:
                         total_prompt_len=seq_len_p,
                         start_offset=start_offset,
                         kv_cpu_snap=hit_mtp_kv_cpu,
+                    )
+                if dflash_active:
+                    assert self.dflash_drafter is not None
+                    self.dflash_drafter.prepare_streaming_prefill(
+                        total_prompt_len=seq_len_p,
+                        start_offset=start_offset,
+                        kv_cpu_snap=hit_dflash_kv_cpu,
                     )
 
                 eff_shared_len = self._last_shared_prefix_len if shared_prefix_len is None else int(shared_prefix_len)
@@ -1310,6 +1508,19 @@ class TensorMMUEngine:
                         p_end = min(seq_len_p, p_start + prefill_chunk)
                         if block_ckpt_pos > p_start and block_ckpt_pos < p_end:
                             p_end = block_ckpt_pos
+                        df_keep_s = p_end
+                        if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None:
+                            d_win = self.dflash_drafter.max_sliding_window
+                            if d_win <= 0:
+                                df_keep_s = p_start
+                            else:
+                                df_keep_s = max(p_start, seq_len_p - d_win)
+                                if admit_prefix_cache and block_ckpt_pos >= _PREFIX_CACHE_MIN_TOKENS and p_end <= block_ckpt_pos:
+                                    df_keep_s = min(df_keep_s, max(p_start, block_ckpt_pos - d_win))
+                            if df_keep_s < p_end:
+                                dflash_hooks.arm(rel_start=df_keep_s - p_start)
+                            else:
+                                dflash_hooks.disarm()
                         _q4_mixer_cap[0] = None
                         c_out = base_trunk(
                             input_ids=prompt_ids[:, p_start:p_end],
@@ -1320,6 +1531,13 @@ class TensorMMUEngine:
                         pkv = c_out.past_key_values
                         c_h = c_out.last_hidden_state
                         del c_out
+
+                        if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None and dflash_hooks.enabled:
+                            aux_chunk = dflash_hooks.pop_concat()
+                            dflash_hooks.disarm()
+                            if aux_chunk is not None:
+                                self.dflash_drafter.commit_target_context(aux_chunk, start_pos=df_keep_s)
+                                del aux_chunk
 
                         c_h_mtp = _q4_mixer_cap[0] if (mtp_is_q4 and _q4_mixer_cap[0] is not None) else c_h
                         _q4_mixer_cap[0] = None
@@ -1361,6 +1579,8 @@ class TensorMMUEngine:
                         if block_ckpt_pos > 0 and p_end == block_ckpt_pos and pkv is not None and rolling_tail is not None:
                             block_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
                             block_h_tail_cpu = rolling_tail.detach().to(device=cpu_dev, copy=True)
+                            if dflash_active and self.dflash_drafter is not None:
+                                block_dflash_kv_cpu = self.dflash_drafter.snapshot_kv_cpu(block_ckpt_pos)
 
                         p_start = p_end
                         if (
@@ -1401,12 +1621,25 @@ class TensorMMUEngine:
                 block_is_pinned_sys = False
                 block_pkv_cpu = None
                 block_h_tail_cpu = None
+                df_keep_s_full = 0
+                if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None:
+                    seq_len_f = int(prompt_ids.shape[1])
+                    self.dflash_drafter.prepare_streaming_prefill(total_prompt_len=seq_len_f, start_offset=0)
+                    d_win = self.dflash_drafter.max_sliding_window
+                    df_keep_s_full = max(0, seq_len_f - d_win) if d_win > 0 else 0
+                    dflash_hooks.arm(rel_start=df_keep_s_full)
                 out = self.model(input_ids=prompt_ids, attention_mask=p_mask, use_cache=True)
                 pkv = out.past_key_values
                 last_logits = out.logits[0, -1]
                 assert hook.last_hidden is not None
                 h_suffix = hook.last_hidden
                 del out
+                if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None and dflash_hooks.enabled:
+                    aux_full = dflash_hooks.pop_concat()
+                    dflash_hooks.disarm()
+                    if aux_full is not None:
+                        self.dflash_drafter.commit_target_context(aux_full, start_pos=df_keep_s_full)
+                        del aux_full
                 h_verified = h_suffix[:, -1:, :].clone()
                 ctx_tail = h_suffix[:, -min(8, int(h_suffix.shape[1])) :, :].clone()
                 if mtp_active:
@@ -1447,10 +1680,12 @@ class TensorMMUEngine:
                         block_h_tail_cpu,
                         b_mtp,
                         pinned_system=block_is_pinned_sys,
+                        dflash_kv_cpu=block_dflash_kv_cpu,
                     )
                 full_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
                 full_h_tail_cpu = ctx_tail.detach().to(device=cpu_dev, copy=True)
                 full_mtp_cpu = self.native_mtp.snapshot_kv_cpu() if mtp_active and self.native_mtp is not None else None
+                full_dflash_cpu = self.dflash_drafter.snapshot_kv_cpu() if dflash_active and self.dflash_drafter is not None else None
                 superseded = hit_entry if (hit_entry is not None and not hit_entry.pinned_system) else None
                 self._store_prefix_entry(
                     prompt_list,
@@ -1459,9 +1694,10 @@ class TensorMMUEngine:
                     full_mtp_cpu,
                     pinned_system=False,
                     replace_entry=superseded,
+                    dflash_kv_cpu=full_dflash_cpu,
                 )
 
-            del ctx_tail, h_prev_tail_gpu, block_pkv_cpu, block_h_tail_cpu
+            del ctx_tail, h_prev_tail_gpu, block_pkv_cpu, block_h_tail_cpu, block_dflash_kv_cpu
             # Release oversized prefill scratch buffer (`~320 MiB` at 4096 chunk) before KV/graph binding
             if dev.type == "cuda":
                 from runtime.moe_tlb_kernels import get_shared_moe_workspace
@@ -1493,6 +1729,8 @@ class TensorMMUEngine:
             pld_accepted = 0
             eagle_proposed = 0
             eagle_accepted = 0
+            dflash_proposed = 0
+            dflash_accepted = 0
             prev_demand_misses = 0
             l3_misses_per_tok_ema = 32.0
             try:
@@ -1551,6 +1789,10 @@ class TensorMMUEngine:
                 )
                 if runner_bound:
                     pkv = None
+                    if dflash_hooks is not None:
+                        # CUDA Graph decode captures `runner.last_aux_hidden_gpu` directly; detach Python prefill hooks!
+                        dflash_hooks.close()
+                        dflash_hooks = None
                     if (
                         dev.type == "cuda"
                         and (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)) > 512 * (1024 ** 2)
@@ -1574,10 +1816,19 @@ class TensorMMUEngine:
                                 _, h_ft, _ = runner.step([int(ft)], return_logits=False)
                                 runner.finalize_step(1, 1)
                                 forward_steps += 1
+                                if dflash_active and self.dflash_drafter is not None and runner.last_aux_hidden_gpu is not None:
+                                    self.dflash_drafter.commit_target_context(runner.last_aux_hidden_gpu[:, :1, :])
+                                elif mtp_active and self.native_mtp is not None:
+                                    self.native_mtp.draft_k_tokens(
+                                        last_tok_id=int(ft), last_hidden=h_verified, max_draft_tokens=1, min_conf=2.0
+                                    )
+                                    self.native_mtp.commit_verified_tokens(0)
                                 h_verified = h_ft[:, -1:, :].clone()
                             elif not runner_bound and ones_mask_buf is not None:
                                 clen = len(seq_ids) - 1
                                 s_t = torch.tensor([[int(ft)]], dtype=torch.long, device=dev)
+                                if dflash_active and dflash_hooks is not None:
+                                    dflash_hooks.arm(0)
                                 out_ft = self.model(
                                     input_ids=s_t,
                                     attention_mask=ones_mask_buf[:, : clen + 1],
@@ -1586,6 +1837,17 @@ class TensorMMUEngine:
                                 )
                                 pkv = out_ft.past_key_values
                                 forward_steps += 1
+                                if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None and dflash_hooks.enabled:
+                                    aux_ft = dflash_hooks.pop_concat()
+                                    dflash_hooks.disarm()
+                                    if aux_ft is not None:
+                                        self.dflash_drafter.commit_target_context(aux_ft[:, :1, :])
+                                        del aux_ft
+                                elif mtp_active and self.native_mtp is not None:
+                                    self.native_mtp.draft_k_tokens(
+                                        last_tok_id=int(ft), last_hidden=h_verified, max_draft_tokens=1, min_conf=2.0
+                                    )
+                                    self.native_mtp.commit_verified_tokens(0)
                                 if hook.last_hidden is not None:
                                     h_verified = hook.last_hidden[:, -1:, :].clone()
                             else:
@@ -1633,6 +1895,14 @@ class TensorMMUEngine:
                             )
                             if draft_toks:
                                 draft_source = "eagle"
+                    elif eff_draft_mode in ("dflash", "dflash_only"):
+                        if dflash_active and self.dflash_drafter is not None:
+                            draft_toks = self.dflash_drafter.draft_block(
+                                anchor_tok_id=last_tok,
+                                max_draft_tokens=k_budget,
+                            )
+                            if draft_toks:
+                                draft_source = "dflash"
                     elif eff_draft_mode == "mtp_only":
                         if self.native_mtp is not None:
                             all_mapped_now = bool(
@@ -1658,64 +1928,80 @@ class TensorMMUEngine:
                             if draft_toks:
                                 draft_source = "mtp"
                     elif eff_draft_mode == "two_tier":
-                        is_moe_graph = runner_bound and not allow_2gram_pld
-                        pld_min_ord = 4 if is_moe_graph else 3
-                        k_pld = min(3 if is_moe_graph else gen_helper.pld_long_draft_tokens, k_budget)
-                        cand_pld, matched_n = self.pld_drafter.draft(
-                            seq_ids, k_pld, eos_ids=eos_ids, min_order_override=pld_min_ord
-                        )
-                        if cand_pld and matched_n >= pld_min_ord:
-                            draft_toks = cand_pld
-                            draft_source = "pld"
-                        elif self.native_mtp is not None:
-                            all_mapped_now = bool(
-                                self.paged_layers
-                                and all(getattr(m.tlb_cache, "all_experts_mapped", False) for m in self.paged_layers.values())
+                        if dflash_active and self.dflash_drafter is not None:
+                            k_df = min(self.dflash_drafter.max_draft_tokens, k_budget)
+                            cand_pld, matched_n = self.pld_drafter.draft(
+                                seq_ids, k_df, eos_ids=eos_ids, min_order_override=5
                             )
-                            if all_mapped_now:
-                                k_mtp = min(mtp_warm_k, k_budget)
-                                min_c = mtp_mapped_conf
-                            elif mtp_warm_k > 1 and forward_steps >= 2 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
-                                k_mtp = min(mtp_warm_k, k_budget)
-                                min_c = max(0.45, mtp_mapped_conf)
+                            if cand_pld and matched_n >= 5 and len(cand_pld) >= k_df:
+                                draft_toks = cand_pld
+                                draft_source = "pld"
                             else:
-                                k_mtp = min(2, mtp_warm_k, k_budget)
-                                min_c = max(0.50, mtp_mapped_conf)
-                            cand_mtp, _ = self.native_mtp.draft_k_tokens(
-                                last_tok_id=last_tok,
-                                last_hidden=h_verified,
-                                max_draft_tokens=k_mtp,
-                                min_conf=min_c,
-                                eos_ids=eos_ids,
-                            )
-                            if cand_mtp:
-                                draft_toks = cand_mtp
-                                draft_source = "mtp"
-                        elif not is_moe_graph:
-                            if self.draft_head is not None:
-                                k_eag = min(gen_helper.max_draft_tokens, k_budget)
-                                draft_toks = self.draft_head.draft(
-                                    h_verified=h_verified,
-                                    last_tok_id=last_tok,
-                                    c_ema=c_ema,
-                                    embed_fn=embed_fn,
-                                    max_draft_tokens=k_eag,
-                                    step0_conf_threshold=eff_s0_conf,
-                                    later_conf_threshold=eff_lt_conf,
-                                    step0_margin_threshold=eff_s0_marg,
-                                    later_margin_threshold=eff_lt_marg,
-                                    min_cum_prob=eff_min_cum,
-                                    eos_ids=eos_ids,
+                                draft_toks = self.dflash_drafter.draft_block(
+                                    anchor_tok_id=last_tok,
+                                    max_draft_tokens=k_df,
                                 )
                                 if draft_toks:
-                                    draft_source = "eagle"
-                            if not draft_toks and allow_2gram_pld:
-                                cand_bi, _ = self.pld_drafter.draft(
-                                    seq_ids, min(2, k_budget), eos_ids=eos_ids, min_order_override=2
+                                    draft_source = "dflash"
+                        else:
+                            is_moe_graph = runner_bound and not allow_2gram_pld
+                            pld_min_ord = 4 if is_moe_graph else 3
+                            k_pld = min(3 if is_moe_graph else gen_helper.pld_long_draft_tokens, k_budget)
+                            cand_pld, matched_n = self.pld_drafter.draft(
+                                seq_ids, k_pld, eos_ids=eos_ids, min_order_override=pld_min_ord
+                            )
+                            if cand_pld and matched_n >= pld_min_ord:
+                                draft_toks = cand_pld
+                                draft_source = "pld"
+                            elif self.native_mtp is not None:
+                                all_mapped_now = bool(
+                                    self.paged_layers
+                                    and all(getattr(m.tlb_cache, "all_experts_mapped", False) for m in self.paged_layers.values())
                                 )
-                                if cand_bi:
-                                    draft_toks = cand_bi
-                                    draft_source = "pld"
+                                if all_mapped_now:
+                                    k_mtp = min(mtp_warm_k, k_budget)
+                                    min_c = mtp_mapped_conf
+                                elif mtp_warm_k > 1 and forward_steps >= 2 and l3_misses_per_tok_ema <= mtp_warm_miss_thresh:
+                                    k_mtp = min(mtp_warm_k, k_budget)
+                                    min_c = max(0.45, mtp_mapped_conf)
+                                else:
+                                    k_mtp = min(2, mtp_warm_k, k_budget)
+                                    min_c = max(0.50, mtp_mapped_conf)
+                                cand_mtp, _ = self.native_mtp.draft_k_tokens(
+                                    last_tok_id=last_tok,
+                                    last_hidden=h_verified,
+                                    max_draft_tokens=k_mtp,
+                                    min_conf=min_c,
+                                    eos_ids=eos_ids,
+                                )
+                                if cand_mtp:
+                                    draft_toks = cand_mtp
+                                    draft_source = "mtp"
+                            elif not is_moe_graph:
+                                if self.draft_head is not None:
+                                    k_eag = min(gen_helper.max_draft_tokens, k_budget)
+                                    draft_toks = self.draft_head.draft(
+                                        h_verified=h_verified,
+                                        last_tok_id=last_tok,
+                                        c_ema=c_ema,
+                                        embed_fn=embed_fn,
+                                        max_draft_tokens=k_eag,
+                                        step0_conf_threshold=eff_s0_conf,
+                                        later_conf_threshold=eff_lt_conf,
+                                        step0_margin_threshold=eff_s0_marg,
+                                        later_margin_threshold=eff_lt_marg,
+                                        min_cum_prob=eff_min_cum,
+                                        eos_ids=eos_ids,
+                                    )
+                                    if draft_toks:
+                                        draft_source = "eagle"
+                                if not draft_toks and allow_2gram_pld:
+                                    cand_bi, _ = self.pld_drafter.draft(
+                                        seq_ids, min(2, k_budget), eos_ids=eos_ids, min_order_override=2
+                                    )
+                                    if cand_bi:
+                                        draft_toks = cand_bi
+                                        draft_source = "pld"
 
                 K = len(draft_toks)
                 M = K + 1
@@ -1735,9 +2021,12 @@ class TensorMMUEngine:
                     pld_proposed += K
                 elif draft_source == "eagle":
                     eagle_proposed += K
+                elif draft_source == "dflash":
+                    dflash_proposed += K
 
                 use_graph_step = runner_bound and runner is not None and runner.can_run_step(M)
                 step_logits_gpu: Optional[torch.Tensor] = None
+                eager_aux_step: Optional[torch.Tensor] = None
                 if use_graph_step:
                     pred_ids_graph, h_step_all, step_logits_gpu = runner.step(
                         [last_tok, *draft_toks], return_logits=not use_greedy_spec
@@ -1754,6 +2043,8 @@ class TensorMMUEngine:
 
                         prepare_hybrid_cache_for_speculative_step(pkv, K)
 
+                    if dflash_active and dflash_hooks is not None:
+                        dflash_hooks.arm(0)
                     out = self.model(
                         input_ids=step_ids,
                         attention_mask=cur_mask,
@@ -1762,6 +2053,9 @@ class TensorMMUEngine:
                     )
                     pkv = out.past_key_values
                     forward_steps += 1
+                    if dflash_active and dflash_hooks is not None and dflash_hooks.enabled:
+                        eager_aux_step = dflash_hooks.pop_concat()
+                        dflash_hooks.disarm()
                     assert hook.last_hidden is not None
                     h_step_all = hook.last_hidden
                     step_logits_gpu = out.logits
@@ -1792,6 +2086,8 @@ class TensorMMUEngine:
                         pld_accepted += n_acc
                     elif draft_source == "eagle":
                         eagle_accepted += n_acc
+                    elif draft_source == "dflash":
+                        dflash_accepted += n_acc
 
                     if not hit_eos and (len(gen_ids) + len(emitted_visible) < max_new_tokens):
                         bonus_tok = int(pred_ids[n_acc])
@@ -1802,10 +2098,13 @@ class TensorMMUEngine:
                         else:
                             emitted_visible.append(bonus_tok)
 
+                    eff_kv_add = max(1, valid_kv_added)
                     if use_graph_step:
                         assert runner is not None
-                        runner.finalize_step(M, max(1, valid_kv_added))
-                        if self.native_mtp is not None:
+                        runner.finalize_step(M, eff_kv_add)
+                        if dflash_active and self.dflash_drafter is not None and runner.last_aux_hidden_gpu is not None:
+                            self.dflash_drafter.commit_target_context(runner.last_aux_hidden_gpu[:, :eff_kv_add, :])
+                        if mtp_active and self.native_mtp is not None:
                             self.native_mtp.commit_verified_tokens(n_acc)
                         if K > 0:
                             for mlp in self.paged_layers.values():
@@ -1814,14 +2113,20 @@ class TensorMMUEngine:
                     elif K > 0:
                         from runtime.qwen3_next_kernels import finalize_or_rollback_hybrid_cache
 
-                        finalize_or_rollback_hybrid_cache(pkv, M, max(1, valid_kv_added))
-                        if self.native_mtp is not None:
+                        finalize_or_rollback_hybrid_cache(pkv, M, eff_kv_add)
+                        if dflash_active and self.dflash_drafter is not None and eager_aux_step is not None:
+                            self.dflash_drafter.commit_target_context(eager_aux_step[:, :eff_kv_add, :])
+                        if mtp_active and self.native_mtp is not None:
                             self.native_mtp.commit_verified_tokens(n_acc)
                         for mlp in self.paged_layers.values():
                             if hasattr(mlp, "commit_speculative_step"):
                                 mlp.commit_speculative_step(n_acc)
-                    elif self.native_mtp is not None:
-                        self.native_mtp.commit_verified_tokens(0)
+                    else:
+                        if dflash_active and self.dflash_drafter is not None and eager_aux_step is not None:
+                            self.dflash_drafter.commit_target_context(eager_aux_step[:, :1, :])
+                        if mtp_active and self.native_mtp is not None:
+                            self.native_mtp.commit_verified_tokens(0)
+                    del eager_aux_step
 
                     last_valid_pos = max(0, valid_kv_added - 1)
                     h_verified = h_step_all[:, last_valid_pos : last_valid_pos + 1, :].clone()
@@ -1889,6 +2194,8 @@ class TensorMMUEngine:
                 torch.cuda.empty_cache()
             raise
         finally:
+            if dflash_hooks is not None:
+                dflash_hooks.close()
             if freeze_l1_promotion:
                 for mlp in self.paged_layers.values():
                     if hasattr(mlp.tlb_cache, "set_freeze_l1_promotion"):
@@ -1949,6 +2256,8 @@ class TensorMMUEngine:
             lookahead_precision_pct=la_prec,
             lookahead_coverage_pct=la_cov,
             effective_stall_free_hit_pct=eff_hit_rate,
+            dflash_proposed=dflash_proposed,
+            dflash_accepted=dflash_accepted,
         )
 
         self.requests_served += 1
@@ -1982,6 +2291,10 @@ class TensorMMUEngine:
             "tlb_slots": self.tlb_slots,
             "vm_mode": self.vm_mode,
             "draft_mode": self.draft_mode,
+            "gdn_in_proj_dtype": get_gdn_in_proj_dtype(),
+            "has_dflash2": self.dflash_drafter is not None,
+            "dflash_proposed": int(stats.dflash_proposed),
+            "dflash_accepted": int(stats.dflash_accepted),
             "prefix_reused_tokens": int(prefix_reused_tokens),
         }
         if ttft_ms is not None:
@@ -2499,6 +2812,7 @@ def create_openai_web_app(
                         tlb_strategy=body.get("tlb_strategy"),
                         page_storage=body.get("page_storage"),
                         draft_mode=body.get("draft_mode"),
+                        dflash_model=body.get("dflash_model"),
                     ),
                 )
             else:

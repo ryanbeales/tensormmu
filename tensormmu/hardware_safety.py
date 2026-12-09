@@ -299,6 +299,38 @@ def assess_cartridge_fit(
     tie_emb = bool(manifest.get("tie_word_embeddings", False))
     if should_offload_embed_to_cpu(embed_bytes, vm_mode=requested_vm_mode, tie_word_embeddings=tie_emb):
         core_disk_gb = max(0.0, core_disk_gb - (embed_bytes / float(1024 ** 3)))
+
+    # Account for opt-in runtime `INT8`/`INT4` GatedDeltaNet `in_proj` compression (`TMMU_GDN_IN_PROJ_DTYPE`)
+    from runtime.qwen3_next_kernels import get_gdn_in_proj_dtype
+
+    gdn_proj_dt = get_gdn_in_proj_dtype()
+    if gdn_proj_dt in ("int8", "int4") and h_sz > 0:
+        layers_meta_all = manifest.get("layers", {})
+        layer_types_cfg = tc.get("layer_types") or []
+        n_unquant_gdn = 0
+        for l_idx_str, l_meta in layers_meta_all.items():
+            ql_map = l_meta.get("quant_linears", {}) or {}
+            if "linear_attn.in_proj_qkvz" in ql_map or "linear_attn.in_proj_qkv" in ql_map:
+                continue
+            li_int = int(l_idx_str) if str(l_idx_str).isdigit() else -1
+            is_lin = False
+            if 0 <= li_int < len(layer_types_cfg):
+                is_lin = "linear" in str(layer_types_cfg[li_int]).lower()
+            elif int(tc.get("full_attention_interval", 0) or 0) > 1 and li_int >= 0:
+                iv = int(tc["full_attention_interval"])
+                is_lin = ((li_int + 1) % iv) != 0
+            if is_lin:
+                n_unquant_gdn += 1
+        if n_unquant_gdn > 0:
+            hk = int(tc.get("linear_num_key_heads", 16))
+            hv = int(tc.get("linear_num_value_heads", 32))
+            kd = int(tc.get("linear_key_head_dim", 128))
+            vd = int(tc.get("linear_value_head_dim", 128))
+            qkvz_out = 2 * hk * kd + 2 * hv * vd
+            bf16_bytes = n_unquant_gdn * qkvz_out * h_sz * 2
+            save_frac = 0.498 if gdn_proj_dt == "int8" else 0.718
+            core_disk_gb = max(0.0, core_disk_gb - (bf16_bytes * save_frac) / float(1024 ** 3))
+
     core_vram_gb = core_disk_gb + runtime_overhead_gb
 
     is_moe = manifest.get("format_version") == "nvm_moe_v1"

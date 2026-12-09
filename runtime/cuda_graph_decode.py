@@ -22,7 +22,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -1804,6 +1804,7 @@ class _CapturedGraphPlan:
         self.ple_embed_gpu: Optional[torch.Tensor] = None
         self.last_hidden_gpu: Optional[torch.Tensor] = None
         self.last_pre_mixer_gpu: Optional[torch.Tensor] = None
+        self.aux_hidden_gpu: Optional[torch.Tensor] = None
         self.logits_gpu: Optional[torch.Tensor] = None
         self.pred_ids_gpu: Optional[torch.Tensor] = None
         self.pred_ids_pinned_cpu: Optional[torch.Tensor] = None
@@ -1910,6 +1911,11 @@ class CUDAGraphDecodeRunner:
         self._plans_by_m: Dict[int, _CapturedGraphPlan] = {}
         self._captured_sig: Optional[Tuple[Any, ...]] = None
 
+        # Optional auxiliary target-layer hidden capture for DFlash / DFlash2 block-diffusion drafting
+        self.aux_capture_layer_ids: Tuple[int, ...] = ()
+        self.aux_hc_tap_mode: str = "layer_output_mean"
+        self.last_aux_hidden_gpu: Optional[torch.Tensor] = None
+
         if self.is_supported:
             self._init_control_buffers()
 
@@ -1985,7 +1991,52 @@ class CUDAGraphDecodeRunner:
             )
             for idx, m in sorted(self.moe_experts_by_layer.items())
         )
-        return (self.max_seq_cap, self.max_qsa_blocks, moe_sig)
+        return (self.max_seq_cap, self.max_qsa_blocks, moe_sig, self.aux_capture_layer_ids, self.aux_hc_tap_mode)
+
+    def configure_aux_hidden_capture(
+        self,
+        layer_ids: Sequence[int],
+        hc_tap_mode: str = "layer_output_mean",
+    ) -> None:
+        """Configures zero-overhead in-graph capture of intermediate target decoder layer outputs (e.g. for DFlash2)."""
+        norm_ids = tuple(int(x) for x in layer_ids)
+        for lid in norm_ids:
+            if lid < 0 or lid >= self.num_layers:
+                raise ValueError(f"aux_capture_layer_ids index {lid} out of range [0, {self.num_layers}).")
+        norm_mode = str(hc_tap_mode or "layer_output_mean")
+        if norm_ids != self.aux_capture_layer_ids or norm_mode != self.aux_hc_tap_mode:
+            self.aux_capture_layer_ids = norm_ids
+            self.aux_hc_tap_mode = norm_mode
+            self.last_aux_hidden_gpu = None
+            self.invalidate_graphs()
+
+    def _record_aux_layer_output(
+        self,
+        layer_idx: int,
+        h_post_layer: torch.Tensor,
+        plan: _CapturedGraphPlan,
+    ) -> None:
+        if plan.aux_hidden_gpu is None or not self.aux_capture_layer_ids:
+            return
+        for slot_idx, target_lid in enumerate(self.aux_capture_layer_ids):
+            if target_lid == layer_idx:
+                from runtime.dflash2_drafter import contract_target_layer_hidden
+
+                next_hc = None
+                if self.arch_kind == "qwen4_exp" and self.hc_count > 1 and self.aux_hc_tap_mode == "post_next_hc_mix":
+                    if layer_idx + 1 < self.num_layers:
+                        next_hc = getattr(self.layers[layer_idx + 1], "attn_hyper_connection", None)
+                    elif self.text_model is not None:
+                        next_hc = getattr(self.text_model, "hyper_connection_mixer", None)
+                h_c = contract_target_layer_hidden(
+                    h_post_layer,
+                    hc_count=self.hc_count,
+                    target_hidden_size=self.hidden_size,
+                    hc_tap_mode=self.aux_hc_tap_mode,
+                    next_hc_module=next_hc,
+                )
+                d0 = slot_idx * self.hidden_size
+                plan.aux_hidden_gpu[:, :, d0 : d0 + self.hidden_size].copy_(h_c)
 
     @property
     def active_graph_mode(self) -> str:
@@ -2022,6 +2073,7 @@ class CUDAGraphDecodeRunner:
         self.qsa_tail_slab = None
         self.qsa_step_window_slab = None
         self.max_qsa_blocks = 0
+        self.last_aux_hidden_gpu = None
         self._graph_pool = None
         self.max_seq_cap = 0
         self.requested_max_total_len = 0
@@ -2783,6 +2835,12 @@ class CUDAGraphDecodeRunner:
         plan.last_hidden_gpu = torch.zeros((1, M, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         if self.arch_kind == "qwen4_exp":
             plan.last_pre_mixer_gpu = torch.zeros((1, M, self.stream_hidden_size), dtype=torch.bfloat16, device=self.device)
+        if self.aux_capture_layer_ids:
+            plan.aux_hidden_gpu = torch.zeros(
+                (1, M, len(self.aux_capture_layer_ids) * self.hidden_size),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
         plan.pred_ids_gpu = torch.zeros((M,), dtype=torch.long, device=self.device)
         plan.pred_ids_pinned_cpu = torch.zeros((M,), dtype=torch.long, device="cpu").pin_memory()
 
@@ -2843,6 +2901,7 @@ class CUDAGraphDecodeRunner:
                 for l_i in range(self.num_layers):
                     h = self._forward_attention_block(l_i, h, pos_emb, M)
                     h = self._forward_ffn_full_graph(l_i, h)
+                    self._record_aux_layer_output(l_i, h, plan)
                 self._apply_final_head(h, plan)
 
             with torch.cuda.stream(capture_stream):
@@ -2947,6 +3006,7 @@ class CUDAGraphDecodeRunner:
                 for pre_l in range(0, moe_indices[0]):
                     h = self._forward_attention_block(pre_l, h, pos_emb_holder[0], M)
                     h = self._forward_ffn_full_graph(pre_l, h)
+                    self._record_aux_layer_output(pre_l, h, plan)
                 _emit_pre_moe_router(0, h)
 
             def _make_shared_fn(r_idx: int):
@@ -2991,9 +3051,12 @@ class CUDAGraphDecodeRunner:
                         h_comb = shared_out_buf.view(1, M, self.hidden_size) + h_2
                         h = (h_res_buf + lyr.post_feedforward_layernorm(h_comb)) * lyr.layer_scalar
 
+                    self._record_aux_layer_output(l_idx, h, plan)
+
                     for mid_l in range(l_idx + 1, next_moe_l):
                         h = self._forward_attention_block(mid_l, h, pos_emb_holder[0], M)
                         h = self._forward_ffn_full_graph(mid_l, h)
+                        self._record_aux_layer_output(mid_l, h, plan)
 
                     if r_idx + 1 < R:
                         _emit_pre_moe_router(r_idx + 1, h)
@@ -3120,6 +3183,7 @@ class CUDAGraphDecodeRunner:
             plan.full_graph.replay()
             self._done_event.record(comp_stream)
             self._done_event.synchronize()
+            self.last_aux_hidden_gpu = plan.aux_hidden_gpu
             preds = plan.pred_ids_pinned_cpu.tolist()
             h_ret = plan.last_pre_mixer_gpu if (self.arch_kind == "qwen4_exp" and plan.last_pre_mixer_gpu is not None) else plan.last_hidden_gpu
             return preds, h_ret, (plan.logits_gpu if return_logits else None)
@@ -3170,6 +3234,7 @@ class CUDAGraphDecodeRunner:
 
         self._done_event.record(comp_stream)
         self._done_event.synchronize()
+        self.last_aux_hidden_gpu = plan.aux_hidden_gpu
         preds = plan.pred_ids_pinned_cpu.tolist()
         h_ret = plan.last_pre_mixer_gpu if (self.arch_kind == "qwen4_exp" and plan.last_pre_mixer_gpu is not None) else plan.last_hidden_gpu
         return preds, h_ret, (plan.logits_gpu if return_logits else None)
