@@ -151,9 +151,12 @@ extern "C" __global__ void dflash2_grouped_conv_bf16_kernel(
 // 2A. Stage 1 Block-Parallel Exact Top-K over Large Vocabulary (`2048` cols per CTA, `top_k <= 32`)
 //     Grid: `(num_chunks, N_pos, 1)`, Block: `256`
 extern "C" __global__ void dflash2_vocab_topk_stage1_bf16_kernel(
-    const bf16_t* __restrict__ logits_bf16, // [N_pos, V_stride]
-    float* __restrict__ part_vals,          // [N_pos, num_chunks, top_k]
-    int* __restrict__ part_ids,             // [N_pos, num_chunks, top_k]
+    const bf16_t* __restrict__ logits_bf16,      // [N_pos, V_stride]
+    float* __restrict__ part_vals,               // [N_pos, num_chunks, top_k]
+    int* __restrict__ part_ids,                  // [N_pos, num_chunks, top_k]
+    const unsigned int* __restrict__ step0_bm,   // [n_words] or nullptr (when has_bm_ptr == nullptr or *has_bm_ptr == 0)
+    const int* __restrict__ has_bm_ptr,          // [1] int32 flag or nullptr
+    int n_bm_words,
     int V_stride,
     int V_valid,
     int num_chunks,
@@ -173,6 +176,7 @@ extern "C" __global__ void dflash2_vocab_topk_stage1_bf16_kernel(
 
     const int v_base = chunk * 2048;
     const long long row_off = (long long)pos * (long long)V_stride;
+    const bool apply_bm = (pos == 0) && (step0_bm != nullptr) && (has_bm_ptr != nullptr) && ((*has_bm_ptr) != 0);
 
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -180,9 +184,16 @@ extern "C" __global__ void dflash2_vocab_topk_stage1_bf16_kernel(
         const int v_idx = v_base + loc;
         float v = -1e30f;
         if (v_idx < V_valid) {
-            v = bf16_to_f32(__ldg(&logits_bf16[row_off + v_idx])) * out_mult;
-            if (softcap > 0.0f) {
-                v = tanhf(v / softcap) * softcap;
+            bool allowed = true;
+            if (apply_bm) {
+                const int w = v_idx >> 5;
+                allowed = (w < n_bm_words) && (((__ldg(&step0_bm[w]) >> (v_idx & 31)) & 1U) != 0U);
+            }
+            if (allowed) {
+                v = bf16_to_f32(__ldg(&logits_bf16[row_off + v_idx])) * out_mult;
+                if (softcap > 0.0f) {
+                    v = tanhf(v / softcap) * softcap;
+                }
             }
         }
         s_val[loc] = v;
@@ -918,6 +929,9 @@ class DFlash2DraftModule(nn.Module):
         self._stat_part_ids: Optional[torch.Tensor] = None
         self._stat_out_ids_gpu: Optional[torch.Tensor] = None
         self._stat_out_ids_pin: Optional[torch.Tensor] = None
+        self._stat_step0_bm_i32: Optional[torch.Tensor] = None
+        self._stat_has_bm_i32: Optional[torch.Tensor] = None
+        self._bm_was_active: bool = False
         self._done_event: Optional[torch.cuda.Event] = (
             torch.cuda.Event() if (torch.cuda.is_available() and self.device.type == "cuda") else None
         )
@@ -1315,6 +1329,8 @@ class DFlash2DraftModule(nn.Module):
         logits: torch.Tensor,  # [1, K_draft, V_stride]
         anchor_id_gpu_i64: torch.Tensor,  # [1] int64
         out_ids_gpu_i64: torch.Tensor,  # [K_draft] int64
+        step0_bm_gpu_i32: Optional[torch.Tensor] = None,
+        has_bm_gpu_i32: Optional[torch.Tensor] = None,
     ) -> None:
         K_draft = int(draft_hidden.shape[1])
         V_stride = int(logits.shape[-1])
@@ -1349,16 +1365,22 @@ class DFlash2DraftModule(nn.Module):
             p_pv = ctypes.c_void_p(self._stat_part_vals.data_ptr())
             assert self._stat_part_ids is not None
             p_pi = ctypes.c_void_p(self._stat_part_ids.data_ptr())
+            p_bm = ctypes.c_void_p(step0_bm_gpu_i32.data_ptr() if step0_bm_gpu_i32 is not None else 0)
+            p_hbm = ctypes.c_void_p(has_bm_gpu_i32.data_ptr() if has_bm_gpu_i32 is not None else 0)
+            c_nbm = ctypes.c_int(int(step0_bm_gpu_i32.numel()) if step0_bm_gpu_i32 is not None else 0)
             c_vs = ctypes.c_int(V_stride)
             c_vv = ctypes.c_int(V_valid)
             c_nc = ctypes.c_int(num_chunks)
             c_tk = ctypes.c_int(eff_top_k)
             c_om = ctypes.c_float(self.output_multiplier)
             c_sc = ctypes.c_float(self.final_logit_softcap)
-            args1 = (ctypes.c_void_p * 9)(
+            args1 = (ctypes.c_void_p * 12)(
                 ctypes.cast(ctypes.byref(p_log), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(p_pv), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(p_pi), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_bm), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_hbm), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_nbm), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(c_vs), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(c_vv), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(c_nc), ctypes.c_void_p),
@@ -1428,6 +1450,10 @@ class DFlash2DraftModule(nn.Module):
         lg = logits[:, :, :V_valid].float() * self.output_multiplier
         if self.final_logit_softcap > 0.0:
             lg = torch.tanh(lg / self.final_logit_softcap) * self.final_logit_softcap
+        if step0_bm_gpu_i32 is not None and (has_bm_gpu_i32 is None or int(has_bm_gpu_i32.item()) != 0):
+            from runtime.grammar_bitmask import apply_vocab_bitmask_cuda
+
+            apply_vocab_bitmask_cuda(lg[:, :1, :], step0_bm_gpu_i32, vocab_size=V_valid)
         if not self.has_selector or self.selector_hidden_proj is None:
             out_ids_gpu_i64.copy_(lg[0].argmax(dim=-1))
             return
@@ -1485,6 +1511,8 @@ class DFlash2DraftModule(nn.Module):
             logits=logits,
             anchor_id_gpu_i64=self._stat_anchor_i64,
             out_ids_gpu_i64=self._stat_out_ids_gpu,
+            step0_bm_gpu_i32=self._stat_step0_bm_i32,
+            has_bm_gpu_i32=self._stat_has_bm_i32,
         )
         self._stat_out_ids_pin.copy_(self._stat_out_ids_gpu, non_blocking=True)
 
@@ -1503,6 +1531,10 @@ class DFlash2DraftModule(nn.Module):
         self._stat_ctrl_gpu = torch.zeros((n_ctrl,), dtype=torch.long, device=self.device)
         self._stat_out_ids_gpu = torch.zeros((K_draft,), dtype=torch.long, device=self.device)
         self._stat_out_ids_pin = torch.zeros((K_draft,), dtype=torch.long, device="cpu").pin_memory()
+        n_bm_words = (self.vocab_size + 31) // 32
+        self._stat_step0_bm_i32 = torch.zeros((n_bm_words,), dtype=torch.int32, device=self.device)
+        self._stat_has_bm_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        self._bm_was_active = False
 
         # Pre-allocate Top-K workspace BEFORE entering CUDA Graph capture!
         lm_head = self._get_lm_head()
@@ -1557,6 +1589,7 @@ class DFlash2DraftModule(nn.Module):
         anchor_tok_id: int,
         max_draft_tokens: Optional[int] = None,
         use_cuda_graph: bool = True,
+        step0_bitmask_gpu: Optional[torch.Tensor] = None,
     ) -> List[int]:
         """Drafts up to `block_size - 1` (`7`) parallel continuation tokens in 1 CUDA-Graphed forward pass."""
         k_req = self.max_draft_tokens if max_draft_tokens is None else min(int(max_draft_tokens), self.max_draft_tokens)
@@ -1582,6 +1615,19 @@ class DFlash2DraftModule(nn.Module):
             assert self._stat_past_len_i32 is not None and self._stat_anchor_i64 is not None
             assert self._stat_ctrl_pin is not None and self._stat_ctrl_gpu is not None
             assert self._stat_out_ids_pin is not None and self._done_event is not None
+            assert self._stat_step0_bm_i32 is not None and self._stat_has_bm_i32 is not None
+
+            if step0_bitmask_gpu is not None:
+                bm_flat = step0_bitmask_gpu.view(-1)
+                n_cp = min(int(self._stat_step0_bm_i32.numel()), int(bm_flat.numel()))
+                if n_cp < int(self._stat_step0_bm_i32.numel()):
+                    self._stat_step0_bm_i32.zero_()
+                self._stat_step0_bm_i32[:n_cp].copy_(bm_flat[:n_cp].to(device=self.device, dtype=torch.int32))
+                self._stat_has_bm_i32.fill_(1)
+                self._bm_was_active = True
+            elif self._bm_was_active:
+                self._stat_has_bm_i32.zero_()
+                self._bm_was_active = False
 
             # Slot 0 holds `embed(anchor_tok_id)`; slots `1..B_blk-1` permanently hold `embed(mask_token_id)`!
             if hasattr(self._get_embed_tokens(), "lookup_into_gpu"):
@@ -1611,5 +1657,10 @@ class DFlash2DraftModule(nn.Module):
         logits = self._get_lm_head()(h_draft)
         anc_gpu = torch.tensor([int(anchor_tok_id)], dtype=torch.long, device=self.device)
         out_gpu = torch.empty((self.max_draft_tokens,), dtype=torch.long, device=self.device)
-        self._select_candidates_cuda_or_torch(h_draft, logits, anc_gpu, out_gpu)
+        bm_eager = (
+            step0_bitmask_gpu.view(-1).to(device=self.device, dtype=torch.int32)
+            if step0_bitmask_gpu is not None
+            else None
+        )
+        self._select_candidates_cuda_or_torch(h_draft, logits, anc_gpu, out_gpu, step0_bm_gpu_i32=bm_eager)
         return [int(x) for x in out_gpu[:k_req].tolist()]

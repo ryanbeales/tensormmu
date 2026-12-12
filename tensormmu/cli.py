@@ -86,6 +86,7 @@ def pick_default_cartridge(checkpoints_dir: str) -> Optional[str]:
 
 def _cmd_check(args: argparse.Namespace) -> int:
     os.environ["TMMU_GDN_IN_PROJ_DTYPE"] = str(args.gdn_in_proj_dtype).strip().lower()
+    os.environ["TMMU_KV_CACHE_DTYPE"] = str(args.kv_cache_dtype).strip().lower()
     target = args.target
     existing = find_existing_cartridge(target, checkpoints_dir=args.checkpoints_dir)
     if existing is not None:
@@ -138,6 +139,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     os.environ["TMMU_L2_WINA_BITS"] = str(3 if int(args.l2_wina_bits) == 3 else 4)
     os.environ["TMMU_COLD_DROP_WEIGHT"] = str(max(0.0, min(0.20, float(args.cold_drop_weight))))
     os.environ["TMMU_GDN_IN_PROJ_DTYPE"] = str(args.gdn_in_proj_dtype).strip().lower()
+    os.environ["TMMU_KV_CACHE_DTYPE"] = str(args.kv_cache_dtype).strip().lower()
     if args.dflash_model:
         os.environ["TMMU_DFLASH_MODEL"] = str(args.dflash_model).strip()
     model_spec = args.model or args.nvm_dir or os.environ.get("TMMU_MODEL", "").strip()
@@ -269,6 +271,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["bf16", "int8", "int4"],
         help="Runtime GatedDeltaNet in_proj dtype for VRAM fit calculation (default: bf16; opt-in: int8, int4).",
     )
+    p_chk.add_argument(
+        "--kv-cache-dtype",
+        type=str,
+        default=os.environ.get("TMMU_KV_CACHE_DTYPE", "int8"),
+        choices=["int8", "int4", "bf16"],
+        help="Active GPU KV cache dtype: int8 (default), int4 (WHT32 ~3.6x compression), or bf16.",
+    )
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON fit report.")
 
     # 2. `tmmu compile`
@@ -352,6 +361,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "bf16"),
         choices=["bf16", "int8", "int4"],
         help="GatedDeltaNet in_proj precision: bf16 (default, unquantized precision) or opt-in int8/int4 (-1.5..-2.1 GiB VRAM, zero recompile).",
+    )
+    p_srv.add_argument(
+        "--kv-cache-dtype",
+        type=str,
+        default=os.environ.get("TMMU_KV_CACHE_DTYPE", "int8"),
+        choices=["int8", "int4", "bf16"],
+        help="Active GPU & CPU-prefix KV cache dtype: int8 (default), int4 (WHT32 outlier-free ~3.6x compression), or bf16.",
     )
     p_srv.add_argument("--no-confidence-gated-moe", action="store_true")
     p_srv.add_argument("--auto-swap-model", action="store_true", default=_env_bool("TMMU_AUTO_SWAP_MODEL"))

@@ -198,11 +198,14 @@ def _estimate_kv_and_gdn_from_config(cfg: Dict[str, Any]) -> Tuple[float, float]
     glob_head_dim = int(tc.get("global_head_dim") or head_dim)
     glob_h_kv = int(tc.get("num_global_key_value_heads") or h_kv)
     kv_dtype = os.environ.get("TMMU_KV_CACHE_DTYPE", "int8").strip().lower()
-    use_int8_kv = kv_dtype not in ("bf16", "bfloat16", "fp16", "float16")
+    use_int4_kv = kv_dtype in ("int4", "i4", "4", "int4_wht", "wht4")
+    use_int8_kv = (not use_int4_kv) and (kv_dtype not in ("bf16", "bfloat16", "fp16", "float16"))
 
     def _per_layer_kv_bytes(hk: int, dh: int) -> int:
-        # INT8 KV stores 1 byte/elem + 4-byte FP32 scale per (head, token); BF16 stores 2 bytes/elem.
-        return 2 * hk * (dh + 4) if use_int8_kv else 2 * hk * dh * 2
+        # INT4-WHT32 stores D/2 bytes + (D/32)*2 BF16 group scales; INT8 stores D + 4 FP32 scale; BF16 stores 2*D.
+        if use_int4_kv and (dh % 64) == 0:
+            return 2 * hk * ((dh // 2) + (dh // 32) * 2)
+        return 2 * hk * (dh + 4) if (use_int8_kv or use_int4_kv) else 2 * hk * dh * 2
 
     if isinstance(layer_types, list) and layer_types:
         kv_bytes_per_tok = 0

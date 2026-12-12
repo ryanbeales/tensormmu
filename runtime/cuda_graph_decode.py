@@ -30,15 +30,126 @@ import torch.nn.functional as F
 
 from decompiler.hooks import resolve_decoder_layers
 from runtime.moe_expert_tlb import MAX_FUSED_DECODE_TOKENS, SparseMoETLBExperts
+from runtime.vmm_kv_cache import (
+    DEFAULT_VMM_VIRTUAL_SEQ_CAP,
+    CuVMMHeadedSlab,
+    query_cuda_vmm_support,
+)
 
-NUM_KV_SPLITS = 16
+NUM_KV_SPLITS = 64
+
+_CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE = 108
+_CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE = 109
+_CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06
+_CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1
+_CU_ACCESS_PROPERTY_NORMAL = 0
+_CU_ACCESS_PROPERTY_STREAMING = 1
+_CU_ACCESS_PROPERTY_PERSISTING = 2
+
+
+class _CUaccessPolicyWindow(ctypes.Structure):
+    _fields_ = [
+        ("base_ptr", ctypes.c_void_p),
+        ("num_bytes", ctypes.c_size_t),
+        ("hitRatio", ctypes.c_float),
+        ("hitProp", ctypes.c_int),
+        ("missProp", ctypes.c_int),
+    ]
+
+
+class _CUstreamAttrValue(ctypes.Union):
+    _fields_ = [
+        ("accessPolicyWindow", _CUaccessPolicyWindow),
+        ("_pad", ctypes.c_byte * 64),
+    ]
+
+
+def configure_l2_persisting_window(
+    device: torch.device,
+    target_tensor: Optional[torch.Tensor],
+    stream: Optional[torch.cuda.Stream] = None,
+) -> int:
+    """Pins `target_tensor` (e.g. 60 MiB FP32 GatedDeltaNet `rec_slab`) inside the GPU's on-die L2 SRAM (`~5 TB/s`).
+
+    Pairs with PTX `ld.global.cs` (`L2::evict_first`) on streaming MoE expert pages so multi-GB per-step expert reads
+    never evict recurrent state matrices across layers/steps. Returns pinned L2 byte capacity (`0` if unsupported/off).
+    """
+    if (
+        target_tensor is None
+        or not target_tensor.is_cuda
+        or target_tensor.numel() <= 0
+        or os.environ.get("TMMU_L2_PERSIST_GDN", "1").strip().lower() in ("0", "false", "no", "off")
+    ):
+        return 0
+    try:
+        from torch.cuda._utils import _get_gpu_runtime_library
+
+        dev_idx = 0 if device.index is None else int(device.index)
+        with torch.cuda.device(dev_idx):
+            libcuda = _get_gpu_runtime_library()
+            max_l2 = ctypes.c_int(0)
+            rc0 = libcuda.cuDeviceGetAttribute(
+                ctypes.byref(max_l2), _CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, dev_idx
+            )
+            if rc0 != 0 or max_l2.value <= 0:
+                return 0
+            max_win = ctypes.c_int(0)
+            libcuda.cuDeviceGetAttribute(
+                ctypes.byref(max_win), _CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE, dev_idx
+            )
+            slab_bytes = int(target_tensor.numel() * target_tensor.element_size())
+            win_bytes = min(slab_bytes, max_win.value) if max_win.value > 0 else slab_bytes
+            if win_bytes <= 0:
+                return 0
+            persist_bytes = min(int(max_l2.value), win_bytes)
+            libcuda.cuCtxSetLimit(_CU_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(int(max_l2.value)))
+
+            eff_stream = stream if stream is not None else torch.cuda.current_stream(device)
+            stream_h = getattr(eff_stream, "_as_parameter_", None) or ctypes.c_void_p(int(eff_stream.cuda_stream))
+            attr = _CUstreamAttrValue()
+            attr.accessPolicyWindow.base_ptr = ctypes.c_void_p(int(target_tensor.data_ptr()))
+            attr.accessPolicyWindow.num_bytes = ctypes.c_size_t(win_bytes)
+            attr.accessPolicyWindow.hitRatio = max(0.01, min(1.0, float(persist_bytes) / float(win_bytes)))
+            attr.accessPolicyWindow.hitProp = _CU_ACCESS_PROPERTY_PERSISTING
+            attr.accessPolicyWindow.missProp = _CU_ACCESS_PROPERTY_STREAMING
+            rc1 = libcuda.cuStreamSetAttribute(stream_h, _CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, ctypes.byref(attr))
+            return persist_bytes if rc1 == 0 else 0
+    except Exception:
+        return 0
+
+
+def reset_l2_persisting_window(device: torch.device, stream: Optional[torch.cuda.Stream] = None) -> None:
+    """Clears stream L2 access policy window and releases context persisting L2 reservation."""
+    if not torch.cuda.is_available() or device.type != "cuda":
+        return
+    try:
+        from torch.cuda._utils import _get_gpu_runtime_library
+
+        dev_idx = 0 if device.index is None else int(device.index)
+        with torch.cuda.device(dev_idx):
+            libcuda = _get_gpu_runtime_library()
+            eff_stream = stream if stream is not None else torch.cuda.current_stream(device)
+            stream_h = getattr(eff_stream, "_as_parameter_", None) or ctypes.c_void_p(int(eff_stream.cuda_stream))
+            attr = _CUstreamAttrValue()
+            attr.accessPolicyWindow.base_ptr = ctypes.c_void_p(0)
+            attr.accessPolicyWindow.num_bytes = ctypes.c_size_t(0)
+            attr.accessPolicyWindow.hitRatio = 0.0
+            attr.accessPolicyWindow.hitProp = _CU_ACCESS_PROPERTY_NORMAL
+            attr.accessPolicyWindow.missProp = _CU_ACCESS_PROPERTY_NORMAL
+            libcuda.cuStreamSetAttribute(stream_h, _CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, ctypes.byref(attr))
+            if hasattr(libcuda, "cuCtxResetPersistingL2Cache"):
+                libcuda.cuCtxResetPersistingL2Cache()
+    except Exception:
+        pass
 
 
 def get_kv_cache_dtype() -> str:
-    """Returns active GPU KV cache dtype: `'int8'` (default, ~2x VRAM savings) or `'bf16'` (opt-out)."""
+    """Returns active GPU KV cache dtype: `'int8'` (default, ~2x savings), `'int4'` (`WHT32` ~3.6x savings), or `'bf16'`."""
     raw = os.environ.get("TMMU_KV_CACHE_DTYPE", "int8").strip().lower()
     if raw in ("bf16", "bfloat16", "fp16", "float16"):
         return "bf16"
+    if raw in ("int4", "i4", "4", "int4_wht", "wht4"):
+        return "int4"
     return "int8"
 
 _STATIC_ATTN_CUDA_SRC = r"""
@@ -249,7 +360,7 @@ extern "C" __global__ void static_gqa_decode_reduce_kernel(
     if (qm_idx >= total_qm) return;
     const int tid = threadIdx.x;
 
-    __shared__ float s_w[32];
+    __shared__ float s_w[128];
     __shared__ float s_inv_sum;
 
     if (tid == 0) {
@@ -1137,6 +1248,582 @@ extern "C" __global__ void static_qsa_gqa_decode_split_int8_kernel(
         }
     }
 }
+
+// =============================================================================
+// Orthogonal In-Register Warp Walsh-Hadamard (`WHT32`) INT4 KV Cache Kernels
+// Eliminates channel-wise RoPE outliers in registers (`0` shared memory, `0` WHT ops
+// inside the `O(past_len)` inner KV loop!) with per-32-group BF16 scales (~3.56x smaller than BF16).
+// =============================================================================
+__device__ __forceinline__ float rht32_sign_flip(float v, int lane, int blk_idx) {
+    // Deterministic per-(block, lane) Rademacher `+-1` sign diagonal (`S^2 == I`) for full incoherence (`RHT32`)
+    const unsigned int h = ((unsigned int)lane ^ ((unsigned int)blk_idx * 0x9E3779B9u)) * 0x85EBCA6Bu;
+    const unsigned int sign_bit = (h ^ (h >> 16)) & 0x80000000u;
+    return __uint_as_float(__float_as_uint(v) ^ sign_bit);
+}
+
+__device__ __forceinline__ float warp_wht32(float v, int lane) {
+    #pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, v, mask);
+        v = (lane & mask) ? (other - v) : (v + other);
+    }
+    return v * 0.17677669529663689f; // 1 / sqrt(32)
+}
+
+__device__ __forceinline__ float warp_rht32_fwd(float v, int lane, int blk_idx) {
+    return warp_wht32(rht32_sign_flip(v, lane, blk_idx), lane);
+}
+
+__device__ __forceinline__ float warp_rht32_inv(float v, int lane, int blk_idx) {
+    return rht32_sign_flip(warp_wht32(v, lane), lane, blk_idx);
+}
+
+// Grid: `(H_kv * M, 1, 1)`, Block: `32` (`D <= 512`, `D % 64 == 0`)
+extern "C" __global__ void static_kv_write_int4_wht_kernel(
+    const bf16_t* __restrict__ k_new,     // [1, H_kv, M, D] contiguous
+    const bf16_t* __restrict__ v_new,     // [1, H_kv, M, D] contiguous
+    unsigned char* __restrict__ k_buf,    // [1, H_kv, max_seq, D / 2] contiguous uint8
+    unsigned char* __restrict__ v_buf,    // [1, H_kv, max_seq, D / 2] contiguous uint8
+    bf16_t* __restrict__ k_scale,         // [1, H_kv, max_seq, D / 32] contiguous bf16
+    bf16_t* __restrict__ v_scale,         // [1, H_kv, max_seq, D / 32] contiguous bf16
+    const int* __restrict__ past_len_ptr, // [1] GPU int32
+    int H_kv,
+    int M,
+    int D,
+    int max_seq
+) {
+    const int vec_idx = blockIdx.x;
+    if (vec_idx >= H_kv * M) return;
+    const int lane = threadIdx.x;
+    const int m = vec_idx % M;
+    const int kh = vec_idx / M;
+
+    const int dst_pos = (*past_len_ptr) + m;
+    if (dst_pos < 0 || dst_pos >= max_seq) return;
+
+    const int e_per_lane = D >> 5;
+    const int n_pairs = D >> 6;
+    const int D_half = D >> 1;
+    const long long src_base = (long long)vec_idx * (long long)D;
+    const long long dst_base = ((long long)kh * (long long)max_seq + (long long)dst_pos) * (long long)D_half;
+    const long long sc_base = ((long long)kh * (long long)max_seq + (long long)dst_pos) * (long long)e_per_lane;
+
+    unsigned char qk_reg[16];
+    unsigned char qv_reg[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            const int d = lane + (i << 5);
+            float kv = warp_rht32_fwd(bf16_to_f32(k_new[src_base + d]), lane, i);
+            float vv = warp_rht32_fwd(bf16_to_f32(v_new[src_base + d]), lane, i);
+            float ak = fabsf(kv);
+            float av = fabsf(vv);
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                float ok = __shfl_xor_sync(0xffffffffu, ak, mask);
+                float ov = __shfl_xor_sync(0xffffffffu, av, mask);
+                if (ok > ak) ak = ok;
+                if (ov > av) av = ov;
+            }
+            // Full 16-level symmetric mid-riser `((q - 7.5f) * sc, q in 0..15)` + 3-point in-register warp MSE search!
+            bf16_t best_ks_bf = f32_to_bf16(fmaxf(ak * (1.0f / 7.5f), 1e-8f));
+            bf16_t best_vs_bf = f32_to_bf16(fmaxf(av * (1.0f / 7.5f), 1e-8f));
+            float best_ke = 1e30f;
+            float best_ve = 1e30f;
+            int best_qk = 8;
+            int best_qv = 8;
+            const float alphas[3] = {0.86f, 0.93f, 1.00f};
+            #pragma unroll
+            for (int a_i = 0; a_i < 3; ++a_i) {
+                const bf16_t cand_ks_bf = f32_to_bf16(fmaxf(ak * alphas[a_i] * (1.0f / 7.5f), 1e-8f));
+                const float ks_f = fmaxf(bf16_to_f32(cand_ks_bf), 1e-8f);
+                int qk_c = __float2int_rn(fminf(fmaxf(kv / ks_f + 7.5f, 0.0f), 15.0f));
+                float dk = ((float)qk_c - 7.5f) * ks_f - kv;
+                float ke = dk * dk;
+
+                const bf16_t cand_vs_bf = f32_to_bf16(fmaxf(av * alphas[a_i] * (1.0f / 7.5f), 1e-8f));
+                const float vs_f = fmaxf(bf16_to_f32(cand_vs_bf), 1e-8f);
+                int qv_c = __float2int_rn(fminf(fmaxf(vv / vs_f + 7.5f, 0.0f), 15.0f));
+                float dv = ((float)qv_c - 7.5f) * vs_f - vv;
+                float ve = dv * dv;
+
+                #pragma unroll
+                for (int mask = 16; mask > 0; mask >>= 1) {
+                    ke += __shfl_xor_sync(0xffffffffu, ke, mask);
+                    ve += __shfl_xor_sync(0xffffffffu, ve, mask);
+                }
+                if (ke < best_ke) {
+                    best_ke = ke;
+                    best_ks_bf = cand_ks_bf;
+                    best_qk = qk_c;
+                }
+                if (ve < best_ve) {
+                    best_ve = ve;
+                    best_vs_bf = cand_vs_bf;
+                    best_qv = qv_c;
+                }
+            }
+            if (lane == 0) {
+                k_scale[sc_base + i] = best_ks_bf;
+                v_scale[sc_base + i] = best_vs_bf;
+            }
+            qk_reg[i] = (unsigned char)best_qk;
+            qv_reg[i] = (unsigned char)best_qv;
+        } else {
+            qk_reg[i] = 8u;
+            qv_reg[i] = 8u;
+        }
+    }
+
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        if (p < n_pairs) {
+            k_buf[dst_base + (p << 5) + lane] = (unsigned char)((qk_reg[p << 1] & 0x0Fu) | ((qk_reg[(p << 1) + 1] & 0x0Fu) << 4));
+            v_buf[dst_base + (p << 5) + lane] = (unsigned char)((qv_reg[p << 1] & 0x0Fu) | ((qv_reg[(p << 1) + 1] & 0x0Fu) << 4));
+        }
+    }
+}
+
+// Dequantizes `INT4-WHT32` `(q_u8 [1, H_kv, L, D/2], scale_bf16 [1, H_kv, L, D/32])` -> `out_bf16 [1, H_kv, L, D]`
+extern "C" __global__ void dequant_kv_int4_wht_bf16_kernel(
+    const unsigned char* __restrict__ q_buf,
+    const bf16_t* __restrict__ sc_buf,
+    bf16_t* __restrict__ out_bf16,
+    int total_vecs,
+    int D
+) {
+    const int vec_idx = blockIdx.x;
+    if (vec_idx >= total_vecs) return;
+    const int lane = threadIdx.x;
+    const int e_per_lane = D >> 5;
+    const int n_pairs = D >> 6;
+    const int D_half = D >> 1;
+
+    const long long q_base = (long long)vec_idx * (long long)D_half;
+    const long long s_base = (long long)vec_idx * (long long)e_per_lane;
+    const long long o_base = (long long)vec_idx * (long long)D;
+
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        if (p < n_pairs) {
+            const unsigned char qb = __ldg(&q_buf[q_base + (p << 5) + lane]);
+            const float s0 = bf16_to_f32(__ldg(&sc_buf[s_base + (p << 1)]));
+            const float s1 = bf16_to_f32(__ldg(&sc_buf[s_base + (p << 1) + 1]));
+            float v0 = warp_rht32_inv(((float)(qb & 0x0Fu) - 7.5f) * s0, lane, p << 1);
+            float v1 = warp_rht32_inv(((float)(qb >> 4) - 7.5f) * s1, lane, (p << 1) + 1);
+            out_bf16[o_base + ((p << 1) << 5) + lane] = f32_to_bf16(v0);
+            out_bf16[o_base + (((p << 1) + 1) << 5) + lane] = f32_to_bf16(v1);
+        }
+    }
+}
+
+// Split-K Online-Softmax GQA Flash-Decoding in `WHT32` Hadamard Domain (`INT4` KV)
+extern "C" __global__ void static_gqa_decode_split_int4_wht_kernel(
+    const bf16_t* __restrict__ q_bf16,       // [1, H_q, M, D] contiguous
+    const unsigned char* __restrict__ k_buf, // [1, H_kv, max_seq, D / 2] contiguous uint8
+    const unsigned char* __restrict__ v_buf, // [1, H_kv, max_seq, D / 2] contiguous uint8
+    const bf16_t* __restrict__ k_scale,      // [1, H_kv, max_seq, D / 32] contiguous bf16
+    const bf16_t* __restrict__ v_scale,      // [1, H_kv, max_seq, D / 32] contiguous bf16
+    const int* __restrict__ past_len_ptr,    // [1] GPU int32
+    float* __restrict__ partial_lse,         // [M * H_q, NUM_SPLITS]
+    float* __restrict__ partial_out,         // [M * H_q, NUM_SPLITS, D]
+    int H_q,
+    int H_kv,
+    int M,
+    int D,
+    int max_seq,
+    int num_splits,
+    int sliding_window,
+    float scaling
+) {
+    const int qm_idx = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int m = qm_idx / H_q;
+    const int qh = qm_idx % H_q;
+    const int n_rep = H_q / H_kv;
+    const int kh = qh / n_rep;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int e_per_lane = D >> 5;
+    const int n_pairs = D >> 6;
+    const int D_half = D >> 1;
+
+    const int past_len = *past_len_ptr;
+    const int end_k = past_len + m + 1;
+    int start_k = 0;
+    if (sliding_window > 0 && end_k > sliding_window) {
+        start_k = end_k - sliding_window;
+    }
+    const int total_k = end_k - start_k;
+    const int chunk = (total_k + num_splits - 1) / num_splits;
+    const int k_begin = start_k + split_id * chunk;
+    const int k_end = (k_begin + chunk < end_k) ? (k_begin + chunk) : end_k;
+
+    const int split_linear = qm_idx * num_splits + split_id;
+    if (chunk <= 0 || k_begin >= k_end) {
+        if (tid == 0) {
+            partial_lse[split_linear] = -1e30f;
+        }
+        return;
+    }
+
+    // Rotate query once into WHT32 space (`<H q, H k> == <q, k>`)
+    float q_reg[16];
+    const long long q_base = ((long long)qh * (long long)M + (long long)m) * (long long)D;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            q_reg[i] = warp_rht32_fwd(bf16_to_f32(q_bf16[q_base + lane + (i << 5)]) * scaling, lane, i);
+        } else {
+            q_reg[i] = 0.0f;
+        }
+    }
+
+    // Pre-multiply q_reg by -7.5f sum? Even better: keep q_reg[i] and fold -7.5f via 1 uniform scale FMA!
+    float q_neg75_sum[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            float qs = q_reg[i];
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                qs += __shfl_xor_sync(0xffffffffu, qs, mask);
+            }
+            q_neg75_sum[i] = (-7.5f / 32.0f) * qs;
+        } else {
+            q_neg75_sum[i] = 0.0f;
+        }
+    }
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float vs_acc[16];
+    float acc_w[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        vs_acc[i] = 0.0f;
+        acc_w[i] = 0.0f;
+    }
+
+    const long long kv_head_base = (long long)kh * (long long)max_seq * (long long)D_half;
+    const long long sc_head_base = (long long)kh * (long long)max_seq * (long long)e_per_lane;
+    for (int kp = k_begin + warp_id; kp < k_end; kp += 4) {
+        const long long kp_base = kv_head_base + (long long)kp * (long long)D_half;
+        const unsigned int* ks_u32 = reinterpret_cast<const unsigned int*>(k_scale + sc_head_base + (long long)kp * (long long)e_per_lane);
+        const unsigned int* vs_u32 = reinterpret_cast<const unsigned int*>(v_scale + sc_head_base + (long long)kp * (long long)e_per_lane);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            if (p < n_pairs) {
+                const unsigned char kb = __ldg(&k_buf[kp_base + (p << 5) + lane]);
+                const unsigned int ksp = __ldg(&ks_u32[p]);
+                const float ks0 = bf16_to_f32((bf16_t)(ksp & 0xFFFFu));
+                const float ks1 = bf16_to_f32((bf16_t)(ksp >> 16));
+                dot = fmaf(ks0, fmaf(q_reg[p << 1], (float)(kb & 0x0Fu), q_neg75_sum[p << 1]), dot);
+                dot = fmaf(ks1, fmaf(q_reg[(p << 1) + 1], (float)(kb >> 4), q_neg75_sum[(p << 1) + 1]), dot);
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+        }
+
+        const float m_new = fmaxf(m_w, dot);
+        const float exp_old = (m_w <= -1e29f) ? 0.0f : expf(m_w - m_new);
+        const float exp_cur = expf(dot - m_new);
+        l_w = l_w * exp_old + exp_cur;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            if (p < n_pairs) {
+                const unsigned char vb = __ldg(&v_buf[kp_base + (p << 5) + lane]);
+                const unsigned int vsp = __ldg(&vs_u32[p]);
+                const float vs0 = bf16_to_f32((bf16_t)(vsp & 0xFFFFu)) * exp_cur;
+                const float vs1 = bf16_to_f32((bf16_t)(vsp >> 16)) * exp_cur;
+                vs_acc[p << 1] = fmaf(1.0f, vs0, vs_acc[p << 1] * exp_old);
+                vs_acc[(p << 1) + 1] = fmaf(1.0f, vs1, vs_acc[(p << 1) + 1] * exp_old);
+                acc_w[p << 1] = fmaf(vs0, (float)(vb & 0x0Fu), acc_w[p << 1] * exp_old);
+                acc_w[(p << 1) + 1] = fmaf(vs1, (float)(vb >> 4), acc_w[(p << 1) + 1] * exp_old);
+            }
+        }
+        m_w = m_new;
+    }
+
+    // Subtract deferred 7.5 zero-point once per split and inverse-RHT32 back into native value space!
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            acc_w[i] = warp_rht32_inv(acc_w[i] - 7.5f * vs_acc[i], lane, i);
+        }
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_acc[4][512];
+    __shared__ float s_m_blk;
+    __shared__ float s_w[4];
+    __shared__ float s_inv_l;
+
+    if (lane == 0) {
+        s_m[warp_id] = m_w;
+        s_l[warp_id] = l_w;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            s_acc[warp_id][lane + (i << 5)] = acc_w[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float m_blk = -1e30f;
+        for (int w = 0; w < 4; ++w) {
+            if (s_l[w] > 0.0f && s_m[w] > m_blk) {
+                m_blk = s_m[w];
+            }
+        }
+        s_m_blk = m_blk;
+        if (m_blk <= -1e29f) {
+            partial_lse[split_linear] = -1e30f;
+            s_inv_l = 0.0f;
+            for (int w = 0; w < 4; ++w) s_w[w] = 0.0f;
+        } else {
+            float l_tot = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                float sc = (s_l[w] > 0.0f) ? expf(s_m[w] - m_blk) : 0.0f;
+                s_w[w] = sc;
+                l_tot += s_l[w] * sc;
+            }
+            partial_lse[split_linear] = m_blk + logf(fmaxf(l_tot, 1e-30f));
+            s_inv_l = 1.0f / fmaxf(l_tot, 1e-30f);
+        }
+    }
+    __syncthreads();
+
+    const float inv_l = s_inv_l;
+    if (inv_l > 0.0f) {
+        const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+        const long long out_base = (long long)split_linear * (long long)D;
+        for (int d = tid; d < D; d += 128) {
+            float sum_v = w0 * s_acc[0][d] + w1 * s_acc[1][d] + w2 * s_acc[2][d] + w3 * s_acc[3][d];
+            partial_out[out_base + d] = sum_v * inv_l;
+        }
+    }
+}
+
+// QSA Sparse Split-K Online-Softmax GQA Flash-Decoding in `WHT32` Hadamard Domain (`INT4` KV)
+extern "C" __global__ void static_qsa_gqa_decode_split_int4_wht_kernel(
+    const bf16_t* __restrict__ q_bf16,        // [1, H_q, M, D] contiguous
+    const unsigned char* __restrict__ k_buf,  // [1, H_kv, max_seq, D / 2] contiguous uint8
+    const unsigned char* __restrict__ v_buf,  // [1, H_kv, max_seq, D / 2] contiguous uint8
+    const bf16_t* __restrict__ k_scale,       // [1, H_kv, max_seq, D / 32] contiguous bf16
+    const bf16_t* __restrict__ v_scale,       // [1, H_kv, max_seq, D / 32] contiguous bf16
+    const long long* __restrict__ top_groups, // [M, K_grp] contiguous int64
+    const float* __restrict__ top_vals,       // [M, K_grp] contiguous fp32
+    const int* __restrict__ past_len_ptr,     // [1] GPU int32
+    float* __restrict__ partial_lse,          // [M * H_q, NUM_SPLITS]
+    float* __restrict__ partial_out,          // [M * H_q, NUM_SPLITS, D]
+    int H_q,
+    int H_kv,
+    int M,
+    int D,
+    int max_seq,
+    int num_splits,
+    int C,
+    int K_grp,
+    float scaling
+) {
+    const int qm_idx = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int m = qm_idx / H_q;
+    const int qh = qm_idx % H_q;
+    const int n_rep = H_q / H_kv;
+    const int kh = qh / n_rep;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int e_per_lane = D >> 5;
+    const int n_pairs = D >> 6;
+    const int D_half = D >> 1;
+
+    const int past_len = *past_len_ptr;
+    const int end_k = past_len + m + 1;
+    const int complete_groups = end_k / C;
+    const int tail_start = complete_groups * C;
+    const int tail_len = end_k - tail_start;
+    const int grp_tokens = K_grp * C;
+    const int total_v = grp_tokens + tail_len;
+    const int chunk = (total_v + num_splits - 1) / num_splits;
+    const int v_begin = split_id * chunk;
+    const int v_end = (v_begin + chunk < total_v) ? (v_begin + chunk) : total_v;
+
+    const int split_linear = qm_idx * num_splits + split_id;
+    if (chunk <= 0 || v_begin >= v_end || end_k <= 0) {
+        if (tid == 0) {
+            partial_lse[split_linear] = -1e30f;
+        }
+        return;
+    }
+
+    float q_reg[16];
+    const long long q_base = ((long long)qh * (long long)M + (long long)m) * (long long)D;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            q_reg[i] = warp_rht32_fwd(bf16_to_f32(q_bf16[q_base + lane + (i << 5)]) * scaling, lane, i);
+        } else {
+            q_reg[i] = 0.0f;
+        }
+    }
+
+    float q_neg75_sum[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            float qs = q_reg[i];
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                qs += __shfl_xor_sync(0xffffffffu, qs, mask);
+            }
+            q_neg75_sum[i] = (-7.5f / 32.0f) * qs;
+        } else {
+            q_neg75_sum[i] = 0.0f;
+        }
+    }
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float vs_acc[16];
+    float acc_w[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        vs_acc[i] = 0.0f;
+        acc_w[i] = 0.0f;
+    }
+
+    const long long kv_head_base = (long long)kh * (long long)max_seq * (long long)D_half;
+    const long long sc_head_base = (long long)kh * (long long)max_seq * (long long)e_per_lane;
+    const long long tg_row_base = (long long)m * (long long)K_grp;
+    for (int v = v_begin + warp_id; v < v_end; v += 4) {
+        int kp;
+        if (v < grp_tokens) {
+            const int j = v / C;
+            const int c_off = v % C;
+            const float tv = __ldg(&top_vals[tg_row_base + j]);
+            const long long g = __ldg(&top_groups[tg_row_base + j]);
+            if (g < 0 || g >= (long long)complete_groups || !(tv > -1e29f)) {
+                continue;
+            }
+            kp = (int)g * C + c_off;
+        } else {
+            kp = tail_start + (v - grp_tokens);
+        }
+        if (kp < 0 || kp >= max_seq) continue;
+
+        const long long kp_base = kv_head_base + (long long)kp * (long long)D_half;
+        const unsigned int* ks_u32 = reinterpret_cast<const unsigned int*>(k_scale + sc_head_base + (long long)kp * (long long)e_per_lane);
+        const unsigned int* vs_u32 = reinterpret_cast<const unsigned int*>(v_scale + sc_head_base + (long long)kp * (long long)e_per_lane);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            if (p < n_pairs) {
+                const unsigned char kb = __ldg(&k_buf[kp_base + (p << 5) + lane]);
+                const unsigned int ksp = __ldg(&ks_u32[p]);
+                const float ks0 = bf16_to_f32((bf16_t)(ksp & 0xFFFFu));
+                const float ks1 = bf16_to_f32((bf16_t)(ksp >> 16));
+                dot = fmaf(ks0, fmaf(q_reg[p << 1], (float)(kb & 0x0Fu), q_neg75_sum[p << 1]), dot);
+                dot = fmaf(ks1, fmaf(q_reg[(p << 1) + 1], (float)(kb >> 4), q_neg75_sum[(p << 1) + 1]), dot);
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+        }
+
+        const float m_new = fmaxf(m_w, dot);
+        const float exp_old = (m_w <= -1e29f) ? 0.0f : expf(m_w - m_new);
+        const float exp_cur = expf(dot - m_new);
+        l_w = l_w * exp_old + exp_cur;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            if (p < n_pairs) {
+                const unsigned char vb = __ldg(&v_buf[kp_base + (p << 5) + lane]);
+                const unsigned int vsp = __ldg(&vs_u32[p]);
+                const float vs0 = bf16_to_f32((bf16_t)(vsp & 0xFFFFu)) * exp_cur;
+                const float vs1 = bf16_to_f32((bf16_t)(vsp >> 16)) * exp_cur;
+                vs_acc[p << 1] = fmaf(1.0f, vs0, vs_acc[p << 1] * exp_old);
+                vs_acc[(p << 1) + 1] = fmaf(1.0f, vs1, vs_acc[(p << 1) + 1] * exp_old);
+                acc_w[p << 1] = fmaf(vs0, (float)(vb & 0x0Fu), acc_w[p << 1] * exp_old);
+                acc_w[(p << 1) + 1] = fmaf(vs1, (float)(vb >> 4), acc_w[(p << 1) + 1] * exp_old);
+            }
+        }
+        m_w = m_new;
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            acc_w[i] = warp_rht32_inv(acc_w[i] - 7.5f * vs_acc[i], lane, i);
+        }
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_acc[4][512];
+    __shared__ float s_m_blk;
+    __shared__ float s_w[4];
+    __shared__ float s_inv_l;
+
+    if (lane == 0) {
+        s_m[warp_id] = m_w;
+        s_l[warp_id] = l_w;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < e_per_lane) {
+            s_acc[warp_id][lane + (i << 5)] = acc_w[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float m_blk = -1e30f;
+        for (int w = 0; w < 4; ++w) {
+            if (s_l[w] > 0.0f && s_m[w] > m_blk) {
+                m_blk = s_m[w];
+            }
+        }
+        s_m_blk = m_blk;
+        if (m_blk <= -1e29f) {
+            partial_lse[split_linear] = -1e30f;
+            s_inv_l = 0.0f;
+            for (int w = 0; w < 4; ++w) s_w[w] = 0.0f;
+        } else {
+            float l_tot = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                float sc = (s_l[w] > 0.0f) ? expf(s_m[w] - m_blk) : 0.0f;
+                s_w[w] = sc;
+                l_tot += s_l[w] * sc;
+            }
+            partial_lse[split_linear] = m_blk + logf(fmaxf(l_tot, 1e-30f));
+            s_inv_l = 1.0f / fmaxf(l_tot, 1e-30f);
+        }
+    }
+    __syncthreads();
+
+    const float inv_l = s_inv_l;
+    if (inv_l > 0.0f) {
+        const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+        const long long out_base = (long long)split_linear * (long long)D;
+        for (int d = tid; d < D; d += 128) {
+            float sum_v = w0 * s_acc[0][d] + w1 * s_acc[1][d] + w2 * s_acc[2][d] + w3 * s_acc[3][d];
+            partial_out[out_base + d] = sum_v * inv_l;
+        }
+    }
+}
 """
 
 _COMPILED_STATIC_ATTN: Dict[int, Dict[str, Any]] = {}
@@ -1168,6 +1855,10 @@ def _get_static_attn_kernels(device: torch.device) -> Dict[str, Any]:
                 "qsa_score_blocks_kernel",
                 "static_qsa_gqa_decode_split_kernel",
                 "static_qsa_gqa_decode_split_int8_kernel",
+                "static_kv_write_int4_wht_kernel",
+                "dequant_kv_int4_wht_bf16_kernel",
+                "static_gqa_decode_split_int4_wht_kernel",
+                "static_qsa_gqa_decode_split_int4_wht_kernel",
             ],
         )
         kd["libcuda"] = libcuda
@@ -1193,6 +1884,110 @@ def _get_static_attn_workspace(device: torch.device, max_qm: int = 256, max_d: i
     }
     _STATIC_ATTN_WS[dev_idx] = ws
     return ws
+
+
+def write_kv_pair_int4_wht_cuda(
+    k_src_bf16: torch.Tensor,
+    v_src_bf16: torch.Tensor,
+    k_buf_u8: torch.Tensor,
+    v_buf_u8: torch.Tensor,
+    k_scale_bf16: torch.Tensor,
+    v_scale_bf16: torch.Tensor,
+    start_pos: int = 0,
+) -> None:
+    """Zero-allocation NVRTC `WHT32` INT4 quantization of `(k_src_bf16, v_src_bf16)` `[1, H_kv, L, D]` into KV buffers."""
+    dev = k_buf_u8.device
+    k_c = k_src_bf16.to(device=dev, dtype=torch.bfloat16).contiguous()
+    v_c = v_src_bf16.to(device=dev, dtype=torch.bfloat16).contiguous()
+    _, H_kv, L, D = k_c.shape
+    if L <= 0:
+        return
+    assert D <= 512 and (D % 64) == 0, f"INT4-WHT KV requires D <= 512 and D % 64 == 0, got D={D}"
+    max_seq = int(k_buf_u8.shape[2])
+    past_gpu = torch.tensor([int(start_pos)], dtype=torch.int32, device=dev)
+    kd = _get_static_attn_kernels(dev)
+    libcuda = kd["libcuda"]
+    stream_h = torch.cuda.current_stream(dev)._as_parameter_
+
+    p_kn = ctypes.c_void_p(k_c.data_ptr())
+    p_vn = ctypes.c_void_p(v_c.data_ptr())
+    p_kb = ctypes.c_void_p(k_buf_u8.data_ptr())
+    p_vb = ctypes.c_void_p(v_buf_u8.data_ptr())
+    p_ks = ctypes.c_void_p(k_scale_bf16.data_ptr())
+    p_vs = ctypes.c_void_p(v_scale_bf16.data_ptr())
+    p_pl = ctypes.c_void_p(past_gpu.data_ptr())
+    c_Hkv = ctypes.c_int(H_kv)
+    c_L = ctypes.c_int(L)
+    c_D = ctypes.c_int(D)
+    c_mseq = ctypes.c_int(max_seq)
+    args = (ctypes.c_void_p * 11)(
+        ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_ks), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_vs), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_L), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+    )
+    rc = libcuda.cuLaunchKernel(
+        kd["static_kv_write_int4_wht_kernel"].func,
+        H_kv * L, 1, 1,
+        32, 1, 1,
+        0,
+        stream_h,
+        args,
+        None,
+    )
+    if rc != 0:
+        raise RuntimeError(f"static_kv_write_int4_wht_kernel batch write failed with CUDA error {rc}")
+
+
+def dequantize_kv_int4_wht_cuda(
+    q_u8: torch.Tensor,
+    scale_bf16: torch.Tensor,
+    target_dev: torch.device,
+    orig_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantizes `INT4-WHT32` `(q_u8 [B, H_kv, L, D/2], scale_bf16 [B, H_kv, L, D/32])` back to `[B, H_kv, L, D]`."""
+    q_g = q_u8.to(device=target_dev, dtype=torch.uint8).contiguous()
+    s_g = scale_bf16.to(device=target_dev, dtype=torch.bfloat16).contiguous()
+    B, H_kv, L, D_half = q_g.shape
+    D = D_half * 2
+    total_vecs = B * H_kv * L
+    out_bf = torch.empty((B, H_kv, L, D), dtype=torch.bfloat16, device=target_dev)
+    if total_vecs <= 0:
+        return out_bf.to(dtype=orig_dtype)
+    kd = _get_static_attn_kernels(target_dev)
+    libcuda = kd["libcuda"]
+    stream_h = torch.cuda.current_stream(target_dev)._as_parameter_
+    p_q = ctypes.c_void_p(q_g.data_ptr())
+    p_s = ctypes.c_void_p(s_g.data_ptr())
+    p_o = ctypes.c_void_p(out_bf.data_ptr())
+    c_tv = ctypes.c_int(total_vecs)
+    c_d = ctypes.c_int(D)
+    args = (ctypes.c_void_p * 5)(
+        ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_s), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_o), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_tv), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_d), ctypes.c_void_p),
+    )
+    rc = libcuda.cuLaunchKernel(
+        kd["dequant_kv_int4_wht_bf16_kernel"].func,
+        total_vecs, 1, 1,
+        32, 1, 1,
+        0,
+        stream_h,
+        args,
+        None,
+    )
+    if rc != 0:
+        raise RuntimeError(f"dequant_kv_int4_wht_bf16_kernel failed with CUDA error {rc}")
+    return out_bf if orig_dtype == torch.bfloat16 else out_bf.to(dtype=orig_dtype)
 
 
 def static_kv_write_and_gqa_decode_cuda(
@@ -1222,6 +2017,7 @@ def static_kv_write_and_gqa_decode_cuda(
     max_seq = int(k_buf.shape[2])
     total_qm = M * H_q
     use_int8 = (k_buf.dtype == torch.int8)
+    use_int4 = (k_buf.dtype == torch.uint8)
 
     ws = _get_static_attn_workspace(dev, max_qm=total_qm, max_d=D)
     kd = _get_static_attn_kernels(dev)
@@ -1239,7 +2035,7 @@ def static_kv_write_and_gqa_decode_cuda(
     c_D = ctypes.c_int(D)
     c_mseq = ctypes.c_int(max_seq)
 
-    if use_int8:
+    if use_int8 or use_int4:
         assert k_scale is not None and v_scale is not None
         p_ks = ctypes.c_void_p(k_scale.data_ptr())
         p_vs = ctypes.c_void_p(v_scale.data_ptr())
@@ -1256,8 +2052,9 @@ def static_kv_write_and_gqa_decode_cuda(
             ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
         )
+        wk_name = "static_kv_write_int4_wht_kernel" if use_int4 else "static_kv_write_int8_kernel"
         res = libcuda.cuLaunchKernel(
-            kd["static_kv_write_int8_kernel"].func,
+            kd[wk_name].func,
             H_kv * M, 1, 1,
             32, 1, 1,
             0,
@@ -1266,7 +2063,7 @@ def static_kv_write_and_gqa_decode_cuda(
             None,
         )
         if res != 0:
-            raise RuntimeError(f"static_kv_write_int8_kernel failed with CUDA error {res}")
+            raise RuntimeError(f"{wk_name} failed with CUDA error {res}")
     else:
         w_args = (ctypes.c_void_p * 9)(
             ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
@@ -1301,7 +2098,7 @@ def static_kv_write_and_gqa_decode_cuda(
     c_sw = ctypes.c_int(int(sliding_window) if sliding_window else 0)
     c_sc = ctypes.c_float(float(scaling))
 
-    if use_int8:
+    if use_int8 or use_int4:
         s_args = (ctypes.c_void_p * 16)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
@@ -1320,8 +2117,9 @@ def static_kv_write_and_gqa_decode_cuda(
             ctypes.cast(ctypes.byref(c_sw), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
         )
+        sk_name = "static_gqa_decode_split_int4_wht_kernel" if use_int4 else "static_gqa_decode_split_int8_kernel"
         res = libcuda.cuLaunchKernel(
-            kd["static_gqa_decode_split_int8_kernel"].func,
+            kd[sk_name].func,
             total_qm, NUM_KV_SPLITS, 1,
             128, 1, 1,
             0,
@@ -1330,7 +2128,7 @@ def static_kv_write_and_gqa_decode_cuda(
             None,
         )
         if res != 0:
-            raise RuntimeError(f"static_gqa_decode_split_int8_kernel failed with CUDA error {res}")
+            raise RuntimeError(f"{sk_name} failed with CUDA error {res}")
     else:
         s_args = (ctypes.c_void_p * 14)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
@@ -1469,6 +2267,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
     max_seq = int(k_buf.shape[2])
     total_qm = M * H_q
     use_int8 = (k_buf.dtype == torch.int8)
+    use_int4 = (k_buf.dtype == torch.uint8)
 
     H_idx = int(index_n_heads)
     D_idx = int(index_head_dim)
@@ -1498,7 +2297,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
     c_D = ctypes.c_int(D)
     c_mseq = ctypes.c_int(max_seq)
 
-    if use_int8:
+    if use_int8 or use_int4:
         assert k_scale is not None and v_scale is not None
         p_ks = ctypes.c_void_p(k_scale.data_ptr())
         p_vs = ctypes.c_void_p(v_scale.data_ptr())
@@ -1515,8 +2314,9 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
             ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
         )
+        qwk_name = "static_kv_write_int4_wht_kernel" if use_int4 else "static_kv_write_int8_kernel"
         res = libcuda.cuLaunchKernel(
-            kd["static_kv_write_int8_kernel"].func,
+            kd[qwk_name].func,
             H_kv * M, 1, 1,
             32, 1, 1,
             0,
@@ -1525,7 +2325,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
             None,
         )
         if res != 0:
-            raise RuntimeError(f"static_kv_write_int8_kernel failed with CUDA error {res}")
+            raise RuntimeError(f"{qwk_name} failed with CUDA error {res}")
     else:
         w_args = (ctypes.c_void_p * 9)(
             ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
@@ -1641,7 +2441,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
     c_Kgrp = ctypes.c_int(K_grp)
     c_sc = ctypes.c_float(float(scaling))
 
-    if use_int8:
+    if use_int8 or use_int4:
         s_args = (ctypes.c_void_p * 19)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
@@ -1663,8 +2463,9 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
             ctypes.cast(ctypes.byref(c_Kgrp), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
         )
+        qsk_name = "static_qsa_gqa_decode_split_int4_wht_kernel" if use_int4 else "static_qsa_gqa_decode_split_int8_kernel"
         res = libcuda.cuLaunchKernel(
-            kd["static_qsa_gqa_decode_split_int8_kernel"].func,
+            kd[qsk_name].func,
             total_qm, NUM_KV_SPLITS, 1,
             128, 1, 1,
             0,
@@ -1673,7 +2474,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
             None,
         )
         if res != 0:
-            raise RuntimeError(f"static_qsa_gqa_decode_split_int8_kernel failed with CUDA error {res}")
+            raise RuntimeError(f"{qsk_name} failed with CUDA error {res}")
     else:
         s_args = (ctypes.c_void_p * 17)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
@@ -1865,6 +2666,10 @@ class CUDAGraphDecodeRunner:
         # Static KV & GDN state slabs (allocated lazily on `bind_prefill_cache`, grown on demand)
         self.kv_cache_dtype: str = get_kv_cache_dtype()
         self.use_int8_kv: bool = self.kv_cache_dtype == "int8"
+        self.use_int4_kv: bool = self.kv_cache_dtype == "int4"
+        vmm_ok, _ = query_cuda_vmm_support(self.device) if self.is_supported else (False, 0)
+        self.vmm_enabled: bool = bool(vmm_ok)
+        self.virtual_seq_cap: int = 0
         self.max_seq_cap: int = 0
         self.requested_max_total_len: int = 0
         self.cur_seq_len: int = 0
@@ -1872,6 +2677,8 @@ class CUDAGraphDecodeRunner:
         self.v_bufs: Dict[int, torch.Tensor] = {}
         self.k_scales: Dict[int, torch.Tensor] = {}
         self.v_scales: Dict[int, torch.Tensor] = {}
+        self._k_vmm_slabs: Dict[int, CuVMMHeadedSlab] = {}
+        self._v_vmm_slabs: Dict[int, CuVMMHeadedSlab] = {}
 
         self.gdn_layer_indices: List[int] = []
         self.conv_slab: Optional[torch.Tensor] = None
@@ -1991,7 +2798,8 @@ class CUDAGraphDecodeRunner:
             )
             for idx, m in sorted(self.moe_experts_by_layer.items())
         )
-        return (self.max_seq_cap, self.max_qsa_blocks, moe_sig, self.aux_capture_layer_ids, self.aux_hc_tap_mode)
+        eff_kv_stride_cap = self.virtual_seq_cap if (self.vmm_enabled and self.virtual_seq_cap > 0) else self.max_seq_cap
+        return (eff_kv_stride_cap, self.max_qsa_blocks, moe_sig, self.aux_capture_layer_ids, self.aux_hc_tap_mode)
 
     def configure_aux_hidden_capture(
         self,
@@ -2064,10 +2872,59 @@ class CUDAGraphDecodeRunner:
         self._plans_by_m.clear()
         self._captured_sig = None
 
-    def release(self) -> None:
-        self.invalidate_graphs()
+    def _release_vmm_slabs(self) -> None:
         self.k_bufs.clear()
         self.v_bufs.clear()
+        for sl in self._k_vmm_slabs.values():
+            sl.release()
+        for sl in self._v_vmm_slabs.values():
+            sl.release()
+        self._k_vmm_slabs.clear()
+        self._v_vmm_slabs.clear()
+        self.virtual_seq_cap = 0
+
+    def trim_physical_kv(self, keep_tokens: int = 0) -> int:
+        """Unmaps physical `2 MiB` VMM KV pages above `keep_tokens` while keeping virtual addresses & CUDA Graphs intact."""
+        if not self.vmm_enabled or not self._k_vmm_slabs:
+            return 0
+        freed = 0
+        new_mapped: Optional[int] = None
+        for idx, k_sl in self._k_vmm_slabs.items():
+            freed += k_sl.trim_to_tokens(keep_tokens)
+            v_sl = self._v_vmm_slabs.get(idx)
+            if v_sl is not None:
+                freed += v_sl.trim_to_tokens(keep_tokens)
+            cap_i = k_sl.mapped_seq_cap
+            new_mapped = cap_i if new_mapped is None else min(new_mapped, cap_i)
+        self.max_seq_cap = int(new_mapped or 0)
+        return freed
+
+    def allocated_kv_physical_bytes(self) -> int:
+        """Returns true physical GPU VRAM currently backing KV buffers, scales, and QSA block keys."""
+        if self.vmm_enabled and self._k_vmm_slabs:
+            vmm_b = sum(s.mapped_physical_bytes for s in self._k_vmm_slabs.values()) + sum(
+                s.mapped_physical_bytes for s in self._v_vmm_slabs.values()
+            )
+            aux_b = sum(
+                int(t.numel() * t.element_size())
+                for t in (*self.k_scales.values(), *self.v_scales.values(), *self.qsa_block_keys.values())
+            )
+            return int(vmm_b + aux_b)
+        return sum(
+            int(t.numel() * t.element_size())
+            for t in (
+                *self.k_bufs.values(),
+                *self.v_bufs.values(),
+                *self.k_scales.values(),
+                *self.v_scales.values(),
+                *self.qsa_block_keys.values(),
+            )
+        )
+
+    def release(self) -> None:
+        self.invalidate_graphs()
+        reset_l2_persisting_window(self.device)
+        self._release_vmm_slabs()
         self.k_scales.clear()
         self.v_scales.clear()
         self.conv_slab = None
@@ -2096,7 +2953,8 @@ class CUDAGraphDecodeRunner:
                 total_alloc += 2 * int(k_t.shape[1]) * int(k_t.shape[3]) * int(k_t.element_size())
                 if idx in self.k_scales:
                     ks_t = self.k_scales[idx]
-                    total_alloc += 2 * int(ks_t.shape[1]) * int(ks_t.element_size())
+                    n_sc_per_tok = int(ks_t.shape[3]) if ks_t.ndim == 4 else 1
+                    total_alloc += 2 * int(ks_t.shape[1]) * n_sc_per_tok * int(ks_t.element_size())
             for bk_t in self.qsa_block_keys.values():
                 total_alloc += max(
                     1,
@@ -2122,7 +2980,9 @@ class CUDAGraphDecodeRunner:
                             h_kv_attr = getattr(sa.config, "num_key_value_heads", 2)
                         except Exception:
                             h_kv_attr = 2
-                if self.use_int8_kv:
+                if self.use_int4_kv and (d_h % 64) == 0:
+                    total += 2 * int(h_kv_attr) * ((d_h // 2) + (d_h // 32) * 2)  # K + V in uint8[D/2] + bf16[D/32]
+                elif self.use_int8_kv or self.use_int4_kv:
                     total += 2 * int(h_kv_attr) * (d_h + 4)  # K + V in int8 + fp32 scale per head
                 else:
                     total += 2 * int(h_kv_attr) * d_h * 2  # K + V in bf16
@@ -2137,16 +2997,7 @@ class CUDAGraphDecodeRunner:
             return desired_cap
         try:
             free_b, _ = torch.cuda.mem_get_info(self.device)
-            cur_kv_b = sum(
-                int(t.numel() * t.element_size())
-                for t in (
-                    *self.k_bufs.values(),
-                    *self.v_bufs.values(),
-                    *self.k_scales.values(),
-                    *self.v_scales.values(),
-                    *self.qsa_block_keys.values(),
-                )
-            )
+            cur_kv_b = self.allocated_kv_physical_bytes()
             usable_b = max(0, int(free_b) + cur_kv_b - 512 * (1024 ** 2))
             max_by_vram = (usable_b // self._kv_bytes_per_token() // 512) * 512
             if max_by_vram <= 0:
@@ -2177,7 +3028,92 @@ class CUDAGraphDecodeRunner:
             if delta_b + 384 * (1024 ** 2) > int(free_b):
                 return False
 
+        # Hardware CUDA VMM zero-recapture fast path (`0` pointer changes, `0` memcpy, `0` graph invalidation!)
+        if self.vmm_enabled and self._k_vmm_slabs and new_cap <= self.virtual_seq_cap:
+            can_qsa_stay = True
+            if self.qsa_block_keys:
+                c_rat = max(1, int(self.qsa_compress_ratio))
+                req_blks = (new_cap + c_rat - 1) // c_rat + 4
+                can_qsa_stay = req_blks <= int(self.max_qsa_blocks)
+            if can_qsa_stay:
+                mapped_min: Optional[int] = None
+                for idx, k_sl in self._k_vmm_slabs.items():
+                    v_sl = self._v_vmm_slabs[idx]
+                    if not k_sl.ensure_mapped_tokens(new_cap) or not v_sl.ensure_mapped_tokens(new_cap):
+                        return False
+                    layer_cap = min(k_sl.mapped_seq_cap, v_sl.mapped_seq_cap)
+                    mapped_min = layer_cap if mapped_min is None else min(mapped_min, layer_cap)
+                self.max_seq_cap = int(mapped_min or new_cap)
+                return self.cur_seq_len + int(M) < self.max_seq_cap
+
         self.invalidate_graphs()
+        if self.vmm_enabled and self._k_vmm_slabs and new_cap <= self.virtual_seq_cap:
+            # Only QSA compressed block keys needed expansion (`< 2 MiB`); map VMM KV slabs in-place without copying KV!
+            mapped_min2: Optional[int] = None
+            for idx, k_sl in self._k_vmm_slabs.items():
+                v_sl = self._v_vmm_slabs[idx]
+                if not k_sl.ensure_mapped_tokens(new_cap) or not v_sl.ensure_mapped_tokens(new_cap):
+                    return False
+                layer_cap2 = min(k_sl.mapped_seq_cap, v_sl.mapped_seq_cap)
+                mapped_min2 = layer_cap2 if mapped_min2 is None else min(mapped_min2, layer_cap2)
+            valid = min(int(self.cur_seq_len), int(self.max_seq_cap))
+            if self.qsa_block_keys:
+                c_rat = max(1, int(self.qsa_compress_ratio))
+                new_max_blks = (max(new_cap, self.requested_max_total_len) + c_rat - 1) // c_rat + 4
+                valid_blks = min(valid // c_rat, int(self.max_qsa_blocks))
+                for idx in list(self.qsa_block_keys.keys()):
+                    old_bk = self.qsa_block_keys[idx]
+                    new_bk = torch.zeros((new_max_blks, int(old_bk.shape[1])), dtype=old_bk.dtype, device=self.device)
+                    if valid_blks > 0:
+                        new_bk[:valid_blks].copy_(old_bk[:valid_blks])
+                    self.qsa_block_keys[idx] = new_bk
+                    del old_bk
+                self.max_qsa_blocks = new_max_blks
+            self.max_seq_cap = int(mapped_min2 or new_cap)
+            return self.cur_seq_len + int(M) < self.max_seq_cap
+
+        if self._k_vmm_slabs:
+            # Extremely rare virtual ceiling overflow (`> 256K` tokens): fall through after copying out or re-binding
+            self.vmm_enabled = False
+            valid_vmm = min(int(self.cur_seq_len), int(self.max_seq_cap))
+            for idx in list(self._k_vmm_slabs.keys()):
+                old_k_vmm = self.k_bufs[idx]
+                _, h_kv, _, d_h = old_k_vmm.shape
+                nk = torch.zeros((1, h_kv, new_cap, d_h), dtype=old_k_vmm.dtype, device=self.device)
+                if valid_vmm > 0:
+                    nk[:, :, :valid_vmm, :].copy_(old_k_vmm[:, :, :valid_vmm, :])
+                self._k_vmm_slabs[idx].release()
+                self.k_bufs[idx] = nk
+
+                old_v_vmm = self.v_bufs[idx]
+                nv = torch.zeros((1, h_kv, new_cap, d_h), dtype=old_v_vmm.dtype, device=self.device)
+                if valid_vmm > 0:
+                    nv[:, :, :valid_vmm, :].copy_(old_v_vmm[:, :, :valid_vmm, :])
+                self._v_vmm_slabs[idx].release()
+                self.v_bufs[idx] = nv
+            self._k_vmm_slabs.clear()
+            self._v_vmm_slabs.clear()
+            self.virtual_seq_cap = 0
+            for idx in list(self.k_scales.keys()):
+                if int(self.k_scales[idx].shape[2]) < new_cap:
+                    old_ks = self.k_scales[idx]
+                    ks_shape = (
+                        (1, int(old_ks.shape[1]), new_cap, int(old_ks.shape[3]))
+                        if old_ks.ndim == 4
+                        else (1, int(old_ks.shape[1]), new_cap)
+                    )
+                    nks = torch.ones(ks_shape, dtype=old_ks.dtype, device=self.device)
+                    if valid_vmm > 0:
+                        nks[:, :, :valid_vmm].copy_(old_ks[:, :, :valid_vmm])
+                    self.k_scales[idx] = nks
+                    old_vs = self.v_scales[idx]
+                    nvs = torch.ones(ks_shape, dtype=old_vs.dtype, device=self.device)
+                    if valid_vmm > 0:
+                        nvs[:, :, :valid_vmm].copy_(old_vs[:, :, :valid_vmm])
+                    self.v_scales[idx] = nvs
+            self.max_seq_cap = new_cap
+            return self.cur_seq_len + int(M) < self.max_seq_cap
+
         valid = min(int(self.cur_seq_len), int(self.max_seq_cap))
         for idx in list(self.k_bufs.keys()):
             old_k = self.k_bufs[idx]
@@ -2197,14 +3133,20 @@ class CUDAGraphDecodeRunner:
 
             if idx in self.k_scales:
                 old_ks = self.k_scales[idx]
-                new_ks = torch.ones((1, h_kv, new_cap), dtype=old_ks.dtype, device=self.device)
+                ks_shape2 = (
+                    (1, h_kv, new_cap, int(old_ks.shape[3]))
+                    if old_ks.ndim == 4
+                    else (1, h_kv, new_cap)
+                )
+                new_ks = torch.ones(ks_shape2, dtype=old_ks.dtype, device=self.device)
                 if valid > 0:
                     new_ks[:, :, :valid].copy_(old_ks[:, :, :valid])
+                self.k_bufs[idx] = self.k_bufs[idx]
                 self.k_scales[idx] = new_ks
                 del old_ks
 
                 old_vs = self.v_scales[idx]
-                new_vs = torch.ones((1, h_kv, new_cap), dtype=old_vs.dtype, device=self.device)
+                new_vs = torch.ones(ks_shape2, dtype=old_vs.dtype, device=self.device)
                 if valid > 0:
                     new_vs[:, :, :valid].copy_(old_vs[:, :, :valid])
                 self.v_scales[idx] = new_vs
@@ -2257,17 +3199,30 @@ class CUDAGraphDecodeRunner:
         min_req = ((int(seq_len) + 64 + 511) // 512) * 512
         req_cap = self._safe_allocatable_seq_cap(init_target, min_req)
 
-        need_realloc = req_cap > self.max_seq_cap
-        if need_realloc:
-            self.invalidate_graphs()
-            self.k_bufs.clear()
-            self.v_bufs.clear()
-            self.k_scales.clear()
-            self.v_scales.clear()
-            self.qsa_block_keys.clear()
-            self.max_qsa_blocks = 0
-            self.max_seq_cap = req_cap
+        if self.vmm_enabled:
+            target_virt = max(DEFAULT_VMM_VIRTUAL_SEQ_CAP, max_cap, req_cap)
+            need_vmm_reset = (not self._k_vmm_slabs) or (target_virt > self.virtual_seq_cap)
+            if need_vmm_reset:
+                self.invalidate_graphs()
+                self._release_vmm_slabs()
+                self.k_scales.clear()
+                self.v_scales.clear()
+                self.qsa_block_keys.clear()
+                self.max_qsa_blocks = 0
+                self.max_seq_cap = 0
+        else:
+            need_realloc = req_cap > self.max_seq_cap
+            if need_realloc:
+                self.invalidate_graphs()
+                self.k_bufs.clear()
+                self.v_bufs.clear()
+                self.k_scales.clear()
+                self.v_scales.clear()
+                self.qsa_block_keys.clear()
+                self.max_qsa_blocks = 0
+                self.max_seq_cap = req_cap
 
+        mapped_caps: List[int] = []
         gdn_indices: List[int] = []
         for idx in range(self.num_layers):
             lyr = self.layers[idx]
@@ -2277,24 +3232,88 @@ class CUDAGraphDecodeRunner:
                 v_src = getattr(c_layer, "values", None)
                 assert k_src is not None and v_src is not None
                 _, H_kv, L_kept, D = k_src.shape
-                if idx not in self.k_bufs:
-                    kv_dtype = torch.int8 if self.use_int8_kv else torch.bfloat16
-                    self.k_bufs[idx] = torch.zeros(
-                        (1, H_kv, self.max_seq_cap, D), dtype=kv_dtype, device=self.device
-                    )
-                    self.v_bufs[idx] = torch.zeros(
-                        (1, H_kv, self.max_seq_cap, D), dtype=kv_dtype, device=self.device
-                    )
-                    if self.use_int8_kv:
+                layer_int4 = self.use_int4_kv and (D <= 512) and ((D % 64) == 0)
+                layer_int8 = self.use_int8_kv or (self.use_int4_kv and not layer_int4)
+                if self.vmm_enabled:
+                    kv_dtype = torch.uint8 if layer_int4 else (torch.int8 if layer_int8 else torch.bfloat16)
+                    kv_dim = (D // 2) if layer_int4 else D
+                    kv_fill = 136.0 if layer_int4 else 0.0  # 0x88 -> both nibbles = 8 -> exact 0.0f
+                    target_virt = max(DEFAULT_VMM_VIRTUAL_SEQ_CAP, max_cap, req_cap)
+                    if idx not in self._k_vmm_slabs:
+                        k_sl = CuVMMHeadedSlab(self.device, H_kv, target_virt, kv_dim, kv_dtype, fill_value=kv_fill)
+                        v_sl = CuVMMHeadedSlab(self.device, H_kv, target_virt, kv_dim, kv_dtype, fill_value=kv_fill)
+                        self._k_vmm_slabs[idx] = k_sl
+                        self._v_vmm_slabs[idx] = v_sl
+                        assert k_sl.tensor is not None and v_sl.tensor is not None
+                        self.k_bufs[idx] = k_sl.tensor
+                        self.v_bufs[idx] = v_sl.tensor
+                        self.virtual_seq_cap = k_sl.virtual_seq_cap
+                        if layer_int4:
+                            self.k_scales[idx] = torch.zeros(
+                                (1, H_kv, self.virtual_seq_cap, D // 32), dtype=torch.bfloat16, device=self.device
+                            )
+                            self.v_scales[idx] = torch.zeros(
+                                (1, H_kv, self.virtual_seq_cap, D // 32), dtype=torch.bfloat16, device=self.device
+                            )
+                        elif layer_int8:
+                            self.k_scales[idx] = torch.ones(
+                                (1, H_kv, self.virtual_seq_cap), dtype=torch.float32, device=self.device
+                            )
+                            self.v_scales[idx] = torch.ones(
+                                (1, H_kv, self.virtual_seq_cap), dtype=torch.float32, device=self.device
+                            )
+                    k_sl = self._k_vmm_slabs[idx]
+                    v_sl = self._v_vmm_slabs[idx]
+                    if not k_sl.ensure_mapped_tokens(req_cap) or not v_sl.ensure_mapped_tokens(req_cap):
+                        return False
+                    mapped_caps.append(min(k_sl.mapped_seq_cap, v_sl.mapped_seq_cap))
+                elif idx not in self.k_bufs:
+                    kv_dtype = torch.uint8 if layer_int4 else (torch.int8 if layer_int8 else torch.bfloat16)
+                    kv_dim = (D // 2) if layer_int4 else D
+                    if layer_int4:
+                        self.k_bufs[idx] = torch.full(
+                            (1, H_kv, self.max_seq_cap, kv_dim), 0x88, dtype=torch.uint8, device=self.device
+                        )
+                        self.v_bufs[idx] = torch.full(
+                            (1, H_kv, self.max_seq_cap, kv_dim), 0x88, dtype=torch.uint8, device=self.device
+                        )
                         self.k_scales[idx] = torch.ones(
-                            (1, H_kv, self.max_seq_cap), dtype=torch.float32, device=self.device
+                            (1, H_kv, self.max_seq_cap, D // 32), dtype=torch.bfloat16, device=self.device
                         )
                         self.v_scales[idx] = torch.ones(
-                            (1, H_kv, self.max_seq_cap), dtype=torch.float32, device=self.device
+                            (1, H_kv, self.max_seq_cap, D // 32), dtype=torch.bfloat16, device=self.device
                         )
+                    else:
+                        self.k_bufs[idx] = torch.zeros(
+                            (1, H_kv, self.max_seq_cap, kv_dim), dtype=kv_dtype, device=self.device
+                        )
+                        self.v_bufs[idx] = torch.zeros(
+                            (1, H_kv, self.max_seq_cap, kv_dim), dtype=kv_dtype, device=self.device
+                        )
+                        if layer_int8:
+                            self.k_scales[idx] = torch.ones(
+                                (1, H_kv, self.max_seq_cap), dtype=torch.float32, device=self.device
+                            )
+                            self.v_scales[idx] = torch.ones(
+                                (1, H_kv, self.max_seq_cap), dtype=torch.float32, device=self.device
+                            )
                 start_pos = max(0, int(seq_len) - int(L_kept))
                 end_pos = start_pos + int(L_kept)
-                if self.use_int8_kv:
+                if layer_int4:
+                    write_kv_pair_int4_wht_cuda(
+                        k_src_bf16=k_src,
+                        v_src_bf16=v_src,
+                        k_buf_u8=self.k_bufs[idx],
+                        v_buf_u8=self.v_bufs[idx],
+                        k_scale_bf16=self.k_scales[idx],
+                        v_scale_bf16=self.v_scales[idx],
+                        start_pos=start_pos,
+                    )
+                    if evict_source:
+                        c_layer.keys = None
+                        c_layer.values = None
+                        del k_src, v_src
+                elif layer_int8:
                     k_f = k_src.float()
                     if evict_source:
                         c_layer.keys = None
@@ -2324,6 +3343,9 @@ class CUDAGraphDecodeRunner:
             elif hasattr(lyr, "linear_attn") and lyr.linear_attn is not None:
                 gdn_indices.append(idx)
 
+        if self.vmm_enabled and mapped_caps:
+            self.max_seq_cap = min(mapped_caps)
+
         if gdn_indices:
             n_gdn = len(gdn_indices)
             g0 = self.layers[gdn_indices[0]].linear_attn
@@ -2350,6 +3372,7 @@ class CUDAGraphDecodeRunner:
                     dtype=torch.float32,
                     device=self.device,
                 )
+                configure_l2_persisting_window(self.device, self.rec_slab)
                 views: Dict[int, _StaticGDNCacheLayerView] = {}
                 for g_pos, l_idx in enumerate(gdn_indices):
                     views[l_idx] = _StaticGDNCacheLayerView(
@@ -2436,7 +3459,8 @@ class CUDAGraphDecodeRunner:
             self.qsa_rope_dim = rope_dim
             self.qsa_token_budget = budget
 
-            req_blks = (self.max_seq_cap + c_rat - 1) // c_rat + 4
+            eff_qsa_seq_cap = max(self.max_seq_cap, max_cap) if self.vmm_enabled else self.max_seq_cap
+            req_blks = (eff_qsa_seq_cap + c_rat - 1) // c_rat + 4
             if self.max_qsa_blocks < req_blks or len(self.qsa_block_keys) != len(qsa_indices):
                 self.invalidate_graphs()
                 self.qsa_block_keys.clear()
@@ -2926,6 +3950,9 @@ class CUDAGraphDecodeRunner:
 
         capture_stream = torch.cuda.Stream(device=self.device)
         capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+        if self.rec_slab is not None:
+            configure_l2_persisting_window(self.device, self.rec_slab, stream=capture_stream)
+            configure_l2_persisting_window(self.device, self.rec_slab)
 
         if mode == "full_graph":
             def _run_full() -> None:

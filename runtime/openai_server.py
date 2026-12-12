@@ -39,11 +39,20 @@ import torch.nn.functional as F
 from aiohttp import web
 
 from decompiler.nvm_serializer import load_nvm_cartridge
-from runtime.cuda_graph_decode import get_kv_cache_dtype
+from runtime.cuda_graph_decode import (
+    dequantize_kv_int4_wht_cuda,
+    get_kv_cache_dtype,
+    write_kv_pair_int4_wht_cuda,
+)
 from runtime.dflash2_drafter import (
     DFlash2DraftModule,
     contract_target_layer_hidden,
     resolve_default_dflash_repo,
+)
+from runtime.grammar_bitmask import (
+    JsonGrammarTracker,
+    sample_single_token_with_bitmask,
+    verify_stochastic_speculative_step,
 )
 from runtime.moe_expert_tlb import SparseMoETLBExperts, auto_configure_moe_l2_zero_copy
 from runtime.moe_lookahead_router import LookaheadRouterBank
@@ -111,9 +120,43 @@ class _QuantizedKVTensor:
         )
 
 
-def _quantize_kv_to_device(t: torch.Tensor, target_dev: torch.device) -> _QuantizedKVTensor:
-    """Quantizes a 4D BF16/FP16 KV tensor on its source device before moving INT8 + FP32 scales to `target_dev`."""
+class _QuantizedINT4WHTKVTensor:
+    """In-register `WHT32` INT4 + per-32-group BF16 CPU snapshot of a 4D GQA KV tensor `[1, H_kv, L, D]` (~3.56x smaller)."""
+
+    __slots__ = ("q_u8", "scale_bf16", "orig_dtype")
+
+    def __init__(self, q_u8: torch.Tensor, scale_bf16: torch.Tensor, orig_dtype: torch.dtype) -> None:
+        self.q_u8 = q_u8
+        self.scale_bf16 = scale_bf16
+        self.orig_dtype = orig_dtype
+
+    @property
+    def nbytes(self) -> int:
+        return int(
+            self.q_u8.numel() * self.q_u8.element_size()
+            + self.scale_bf16.numel() * self.scale_bf16.element_size()
+        )
+
+
+def _quantize_kv_to_device(t: torch.Tensor, target_dev: torch.device) -> Any:
+    """Quantizes a 4D BF16/FP16 KV tensor on its source device before moving INT8/INT4-WHT + scales to `target_dev`."""
     orig_dtype = t.dtype
+    if (
+        get_kv_cache_dtype() == "int4"
+        and t.is_cuda
+        and t.ndim == 4
+        and int(t.shape[0]) == 1
+        and int(t.shape[3]) <= 512
+        and (int(t.shape[3]) % 64) == 0
+    ):
+        _, h_kv, seq_l, d_h = t.shape
+        q_g = torch.empty((1, h_kv, seq_l, d_h // 2), dtype=torch.uint8, device=t.device)
+        sc_g = torch.empty((1, h_kv, seq_l, d_h // 32), dtype=torch.bfloat16, device=t.device)
+        write_kv_pair_int4_wht_cuda(t, t, q_g, q_g, sc_g, sc_g, start_pos=0)
+        q_dst = q_g.clone() if q_g.device == target_dev else q_g.to(device=target_dev, copy=True)
+        sc_dst = sc_g.clone() if sc_g.device == target_dev else sc_g.to(device=target_dev, copy=True)
+        return _QuantizedINT4WHTKVTensor(q_dst, sc_dst, orig_dtype)
+
     tf = t.detach().float()
     sc = (tf.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
     q = torch.round(tf / sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
@@ -144,10 +187,14 @@ def _clone_cache_tree_to_device(
     tensors are transferred in INT8 and dequantized on-GPU back to their original dtype.
     """
     if quantize_kv is None:
-        quantize_kv = target_dev.type == "cpu" and get_kv_cache_dtype() == "int8"
+        quantize_kv = target_dev.type == "cpu" and get_kv_cache_dtype() in ("int8", "int4")
 
     if obj is None or isinstance(obj, (bool, int, float, str, bytes, torch.dtype, torch.device)):
         return obj
+    if isinstance(obj, _QuantizedINT4WHTKVTensor):
+        if target_dev.type == "cpu":
+            return _QuantizedINT4WHTKVTensor(obj.q_u8.clone(), obj.scale_bf16.clone(), obj.orig_dtype)
+        return dequantize_kv_int4_wht_cuda(obj.q_u8, obj.scale_bf16, target_dev, orig_dtype=obj.orig_dtype)
     if isinstance(obj, _QuantizedKVTensor):
         if target_dev.type == "cpu":
             return _QuantizedKVTensor(obj.q_i8.clone(), obj.scale_f32.clone(), obj.orig_dtype)
@@ -205,7 +252,7 @@ def _clone_cache_tree_to_device(
 
 
 def _estimate_cache_tree_bytes(obj: Any) -> int:
-    if isinstance(obj, _QuantizedKVTensor):
+    if isinstance(obj, (_QuantizedKVTensor, _QuantizedINT4WHTKVTensor)):
         return obj.nbytes
     if isinstance(obj, torch.Tensor):
         return int(obj.numel() * obj.element_size())
@@ -1329,10 +1376,11 @@ class TensorMMUEngine:
         freeze_l1_promotion: bool = False,
         mtp_draft_k: Optional[int] = None,
         mtp_min_conf: Optional[float] = None,
+        response_format: Optional[Dict[str, Any]] = None,
         on_step_tokens: Optional[Callable[[List[int]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[SpeculativeDecodeStats, str]:
-        """Executes greedy speculative (`temperature == 0`) or sampled (`temperature > 0`) VM generation."""
+        """Executes lossless greedy (`temperature == 0`) or stochastic (`temperature > 0`) speculative VM generation."""
         assert self.model is not None and self.tokenizer is not None
         self.model.eval()
         dev = prompt_ids.device
@@ -1357,8 +1405,23 @@ class TensorMMUEngine:
             and self._prompt_opens_thought_block(prompt_ids)
         )
 
-        use_greedy_spec = (float(temperature) <= 1e-5) and (float(repetition_penalty) == 1.0)
-        eff_draft_mode = self.draft_mode if use_greedy_spec else "none"
+        use_fast_greedy_spec = (float(temperature) <= 1e-5) and (float(repetition_penalty) == 1.0)
+        allow_stochastic_spec = os.environ.get("TMMU_DISABLE_STOCHASTIC_SPEC", "").strip() != "1"
+        spec_enabled = (self.draft_mode != "none") and (use_fast_greedy_spec or allow_stochastic_spec)
+        eff_draft_mode = self.draft_mode if spec_enabled else "none"
+
+        lm_head_ref = getattr(self.model, "lm_head", None)
+        model_vocab_sz = int(
+            getattr(lm_head_ref, "out_features", 0)
+            or getattr(getattr(self.model, "config", None), "vocab_size", 0)
+            or len(self.tokenizer)
+        )
+        grammar_tracker = JsonGrammarTracker.from_openai_response_format(
+            response_format,
+            tokenizer=self.tokenizer,
+            eos_ids=eos_ids,
+            vocab_size=model_vocab_sz,
+        )
 
         gen_helper = SpeculativeVMGenerator(
             model=self.model,
@@ -1407,13 +1470,13 @@ class TensorMMUEngine:
             lm_head_mod = getattr(self.model, "lm_head", None)
             dflash_active = (
                 self.dflash_drafter is not None
-                and use_greedy_spec
+                and spec_enabled
                 and eff_draft_mode in ("dflash", "dflash_only", "two_tier")
             )
             mtp_active = (
                 self.native_mtp is not None
                 and not dflash_active
-                and use_greedy_spec
+                and spec_enabled
                 and eff_draft_mode in ("two_tier", "mtp_only")
             )
             if dflash_active and self.dflash_drafter is not None:
@@ -1460,7 +1523,13 @@ class TensorMMUEngine:
                         except Exception:
                             pass
                     if need_pre_release:
-                        runner_pre.release()
+                        if getattr(runner_pre, "vmm_enabled", False) and (
+                            int(getattr(runner_pre, "virtual_seq_cap", 0)) == 0
+                            or (seq_len_p + 256) <= int(getattr(runner_pre, "virtual_seq_cap", 0))
+                        ):
+                            runner_pre.trim_physical_kv(0)
+                        else:
+                            runner_pre.release()
                         torch.cuda.empty_cache()
 
                 if mtp_active:
@@ -1653,10 +1722,19 @@ class TensorMMUEngine:
                     self.native_mtp.prefill_from_hidden(prompt_ids, h_suffix)
                 del h_suffix
 
-            if use_greedy_spec:
+            first_bm_gpu: Optional[torch.Tensor] = None
+            if grammar_tracker is not None and not still_thinking:
+                first_bm_gpu = grammar_tracker.current_bitmask_gpu(dev)
+                if enable_thinking and thought_open_ids:
+                    first_bm_gpu = first_bm_gpu.clone()
+                    for to_id in thought_open_ids:
+                        if 0 <= int(to_id) < model_vocab_sz and (int(to_id) >> 5) < int(first_bm_gpu.numel()):
+                            first_bm_gpu[int(to_id) >> 5] |= int(1 << (int(to_id) & 31))
+
+            if use_fast_greedy_spec and first_bm_gpu is None:
                 first_tok = int(last_logits.argmax(dim=-1).item())
             else:
-                first_tok = _sample_next_token(
+                first_tok = sample_single_token_with_bitmask(
                     last_logits,
                     seen_ids=prompt_list,
                     temperature=temperature,
@@ -1664,6 +1742,8 @@ class TensorMMUEngine:
                     top_k=top_k,
                     repetition_penalty=repetition_penalty,
                     gen_rng=gen_rng,
+                    bitmask_gpu=first_bm_gpu,
+                    vocab_size=model_vocab_sz,
                 )
             del last_logits
             c_ema = ctx_tail.mean(dim=1, keepdim=True).clone()
@@ -1770,6 +1850,8 @@ class TensorMMUEngine:
                     still_thinking = True
                 elif still_thinking and (first_tok == thought_end_id or first_tok in tool_open_ids):
                     still_thinking = False
+                if grammar_tracker is not None and not still_thinking and first_tok != thought_end_id:
+                    grammar_tracker.accept_token(first_tok)
                 gen_ids.append(first_tok)
                 if on_step_tokens is not None:
                     on_step_tokens([first_tok])
@@ -1868,10 +1950,14 @@ class TensorMMUEngine:
                             continue
 
                 rem = max_new_tokens - len(gen_ids)
-                k_budget = max(0, rem - 1) if use_greedy_spec else 0
+                grammar_now = (grammar_tracker is not None) and (not still_thinking)
+                k_budget = max(0, rem - 1) if spec_enabled else 0
                 if runner_bound:
                     k_budget = min(k_budget, 7)
 
+                step0_bm_gpu: Optional[torch.Tensor] = (
+                    grammar_tracker.current_bitmask_gpu(dev) if (grammar_now and grammar_tracker is not None) else None
+                )
                 draft_toks: List[int] = []
                 draft_source = "none"
                 if k_budget > 0:
@@ -1906,6 +1992,7 @@ class TensorMMUEngine:
                             draft_toks = self.dflash_drafter.draft_block(
                                 anchor_tok_id=last_tok,
                                 max_draft_tokens=k_budget,
+                                step0_bitmask_gpu=step0_bm_gpu,
                             )
                             if draft_toks:
                                 draft_source = "dflash"
@@ -1946,6 +2033,7 @@ class TensorMMUEngine:
                                 draft_toks = self.dflash_drafter.draft_block(
                                     anchor_tok_id=last_tok,
                                     max_draft_tokens=k_df,
+                                    step0_bitmask_gpu=step0_bm_gpu,
                                 )
                                 if draft_toks:
                                     draft_source = "dflash"
@@ -2009,6 +2097,14 @@ class TensorMMUEngine:
                                         draft_toks = cand_bi
                                         draft_source = "pld"
 
+                step_bitmasks_gpu: Optional[torch.Tensor] = None
+                if grammar_now and grammar_tracker is not None:
+                    draft_toks, step_bitmasks_gpu, _ = grammar_tracker.filter_draft_and_build_step_bitmasks(
+                        draft_toks, dev
+                    )
+                    if not draft_toks:
+                        draft_source = "none"
+
                 K = len(draft_toks)
                 M = K + 1
                 if runner_bound and runner is not None and not runner.can_run_step(M):
@@ -2018,6 +2114,8 @@ class TensorMMUEngine:
                         draft_source = "none"
                         K = 0
                         M = 1
+                        if step_bitmasks_gpu is not None:
+                            step_bitmasks_gpu = step_bitmasks_gpu[:1]
                     else:
                         finish_reason = "length"
                         break
@@ -2030,12 +2128,13 @@ class TensorMMUEngine:
                 elif draft_source == "dflash":
                     dflash_proposed += K
 
+                step_fast_greedy = use_fast_greedy_spec and (step_bitmasks_gpu is None)
                 use_graph_step = runner_bound and runner is not None and runner.can_run_step(M)
                 step_logits_gpu: Optional[torch.Tensor] = None
                 eager_aux_step: Optional[torch.Tensor] = None
                 if use_graph_step:
                     pred_ids_graph, h_step_all, step_logits_gpu = runner.step(
-                        [last_tok, *draft_toks], return_logits=not use_greedy_spec
+                        [last_tok, *draft_toks], return_logits=not step_fast_greedy
                     )
                     forward_steps += 1
                 else:
@@ -2071,7 +2170,7 @@ class TensorMMUEngine:
                 n_acc = 0
                 hit_eos = False
 
-                if use_greedy_spec:
+                if step_fast_greedy:
                     pred_ids = pred_ids_graph if use_graph_step else step_logits_gpu[0].argmax(dim=-1).tolist()  # type: ignore[index]
                     valid_kv_added = 0
                     for j in range(K):
@@ -2087,14 +2186,6 @@ class TensorMMUEngine:
                         else:
                             break
 
-                    draft_accepted += n_acc
-                    if draft_source == "pld":
-                        pld_accepted += n_acc
-                    elif draft_source == "eagle":
-                        eagle_accepted += n_acc
-                    elif draft_source == "dflash":
-                        dflash_accepted += n_acc
-
                     if not hit_eos and (len(gen_ids) + len(emitted_visible) < max_new_tokens):
                         bonus_tok = int(pred_ids[n_acc])
                         valid_kv_added += 1
@@ -2103,65 +2194,88 @@ class TensorMMUEngine:
                             finish_reason = "stop"
                         else:
                             emitted_visible.append(bonus_tok)
-
-                    eff_kv_add = max(1, valid_kv_added)
-                    if use_graph_step:
-                        assert runner is not None
-                        runner.finalize_step(M, eff_kv_add)
-                        if dflash_active and self.dflash_drafter is not None and runner.last_aux_hidden_gpu is not None:
-                            self.dflash_drafter.commit_target_context(runner.last_aux_hidden_gpu[:, :eff_kv_add, :])
-                        if mtp_active and self.native_mtp is not None:
-                            self.native_mtp.commit_verified_tokens(n_acc)
-                        if K > 0:
-                            for mlp in self.paged_layers.values():
-                                if hasattr(mlp, "commit_speculative_step"):
-                                    mlp.commit_speculative_step(n_acc)
-                    elif K > 0:
-                        from runtime.qwen3_next_kernels import finalize_or_rollback_hybrid_cache
-
-                        finalize_or_rollback_hybrid_cache(pkv, M, eff_kv_add)
-                        if dflash_active and self.dflash_drafter is not None and eager_aux_step is not None:
-                            self.dflash_drafter.commit_target_context(eager_aux_step[:, :eff_kv_add, :])
-                        if mtp_active and self.native_mtp is not None:
-                            self.native_mtp.commit_verified_tokens(n_acc)
-                        for mlp in self.paged_layers.values():
-                            if hasattr(mlp, "commit_speculative_step"):
-                                mlp.commit_speculative_step(n_acc)
-                    else:
-                        if dflash_active and self.dflash_drafter is not None and eager_aux_step is not None:
-                            self.dflash_drafter.commit_target_context(eager_aux_step[:, :1, :])
-                        if mtp_active and self.native_mtp is not None:
-                            self.native_mtp.commit_verified_tokens(0)
-                    del eager_aux_step
-
-                    last_valid_pos = max(0, valid_kv_added - 1)
-                    h_verified = h_step_all[:, last_valid_pos : last_valid_pos + 1, :].clone()
-                    if c_ema.shape[-1] == h_step_all.shape[-1]:
-                        for pos_i in range(max(1, valid_kv_added)):
-                            c_ema.mul_(0.75).add_(h_step_all[:, pos_i : pos_i + 1, :], alpha=0.25)
-                    cur_demand_misses = sum(int(getattr(m.tlb_cache, "_demand_misses", 0)) for m in self.paged_layers.values())
-                    step_l3_misses = max(0, cur_demand_misses - prev_demand_misses)
-                    prev_demand_misses = cur_demand_misses
-                    l3_misses_per_tok_ema = 0.70 * l3_misses_per_tok_ema + 0.30 * (float(step_l3_misses) / float(max(1, M)))
                 else:
                     assert step_logits_gpu is not None
-                    sampled_tok = _sample_next_token(
-                        step_logits_gpu[0, 0],
-                        seen_ids=seq_ids,
+                    n_acc, emitted_visible, valid_kv_added, hit_eos = verify_stochastic_speculative_step(
+                        step_logits=step_logits_gpu,
+                        draft_toks=draft_toks,
+                        seq_ids=seq_ids,
+                        eos_ids=eos_ids,
+                        max_remaining_tokens=max_new_tokens - len(gen_ids),
                         temperature=temperature,
                         top_p=top_p,
                         top_k=top_k,
                         repetition_penalty=repetition_penalty,
                         gen_rng=gen_rng,
+                        bitmasks_gpu=step_bitmasks_gpu,
+                        vocab_size=model_vocab_sz,
                     )
-                    if use_graph_step:
-                        assert runner is not None
-                        runner.finalize_step(1, 1)
-                    if sampled_tok in eos_ids:
-                        hit_eos = True
+                    if hit_eos:
                         finish_reason = "stop"
-                    else:
-                        emitted_visible.append(sampled_tok)
+
+                # If a JSON grammar is waiting for `</think>` to close, truncate any speculative tokens past `</think>`
+                # so the very first answer token is verified under the active grammar bitmask on the next step!
+                if still_thinking and grammar_tracker is not None and thought_end_id in emitted_visible:
+                    te_idx = emitted_visible.index(thought_end_id)
+                    if te_idx + 1 < len(emitted_visible):
+                        emitted_visible = emitted_visible[: te_idx + 1]
+                        valid_kv_added = te_idx + 1
+                        n_acc = min(n_acc, te_idx + 1)
+                        hit_eos = False
+                        if finish_reason == "stop":
+                            finish_reason = "length"
+
+                draft_accepted += n_acc
+                if draft_source == "pld":
+                    pld_accepted += n_acc
+                elif draft_source == "eagle":
+                    eagle_accepted += n_acc
+                elif draft_source == "dflash":
+                    dflash_accepted += n_acc
+
+                eff_kv_add = max(1, valid_kv_added)
+                if use_graph_step:
+                    assert runner is not None
+                    runner.finalize_step(M, eff_kv_add)
+                    if dflash_active and self.dflash_drafter is not None and runner.last_aux_hidden_gpu is not None:
+                        self.dflash_drafter.commit_target_context(runner.last_aux_hidden_gpu[:, :eff_kv_add, :])
+                    if mtp_active and self.native_mtp is not None:
+                        self.native_mtp.commit_verified_tokens(n_acc)
+                    if K > 0:
+                        for mlp in self.paged_layers.values():
+                            if hasattr(mlp, "commit_speculative_step"):
+                                mlp.commit_speculative_step(n_acc)
+                elif K > 0:
+                    from runtime.qwen3_next_kernels import finalize_or_rollback_hybrid_cache
+
+                    finalize_or_rollback_hybrid_cache(pkv, M, eff_kv_add)
+                    if dflash_active and self.dflash_drafter is not None and eager_aux_step is not None:
+                        self.dflash_drafter.commit_target_context(eager_aux_step[:, :eff_kv_add, :])
+                    if mtp_active and self.native_mtp is not None:
+                        self.native_mtp.commit_verified_tokens(n_acc)
+                    for mlp in self.paged_layers.values():
+                        if hasattr(mlp, "commit_speculative_step"):
+                            mlp.commit_speculative_step(n_acc)
+                else:
+                    if dflash_active and self.dflash_drafter is not None and eager_aux_step is not None:
+                        self.dflash_drafter.commit_target_context(eager_aux_step[:, :1, :])
+                    if mtp_active and self.native_mtp is not None:
+                        self.native_mtp.commit_verified_tokens(0)
+                del eager_aux_step
+
+                last_valid_pos = max(0, valid_kv_added - 1)
+                h_verified = h_step_all[:, last_valid_pos : last_valid_pos + 1, :].clone()
+                if c_ema.shape[-1] == h_step_all.shape[-1]:
+                    for pos_i in range(max(1, valid_kv_added)):
+                        c_ema.mul_(0.75).add_(h_step_all[:, pos_i : pos_i + 1, :], alpha=0.25)
+                cur_demand_misses = sum(int(getattr(m.tlb_cache, "_demand_misses", 0)) for m in self.paged_layers.values())
+                step_l3_misses = max(0, cur_demand_misses - prev_demand_misses)
+                prev_demand_misses = cur_demand_misses
+                l3_misses_per_tok_ema = 0.70 * l3_misses_per_tok_ema + 0.30 * (float(step_l3_misses) / float(max(1, M)))
+
+                if grammar_now and grammar_tracker is not None:
+                    for em_tid in emitted_visible:
+                        grammar_tracker.accept_token(em_tid)
 
                 if emitted_visible:
                     if still_thinking and (
@@ -2885,6 +2999,7 @@ def create_openai_web_app(
         include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
         req_mtp_k = int(body["mtp_draft_k"]) if body.get("mtp_draft_k") is not None else None
         req_mtp_conf = float(body["mtp_min_conf"]) if body.get("mtp_min_conf") is not None else None
+        req_response_format = body.get("response_format") if isinstance(body.get("response_format"), dict) else None
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -2930,6 +3045,7 @@ def create_openai_web_app(
                         freeze_l1_promotion=is_oneshot_aux,
                         mtp_draft_k=req_mtp_k,
                         mtp_min_conf=req_mtp_conf,
+                        response_format=req_response_format,
                     ),
                 )
 
@@ -3064,6 +3180,7 @@ def create_openai_web_app(
                         freeze_l1_promotion=is_oneshot_aux,
                         mtp_draft_k=req_mtp_k,
                         mtp_min_conf=req_mtp_conf,
+                        response_format=req_response_format,
                         on_step_tokens=_push_cb,
                         cancel_event=cancel_ev,
                     )
@@ -3324,6 +3441,7 @@ def create_openai_web_app(
                         freeze_l1_promotion=is_oneshot_aux,
                         mtp_draft_k=req_mtp_k,
                         mtp_min_conf=req_mtp_conf,
+                        response_format=req_response_format,
                     ),
                 )
 
@@ -3467,6 +3585,7 @@ def create_openai_web_app(
                         freeze_l1_promotion=is_oneshot_aux,
                         mtp_draft_k=req_mtp_k,
                         mtp_min_conf=req_mtp_conf,
+                        response_format=req_response_format,
                         on_step_tokens=_push_cb,
                         cancel_event=cancel_ev,
                     )
