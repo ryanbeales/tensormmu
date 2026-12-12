@@ -142,6 +142,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     os.environ["TMMU_KV_CACHE_DTYPE"] = str(args.kv_cache_dtype).strip().lower()
     if args.dflash_model:
         os.environ["TMMU_DFLASH_MODEL"] = str(args.dflash_model).strip()
+    if args.dflash_block_size is not None:
+        os.environ["TMMU_DFLASH_BLOCK_SIZE"] = str(int(args.dflash_block_size))
     model_spec = args.model or args.nvm_dir or os.environ.get("TMMU_MODEL", "").strip()
     if not model_spec:
         picked = pick_default_cartridge(args.checkpoints_dir)
@@ -354,6 +356,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=os.environ.get("TMMU_DFLASH_MODEL") or None,
         help="Optional DFlash2 block-diffusion drafter HF repo ID or local path (e.g. incoai/Qwen4-35B-A3B-DFlash2).",
+    )
+    p_srv.add_argument(
+        "--dflash-block-size",
+        type=int,
+        default=_env_int_opt("TMMU_DFLASH_BLOCK_SIZE"),
+        help="Optional DFlash2 parallel block-diffusion width (`2..16`, i.e. `1..15` draft tokens; defaults to checkpoint block_size).",
     )
     p_srv.add_argument(
         "--gdn-in-proj-dtype",

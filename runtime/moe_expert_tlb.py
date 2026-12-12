@@ -484,7 +484,8 @@ class GPUExpertTLBCache(nn.Module):
             torch.empty((self.num_experts,), dtype=torch.int32, device="cpu") for _ in range(4)
         ]
         self._slot_map_ring_idx: int = 0
-        self._d2h_pinned_cpu = torch.empty((128,), dtype=torch.int64, device="cpu")
+        d2h_cap = 2 * MAX_ACTIVE_UNIQUE
+        self._d2h_pinned_cpu = torch.empty((d2h_cap,), dtype=torch.int64, device="cpu")
         if torch.cuda.is_available() and device.type == "cuda":
             try:
                 self._cpu_slot_map = self._cpu_slot_map.pin_memory()
@@ -499,7 +500,7 @@ class GPUExpertTLBCache(nn.Module):
         self._has_compute_read_event: bool = False
         self._dma_in_flight: bool = False
         self._d2h_idx_gpu: Optional[torch.Tensor] = (
-            torch.empty((128,), dtype=torch.int64, device=device) if is_cuda else None
+            torch.empty((d2h_cap,), dtype=torch.int64, device=device) if is_cuda else None
         )
 
         # L2 Zero-Copy Pinned Host DDR5 Tier (`slot <= -2` -> `l2_idx = -2 - slot`)

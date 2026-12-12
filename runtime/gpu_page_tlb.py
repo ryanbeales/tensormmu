@@ -1024,7 +1024,7 @@ class BitTieredTLBMLP(nn.Module):
                 (self.tlb_strategy == "speculative_tlb" and not is_prefill_window)
                 or (
                     self.tlb_strategy == "amortized_spec_tlb"
-                    and int(h_cold_win.shape[0]) <= MAX_FUSED_DECODE_TOKENS
+                    and int(h_cold_win.shape[0]) <= 8
                 )
             )
             and self.batch_controller is not None
@@ -1084,7 +1084,7 @@ class BitTieredTLBMLP(nn.Module):
         is_3d_multi_seq = len(orig_shape) == 3 and orig_shape[0] > 1 and orig_shape[1] > 1
         if (
             self.use_phase_c_kernels
-            and 1 <= n_tokens <= MAX_FUSED_DECODE_TOKENS
+            and 1 <= n_tokens <= 8
             and not is_3d_multi_seq
             and flat_x.is_cuda
             and dt == torch.bfloat16

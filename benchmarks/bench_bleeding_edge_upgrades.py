@@ -574,7 +574,7 @@ def bench_5_dp4a_moe_decode(device: torch.device) -> Dict[str, Any]:
     launcher_q3 = MoETLBLayerLauncher(device, num_experts, lay, act_kind=2, wina_layout=wlay3)
 
     results = {}
-    for M in (1, 2, 4, 8):
+    for M in (1, 2, 4, 8, 12, 16):
         x = (torch.randn((M, d_model), device=device) * 0.8).to(torch.bfloat16)
         scores = torch.randn((M, 24), device=device)
         topk_vals, topk_idx = torch.topk(scores, k=top_k, dim=-1)

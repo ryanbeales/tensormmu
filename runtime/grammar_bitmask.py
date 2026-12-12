@@ -920,70 +920,76 @@ class JsonGrammarVocabIndex:
         mode, stack, aux, esc, u_rem, val_schema = state
         bm = np.zeros((self.n_words,), dtype=np.uint32)
 
-        if is_complete_json_pda_state(state):
+        if mode == "DONE":
+            # Root JSON value has closed: permit ONLY EOS tokens so stochastic sampling cannot pad
+            # trailing whitespace tokens until `max_tokens` when the model tries to append prose.
             bm |= self.eos_mask_u32
+        else:
+            if is_complete_json_pda_state(state):
+                bm |= self.eos_mask_u32
 
-        first_set = _valid_first_non_ws_chars(state)
-        if first_set is not None:
-            # Structural whitespace-skipping state: pure whitespace is always valid, plus matching `first_non_ws` buckets!
-            bm |= self.ws_only_mask_u32
-            for ch0 in first_set:
-                for tid in self.first_non_ws_buckets.get(ch0, ()):
+            first_set = _valid_first_non_ws_chars(state)
+            if first_set is not None:
+                # Structural whitespace-skipping state: pure whitespace is always valid, plus matching `first_non_ws` buckets!
+                bm |= self.ws_only_mask_u32
+                for ch0 in first_set:
+                    for tid in self.first_non_ws_buckets.get(ch0, ()):
+                        if advance_json_pda(state, self.token_pieces[tid]) is not None:
+                            bm[tid >> 5] |= np.uint32(1 << (tid & 31))
+            elif mode == "IN_STR" and not esc and u_rem == 0:
+                # 95% of vocab handled in 1 SIMD bitwise OR + ~4% quote/escape candidates!
+                bm |= self.in_str_safe_mask_u32
+                for tid in self.in_str_special_ids:
                     if advance_json_pda(state, self.token_pieces[tid]) is not None:
                         bm[tid >> 5] |= np.uint32(1 << (tid & 31))
-        elif mode == "IN_STR" and not esc and u_rem == 0:
-            # 95% of vocab handled in 1 SIMD bitwise OR + ~4% quote/escape candidates!
-            bm |= self.in_str_safe_mask_u32
-            for tid in self.in_str_special_ids:
-                if advance_json_pda(state, self.token_pieces[tid]) is not None:
-                    bm[tid >> 5] |= np.uint32(1 << (tid & 31))
-        elif mode == "IN_KEY" and not esc and u_rem == 0 and (
-            stack[-1][1] is None or stack[-1][1].additional_properties is not False
-        ):
-            # Arbitrary key name allowed: all safe string tokens stay in `IN_KEY`!
-            bm |= self.in_str_safe_mask_u32
-            for tid in self.in_str_special_ids:
-                if advance_json_pda(state, self.token_pieces[tid]) is not None:
-                    bm[tid >> 5] |= np.uint32(1 << (tid & 31))
-        else:
-            # Determine exact valid first raw characters to avoid scanning the full vocabulary
-            raw_cands: Optional[Set[str]] = None
-            if mode == "IN_LIT":
-                raw_cands = {rem[0] for rem in aux.split("\x00") if rem}
-            elif mode in ("IN_STR", "IN_KEY"):
-                if u_rem > 0:
-                    raw_cands = set(_HEX_CHARS)
-                elif esc:
-                    raw_cands = set(_ESC_CHARS)
-            elif mode == "NUM_MINUS":
-                raw_cands = set(_DIGITS)
-            elif mode in ("NUM_DOT", "NUM_EXP_SIGN"):
-                raw_cands = set(_DIGITS)
-            elif mode == "NUM_EXP_START":
-                raw_cands = {"+", "-"} | set(_DIGITS)
-            elif mode in _TERMINAL_NUM_MODES:
-                post_state = _finish_value(stack)
-                post_chars = _valid_first_non_ws_chars(post_state) or set()
-                raw_cands = set(_WS_CHARS) | post_chars | set(_DIGITS) | {".", "e", "E"}
-
-            if raw_cands is not None:
-                for ch0 in raw_cands:
-                    for tid in self.first_raw_char_buckets.get(ch0, ()):
-                        if advance_json_pda(state, self.token_pieces[tid]) is not None:
-                            bm[tid >> 5] |= np.uint32(1 << (tid & 31))
+            elif mode == "IN_KEY" and not esc and u_rem == 0 and (
+                stack[-1][1] is None or stack[-1][1].additional_properties is not False
+            ):
+                # Arbitrary key name allowed: all safe string tokens stay in `IN_KEY`!
+                bm |= self.in_str_safe_mask_u32
+                for tid in self.in_str_special_ids:
+                    if advance_json_pda(state, self.token_pieces[tid]) is not None:
+                        bm[tid >> 5] |= np.uint32(1 << (tid & 31))
             else:
-                # Restricted schema key prefix (`IN_KEY` with fixed `properties`): filter by matching next key chars
-                obj_sc = stack[-1][1]
-                next_key_chars: Set[str] = {'"', "\\"}
-                if obj_sc is not None:
-                    plen = len(aux)
-                    for k in obj_sc.properties:
-                        if k.startswith(aux) and len(k) > plen:
-                            next_key_chars.add(k[plen])
-                for ch0 in next_key_chars:
-                    for tid in self.first_raw_char_buckets.get(ch0, ()):
-                        if advance_json_pda(state, self.token_pieces[tid]) is not None:
-                            bm[tid >> 5] |= np.uint32(1 << (tid & 31))
+                # Determine exact valid first raw characters to avoid scanning the full vocabulary
+                raw_cands: Optional[Set[str]] = None
+                if mode == "IN_LIT":
+                    raw_cands = {rem[0] for rem in aux.split("\x00") if rem}
+                elif mode in ("IN_STR", "IN_KEY"):
+                    if u_rem > 0:
+                        raw_cands = set(_HEX_CHARS)
+                    elif esc:
+                        raw_cands = set(_ESC_CHARS)
+                elif mode == "NUM_MINUS":
+                    raw_cands = set(_DIGITS)
+                elif mode in ("NUM_DOT", "NUM_EXP_SIGN"):
+                    raw_cands = set(_DIGITS)
+                elif mode == "NUM_EXP_START":
+                    raw_cands = {"+", "-"} | set(_DIGITS)
+                elif mode in _TERMINAL_NUM_MODES:
+                    post_state = _finish_value(stack)
+                    post_chars = _valid_first_non_ws_chars(post_state) or set()
+                    ws_cands = set(_WS_CHARS) if stack else set()
+                    raw_cands = ws_cands | post_chars | set(_DIGITS) | {".", "e", "E"}
+
+                if raw_cands is not None:
+                    for ch0 in raw_cands:
+                        for tid in self.first_raw_char_buckets.get(ch0, ()):
+                            if advance_json_pda(state, self.token_pieces[tid]) is not None:
+                                bm[tid >> 5] |= np.uint32(1 << (tid & 31))
+                else:
+                    # Restricted schema key prefix (`IN_KEY` with fixed `properties`): filter by matching next key chars
+                    obj_sc = stack[-1][1]
+                    next_key_chars: Set[str] = {'"', "\\"}
+                    if obj_sc is not None:
+                        plen = len(aux)
+                        for k in obj_sc.properties:
+                            if k.startswith(aux) and len(k) > plen:
+                                next_key_chars.add(k[plen])
+                    for ch0 in next_key_chars:
+                        for tid in self.first_raw_char_buckets.get(ch0, ()):
+                            if advance_json_pda(state, self.token_pieces[tid]) is not None:
+                                bm[tid >> 5] |= np.uint32(1 << (tid & 31))
 
         # Safety fallback: never return an all-zero bitmask (allow EOS if terminal/deadlocked)
         if not np.any(bm):

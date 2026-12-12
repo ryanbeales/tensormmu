@@ -15,7 +15,7 @@ from tensormmu import ensure_torch_cuda_nvrtc_utils
 
 ensure_torch_cuda_nvrtc_utils()
 
-MAX_FUSED_DECODE_TOKENS = 8
+MAX_FUSED_DECODE_TOKENS = 16
 
 PHASE_C_CUDA_SOURCE = r"""
 typedef unsigned short bf16_t;
@@ -1001,7 +1001,7 @@ class PhaseCWorkspace:
         self.max_bridge_rank = max(self.max_bridge_rank, int(bridge_rank), 16)
         self.max_pages = max(self.max_pages, int(num_pages), 64)
 
-        m = MAX_FUSED_DECODE_TOKENS
+        m = 8  # Legacy dense Phase-C kernels (`TILE_D = 1280`) stay bounded to `M <= 8` (< 64 KB SMEM)
         self.x_scaled = torch.zeros((m, self.max_d_model), dtype=torch.float32, device=self.device)
         self.h_hot = torch.zeros((m, self.max_n_hot), dtype=torch.float32, device=self.device)
         self.g_cold = torch.zeros((m, self.max_n_cold), dtype=torch.float32, device=self.device)

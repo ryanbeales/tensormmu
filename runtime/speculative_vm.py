@@ -30,6 +30,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
 from runtime.gpu_page_tlb import BitTieredTLBMLP, SharedQuantLUTPool
+from runtime.phase_c_kernels import MAX_FUSED_DECODE_TOKENS
 from runtime.quant_linear_phase_c import PhaseCQuantLinear
 
 
@@ -610,7 +611,7 @@ class SpeculativeVMGenerator:
                     rem = max_new_tokens - len(gen_ids)
                     k_budget = max(0, rem - 1)
                     if runner_bound:
-                        k_budget = min(k_budget, 7)
+                        k_budget = min(k_budget, MAX_FUSED_DECODE_TOKENS - 1)
 
                     draft_toks: List[int] = []
                     draft_source = "none"

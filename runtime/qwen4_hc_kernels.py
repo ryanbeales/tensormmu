@@ -65,7 +65,7 @@ __device__ __forceinline__ float dot8_bf16_u4(uint4 a, uint4 b) {
     return s;
 }
 
-#define MAX_M 8
+#define MAX_M 16
 
 // 1. Per-stream grouped RMSNorm (`(1.0f + w)` unit-offset): Grid (hc, M), Block 256
 extern "C" __global__ void qwen4_hc_group_rmsnorm_kernel(

@@ -54,6 +54,7 @@ from runtime.grammar_bitmask import (
     sample_single_token_with_bitmask,
     verify_stochastic_speculative_step,
 )
+from runtime.phase_c_kernels import MAX_FUSED_DECODE_TOKENS
 from runtime.moe_expert_tlb import SparseMoETLBExperts, auto_configure_moe_l2_zero_copy
 from runtime.moe_lookahead_router import LookaheadRouterBank
 from runtime.native_mtp import NativeMTPModule
@@ -1105,6 +1106,8 @@ class TensorMMUEngine:
         tlb_strategy: Optional[str] = None,
         draft_mode: Optional[str] = None,
         confidence_gated_moe: Optional[bool] = None,
+        dflash_block_size: Optional[int] = None,
+        mtp_warm_k: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Dynamically resizes GPU TLB slots or switches strategies in `< 50 ms` without reloading weights."""
         runner = getattr(self.model, "_nvm_graph_runner", None) if self.model is not None else None
@@ -1149,6 +1152,16 @@ class TensorMMUEngine:
 
         if confidence_gated_moe is not None:
             self.confidence_gated_moe = bool(confidence_gated_moe)
+
+        if dflash_block_size is not None:
+            new_bs = max(2, min(MAX_FUSED_DECODE_TOKENS, int(dflash_block_size)))
+            os.environ["TMMU_DFLASH_BLOCK_SIZE"] = str(new_bs)
+            if self.dflash_drafter is not None:
+                self.dflash_drafter.set_block_size(new_bs)
+
+        if mtp_warm_k is not None:
+            new_k = max(1, min(MAX_FUSED_DECODE_TOKENS - 1, int(mtp_warm_k)))
+            os.environ["TMMU_MTP_WARM_K"] = str(new_k)
 
         return self.status_dict()
 
@@ -1221,6 +1234,8 @@ class TensorMMUEngine:
             "has_dflash2": self.dflash_drafter is not None,
             "dflash_model": self.dflash_drafter.source_id if self.dflash_drafter is not None else None,
             "dflash_block_size": self.dflash_drafter.block_size if self.dflash_drafter is not None else None,
+            "max_fused_decode_tokens": MAX_FUSED_DECODE_TOKENS,
+            "mtp_warm_k": max(1, min(MAX_FUSED_DECODE_TOKENS - 1, int(os.environ.get("TMMU_MTP_WARM_K", "2").strip() or "2"))),
             "has_lookahead_bank": self.lookahead_bank is not None,
             "has_qwen4_native_encoder": self.qwen4_formatter is not None,
             "confidence_gated_moe": self.confidence_gated_moe,
@@ -1820,10 +1835,11 @@ class TensorMMUEngine:
             prev_demand_misses = 0
             l3_misses_per_tok_ema = 32.0
             try:
+                max_k_cap = MAX_FUSED_DECODE_TOKENS - 1
                 mtp_warm_k = (
-                    max(0, min(6, int(mtp_draft_k)))
+                    max(0, min(max_k_cap, int(mtp_draft_k)))
                     if mtp_draft_k is not None
-                    else max(1, min(6, int(os.environ.get("TMMU_MTP_WARM_K", "2").strip() or "2")))
+                    else max(1, min(max_k_cap, int(os.environ.get("TMMU_MTP_WARM_K", "2").strip() or "2")))
                 )
             except ValueError:
                 mtp_warm_k = 2
@@ -1953,7 +1969,7 @@ class TensorMMUEngine:
                 grammar_now = (grammar_tracker is not None) and (not still_thinking)
                 k_budget = max(0, rem - 1) if spec_enabled else 0
                 if runner_bound:
-                    k_budget = min(k_budget, 7)
+                    k_budget = min(k_budget, MAX_FUSED_DECODE_TOKENS - 1)
 
                 step0_bm_gpu: Optional[torch.Tensor] = (
                     grammar_tracker.current_bitmask_gpu(dev) if (grammar_now and grammar_tracker is not None) else None
@@ -2946,6 +2962,8 @@ def create_openai_web_app(
                         tlb_strategy=body.get("tlb_strategy"),
                         draft_mode=body.get("draft_mode"),
                         confidence_gated_moe=body.get("confidence_gated_moe"),
+                        dflash_block_size=int(body["dflash_block_size"]) if body.get("dflash_block_size") is not None else None,
+                        mtp_warm_k=int(body["mtp_warm_k"]) if body.get("mtp_warm_k") is not None else None,
                     ),
                 )
         return web.json_response(st)

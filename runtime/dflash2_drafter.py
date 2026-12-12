@@ -38,6 +38,7 @@ from safetensors import safe_open
 
 from runtime.cuda_graph_decode import static_kv_write_and_gqa_decode_cuda
 from runtime.gpu_page_tlb import SharedQuantLUTPool
+from runtime.phase_c_kernels import MAX_FUSED_DECODE_TOKENS
 from runtime.qwen3_next_kernels import nvm_rmsnorm_bf16_cuda
 from runtime.quant_linear_phase_c import PhaseCQuantLinear
 
@@ -718,7 +719,7 @@ class _DFlash2Layer(nn.Module):
         k_noise = _apply_neox_rope(k_noise, cos_blk, sin_blk).contiguous()
         v_noise = v_noise.contiguous()
 
-        if self.is_causal and h.is_cuda and h.dtype == torch.bfloat16 and M <= 8:
+        if self.is_causal and h.is_cuda and h.dtype == torch.bfloat16 and M <= MAX_FUSED_DECODE_TOKENS:
             attn_out = static_kv_write_and_gqa_decode_cuda(
                 query_states=q,
                 key_states=k_noise,
@@ -810,7 +811,9 @@ class DFlash2DraftModule(nn.Module):
         self.w_offset = 1.0 if self.use_gemma_norm else 0.0
         self.attention_bias = bool(raw_config.get("attention_bias", False))
 
-        self.block_size = max(2, min(8, int(_val("block_size", 8))))
+        env_bs = os.environ.get("TMMU_DFLASH_BLOCK_SIZE", "").strip()
+        raw_bs = int(env_bs) if env_bs else int(_val("block_size", 8))
+        self.block_size = max(2, min(MAX_FUSED_DECODE_TOKENS, raw_bs))
         self.max_draft_tokens = self.block_size - 1
         self.mask_token_id = int(_val("mask_token_id", 0))
         self.input_embedding_scale = float(_val("input_embedding_scale", 1.0) or 1.0)
@@ -1090,6 +1093,15 @@ class DFlash2DraftModule(nn.Module):
 
         mod.eval()
         return mod
+
+    def set_block_size(self, new_block_size: int) -> int:
+        """Hot-switches parallel block-diffusion width (`2 <= block_size <= 16`) and invalidates the draft CUDA Graph."""
+        clamped = max(2, min(MAX_FUSED_DECODE_TOKENS, int(new_block_size)))
+        if clamped != self.block_size:
+            self.block_size = clamped
+            self.max_draft_tokens = clamped - 1
+            self._graph = None
+        return self.block_size
 
     def invalidate_graph(self) -> None:
         self._graph = None

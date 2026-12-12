@@ -43,8 +43,8 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-#define MAX_M 8
-#define TILE_D 1280
+#define MAX_M 16
+#define TILE_D 1024
 
 extern "C" __global__ void phase_c_linear_int8_kernel(
     const bf16_t* __restrict__ x_in,      // [M, d_in]
@@ -790,7 +790,7 @@ class PhaseCQuantLinear(nn.Module):
                     self._kernel_func, self._grid_x, 1, 1, self._block_x, 1, 1, 0, stream_h, self._c_args, None
                 )
             else:
-                smem_b = 0 if self._use_int8_vec16 else (M * 1280 * 4)
+                smem_b = 0 if self._use_int8_vec16 else (M * 1024 * 4)
                 res = self._libcuda.cuLaunchKernel(
                     self._kernel_func, self._grid_x, 1, 1, self._block_x, 1, 1, smem_b, stream_h, self._c_args, None
                 )

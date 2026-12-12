@@ -37,7 +37,10 @@ from runtime.moe_expert_tlb import (
     quantize_pack_moe_experts_uint4,
 )
 from runtime.moe_tlb_kernels import ContiguousExpertPageLayout
+from runtime.phase_c_kernels import MAX_FUSED_DECODE_TOKENS
 from runtime.quant_linear_phase_c import PhaseCQuantLinear
+
+MAX_CHAINED_MTP_K = MAX_FUSED_DECODE_TOKENS - 1
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -704,8 +707,8 @@ class NativeMTPModule(nn.Module):
 
     @torch.no_grad()
     def _ensure_chained_cuda_graph(self, K: int) -> Optional[torch.cuda.CUDAGraph]:
-        """Captures all `K` (`1 <= K <= 6`) MTP draft steps into ONE zero-mid-sync CUDA Graph!"""
-        if not torch.cuda.is_available() or self.device.type != "cuda" or K < 1 or K > 6:
+        """Captures all `K` (`1 <= K <= MAX_CHAINED_MTP_K`) MTP draft steps into ONE zero-mid-sync CUDA Graph!"""
+        if not torch.cuda.is_available() or self.device.type != "cuda" or K < 1 or K > MAX_CHAINED_MTP_K:
             return None
         moe = self.moe_experts
         if moe is not None and not (
@@ -733,13 +736,14 @@ class NativeMTPModule(nn.Module):
             self._stat_in_pin = torch.zeros((2,), dtype=torch.int64, device="cpu").pin_memory()
             self._stat_in_gpu = torch.zeros((2,), dtype=torch.int64, device=self.device)
             self._stat_hidden = torch.zeros((1, 1, self.input_hidden_dim), dtype=self.dtype, device=self.device)
-            self._stat_out_toks_gpu = torch.zeros((6,), dtype=torch.int64, device=self.device)
-            self._stat_out_confs_gpu = torch.zeros((6,), dtype=torch.float32, device=self.device)
-            self._stat_toks_pin = torch.zeros((6,), dtype=torch.int64, device="cpu").pin_memory()
-            self._stat_confs_pin = torch.zeros((6,), dtype=torch.float32, device="cpu").pin_memory()
-        if has_zc_emb and len(self._stat_step_embs) < 6:
+            self._stat_out_toks_gpu = torch.zeros((MAX_CHAINED_MTP_K,), dtype=torch.int64, device=self.device)
+            self._stat_out_confs_gpu = torch.zeros((MAX_CHAINED_MTP_K,), dtype=torch.float32, device=self.device)
+            self._stat_toks_pin = torch.zeros((MAX_CHAINED_MTP_K,), dtype=torch.int64, device="cpu").pin_memory()
+            self._stat_confs_pin = torch.zeros((MAX_CHAINED_MTP_K,), dtype=torch.float32, device="cpu").pin_memory()
+        if has_zc_emb and len(self._stat_step_embs) < MAX_CHAINED_MTP_K:
             self._stat_step_embs = [
-                torch.zeros((1, 1, self.d_model), dtype=self.dtype, device=self.device) for _ in range(6)
+                torch.zeros((1, 1, self.d_model), dtype=self.dtype, device=self.device)
+                for _ in range(MAX_CHAINED_MTP_K)
             ]
 
         assert (
@@ -815,7 +819,7 @@ class NativeMTPModule(nn.Module):
         self.ensure_kv_capacity(self.cur_seq_len + K + 8)
         h_cur = last_hidden.reshape(1, 1, self.input_hidden_dim).to(device=self.device, dtype=self.dtype)
 
-        chained_g = self._ensure_chained_cuda_graph(K) if 1 <= K <= 6 else None
+        chained_g = self._ensure_chained_cuda_graph(K) if 1 <= K <= MAX_CHAINED_MTP_K else None
         if chained_g is not None:
             assert (
                 self._stat_in_pin is not None

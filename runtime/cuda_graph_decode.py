@@ -3367,8 +3367,9 @@ class CUDAGraphDecodeRunner:
                     (n_gdn, 1, conv_dim, step_w), dtype=torch.bfloat16, device=self.device
                 )
                 self.rec_slab = torch.zeros((n_gdn, 1, H_v, K_d, V_d), dtype=torch.float32, device=self.device)
+                init_rec_slots = min(8, MAX_FUSED_DECODE_TOKENS)
                 self.step_rec_slab = torch.zeros(
-                    (n_gdn, MAX_FUSED_DECODE_TOKENS, 1, H_v, K_d, V_d),
+                    (n_gdn, init_rec_slots, 1, H_v, K_d, V_d),
                     dtype=torch.float32,
                     device=self.device,
                 )
@@ -3874,9 +3875,32 @@ class CUDAGraphDecodeRunner:
             plan.ple_embed_gpu.copy_(emb_out.to(device=self.device, dtype=torch.bfloat16), non_blocking=True)
             self._active_ple_embed_gpu = plan.ple_embed_gpu
 
+    def _ensure_step_rec_slots(self, M: int) -> None:
+        """Lazily expands `step_rec_slab` above 8 token slots only when `M > 8` is captured (`0 B` extra VRAM at `M <= 8`)."""
+        if (
+            self.step_rec_slab is None
+            or int(M) <= int(self.step_rec_slab.shape[1])
+            or self.gdn_cache_proxy is None
+        ):
+            return
+        n_gdn, old_slots, b_sz, h_v, k_d, v_d = self.step_rec_slab.shape
+        new_slots = max(int(M), min(MAX_FUSED_DECODE_TOKENS, int(old_slots) * 2))
+        for m_key in [k for k in list(self._plans_by_m.keys()) if k > 1]:
+            del self._plans_by_m[m_key]
+        self.step_rec_slab = None
+        self.step_rec_slab = torch.zeros(
+            (n_gdn, new_slots, b_sz, h_v, k_d, v_d),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        for g_pos, l_idx in enumerate(self.gdn_layer_indices):
+            self.gdn_cache_proxy.layers[l_idx]._nvm_step_recurrent_states = self.step_rec_slab[g_pos]
+
     def _capture_plan(self, M: int) -> _CapturedGraphPlan:
         """Captures `full_graph` or `piecewise_graph` for decode length `M`, preserving KV/GDN states!"""
         assert self.text_model is not None
+        if M > 1:
+            self._ensure_step_rec_slots(M)
         if self._graph_pool is None:
             self._graph_pool = torch.cuda.graph_pool_handle()
 

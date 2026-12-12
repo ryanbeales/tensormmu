@@ -287,7 +287,8 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-#define MAX_M 8
+#define MAX_M 16
+#define MAX_ACTIVE 256
 #define MAX_EXPERTS 1024
 #define TILE_K 1024
 
@@ -791,7 +792,7 @@ extern "C" __global__ void moe_pack_routes_wina_kernel(
             const float w = top_k_weights[idx];
 
             if (slot <= -2) {
-                if (num_l2 < 128) {
+                if (num_l2 < MAX_ACTIVE) {
                     wina_l2_slots[num_l2] = -2 - slot;
                     wina_l2_tok_ids[num_l2] = t;
                     wina_l2_pair_ids[num_l2] = idx;
@@ -862,7 +863,7 @@ extern "C" __global__ void moe_pack_routes_q3_l1_l2_kernel(
             if (slot == -1) continue;
             const float w = top_k_weights[idx];
             if (slot >= 0) {
-                if (num_l1 < 128) {
+                if (num_l1 < MAX_ACTIVE) {
                     wina_l1_slots[num_l1] = slot;
                     wina_l1_tok_ids[num_l1] = t;
                     wina_l1_pair_ids[num_l1] = idx;
@@ -870,7 +871,7 @@ extern "C" __global__ void moe_pack_routes_q3_l1_l2_kernel(
                     num_l1++;
                 }
             } else if (slot <= -2) {
-                if (num_l2 < 128) {
+                if (num_l2 < MAX_ACTIVE) {
                     wina_l2_slots[num_l2] = -2 - slot;
                     wina_l2_tok_ids[num_l2] = t;
                     wina_l2_pair_ids[num_l2] = idx;
@@ -1743,49 +1744,49 @@ extern "C" __global__ void moe_quantize_inter_int8_grp64_kernel(
     const int u = blockIdx.y;
     if (u >= __ldg(num_unique_ptr)) return;
     const int m_cnt = __ldg(&active_counts[u]);
-    const int m = threadIdx.x >> 5;
-    if (m >= m_cnt) return;
     const int g = blockIdx.x;
     if (g >= n_groups_i) return;
 
     const int lane = threadIdx.x & 31;
-    const size_t um = (size_t)u * MAX_M + (size_t)m;
     const int col0 = (g << 6) + (lane << 1);
-    const float* src = inter_f32 + um * (size_t)d_ffn;
-    const float v0 = (col0 < d_ffn) ? __ldg(&src[col0]) : 0.0f;
-    const float v1 = (col0 + 1 < d_ffn) ? __ldg(&src[col0 + 1]) : 0.0f;
+    for (int m = (threadIdx.x >> 5); m < m_cnt; m += (blockDim.x >> 5)) {
+        const size_t um = (size_t)u * MAX_M + (size_t)m;
+        const float* src = inter_f32 + um * (size_t)d_ffn;
+        const float v0 = (col0 < d_ffn) ? __ldg(&src[col0]) : 0.0f;
+        const float v1 = (col0 + 1 < d_ffn) ? __ldg(&src[col0 + 1]) : 0.0f;
 
-    float s = warp_sum(v0 + v1);
-    float amax = fmaxf(fabsf(v0), fabsf(v1));
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, offset));
-    }
+        float s = warp_sum(v0 + v1);
+        float amax = fmaxf(fabsf(v0), fabsf(v1));
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, offset));
+        }
 
-    const float sc = amax * (1.0f / 127.0f);
-    const float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
-    int q0 = __float2int_rn(v0 * inv_sc);
-    int q1 = __float2int_rn(v1 * inv_sc);
-    if (q0 < -127) q0 = -127; else if (q0 > 127) q0 = 127;
-    if (q1 < -127) q1 = -127; else if (q1 > 127) q1 = 127;
+        const float sc = amax * (1.0f / 127.0f);
+        const float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+        int q0 = __float2int_rn(v0 * inv_sc);
+        int q1 = __float2int_rn(v1 * inv_sc);
+        if (q0 < -127) q0 = -127; else if (q0 > 127) q0 = 127;
+        if (q1 < -127) q1 = -127; else if (q1 > 127) q1 = 127;
 
-    const unsigned int pair_u16 = ((unsigned int)(q0 & 0xFF)) | (((unsigned int)(q1 & 0xFF)) << 8);
-    const int base_l = lane & ~3;
-    const unsigned int p0 = __shfl_sync(0xffffffffU, pair_u16, base_l + 0);
-    const unsigned int p1 = __shfl_sync(0xffffffffU, pair_u16, base_l + 1);
-    const unsigned int p2 = __shfl_sync(0xffffffffU, pair_u16, base_l + 2);
-    const unsigned int p3 = __shfl_sync(0xffffffffU, pair_u16, base_l + 3);
+        const unsigned int pair_u16 = ((unsigned int)(q0 & 0xFF)) | (((unsigned int)(q1 & 0xFF)) << 8);
+        const int base_l = lane & ~3;
+        const unsigned int p0 = __shfl_sync(0xffffffffU, pair_u16, base_l + 0);
+        const unsigned int p1 = __shfl_sync(0xffffffffU, pair_u16, base_l + 1);
+        const unsigned int p2 = __shfl_sync(0xffffffffU, pair_u16, base_l + 2);
+        const unsigned int p3 = __shfl_sync(0xffffffffU, pair_u16, base_l + 3);
 
-    const size_t zg_idx = um * (size_t)n_groups_i + (size_t)g;
-    if ((lane & 3) == 0) {
-        uint2 eo;
-        eo.x = (p0 & 0xFFU) | ((p1 & 0xFFU) << 8) | ((p2 & 0xFFU) << 16) | ((p3 & 0xFFU) << 24);
-        eo.y = (p0 >> 8) | ((p1 >> 8) << 8) | ((p2 >> 8) << 16) | ((p3 >> 8) << 24);
-        z_q8_eo[(zg_idx << 3) + (size_t)(lane >> 2)] = eo;
-    }
-    if (lane == 0) {
-        z_scale[zg_idx] = sc;
-        z_sum[zg_idx] = s;
+        const size_t zg_idx = um * (size_t)n_groups_i + (size_t)g;
+        if ((lane & 3) == 0) {
+            uint2 eo;
+            eo.x = (p0 & 0xFFU) | ((p1 & 0xFFU) << 8) | ((p2 & 0xFFU) << 16) | ((p3 & 0xFFU) << 24);
+            eo.y = (p0 >> 8) | ((p1 >> 8) << 8) | ((p2 >> 8) << 16) | ((p3 >> 8) << 24);
+            z_q8_eo[(zg_idx << 3) + (size_t)(lane >> 2)] = eo;
+        }
+        if (lane == 0) {
+            z_scale[zg_idx] = sc;
+            z_sum[zg_idx] = s;
+        }
     }
 }
 
@@ -2978,16 +2979,17 @@ class SharedMoEWorkspace:
         #   [1280 .. 2304):        active_pair_ids (1024)
         #   [2304 .. 2305):        num_unique      (1)
         # Total = 2305 int32s (9,220 B) + active_weights 1024 float32s (4,096 B)
-        self._route_int_buf = torch.zeros((2308,), dtype=torch.int32, device=device)
+        n_tp = MAX_ACTIVE_UNIQUE * MAX_FUSED_DECODE_TOKENS
+        route_int_len = 2 * MAX_ACTIVE_UNIQUE + 2 * n_tp + 4
+        self._route_int_buf = torch.zeros((route_int_len,), dtype=torch.int32, device=device)
         self.active_slots = self._route_int_buf[0:MAX_ACTIVE_UNIQUE]
         self.active_counts = self._route_int_buf[MAX_ACTIVE_UNIQUE : 2 * MAX_ACTIVE_UNIQUE]
-        n_tp = MAX_ACTIVE_UNIQUE * MAX_FUSED_DECODE_TOKENS  # 1024
         self.active_tok_ids = self._route_int_buf[2 * MAX_ACTIVE_UNIQUE : 2 * MAX_ACTIVE_UNIQUE + n_tp]
         self.active_pair_ids = self._route_int_buf[2 * MAX_ACTIVE_UNIQUE + n_tp : 2 * MAX_ACTIVE_UNIQUE + 2 * n_tp]
         self.num_unique = self._route_int_buf[2 * MAX_ACTIVE_UNIQUE + 2 * n_tp : 2 * MAX_ACTIVE_UNIQUE + 2 * n_tp + 1]
         self.active_weights = torch.zeros((n_tp,), dtype=torch.float32, device=device)
 
-        self.pinned_route_int = torch.zeros((2308,), dtype=torch.int32, device="cpu")
+        self.pinned_route_int = torch.zeros((route_int_len,), dtype=torch.int32, device="cpu")
         self.pinned_route_w = torch.zeros((n_tp,), dtype=torch.float32, device="cpu")
         if torch.cuda.is_available() and device.type == "cuda":
             try:
