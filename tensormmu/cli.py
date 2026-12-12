@@ -144,6 +144,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         os.environ["TMMU_DFLASH_MODEL"] = str(args.dflash_model).strip()
     if args.dflash_block_size is not None:
         os.environ["TMMU_DFLASH_BLOCK_SIZE"] = str(int(args.dflash_block_size))
+    if args.dflash_adaptive is not None:
+        os.environ["TMMU_DFLASH_ADAPTIVE"] = "1" if args.dflash_adaptive else "0"
     model_spec = args.model or args.nvm_dir or os.environ.get("TMMU_MODEL", "").strip()
     if not model_spec:
         picked = pick_default_cartridge(args.checkpoints_dir)
@@ -362,6 +364,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=_env_int_opt("TMMU_DFLASH_BLOCK_SIZE"),
         help="Optional DFlash2 parallel block-diffusion width (`2..16`, i.e. `1..15` draft tokens; defaults to checkpoint block_size).",
+    )
+    p_srv.add_argument(
+        "--dflash-adaptive",
+        dest="dflash_adaptive",
+        action="store_true",
+        default=None,
+        help="Enable asymmetric saturation-EMA adaptive DFlash2 block sizing (`B in {6, 8, 10, 12}`, enabled by default).",
+    )
+    p_srv.add_argument(
+        "--no-dflash-adaptive",
+        dest="dflash_adaptive",
+        action="store_false",
+        help="Disable adaptive DFlash2 block sizing and pin a fixed block size.",
     )
     p_srv.add_argument(
         "--gdn-in-proj-dtype",

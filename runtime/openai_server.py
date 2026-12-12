@@ -624,6 +624,113 @@ def _split_thinking_and_answer(
     return None, clean_full, raw_with_spec
 
 
+def _env_dflash_adaptive_default() -> bool:
+    raw = os.environ.get("TMMU_DFLASH_ADAPTIVE", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return not bool(os.environ.get("TMMU_DFLASH_BLOCK_SIZE", "").strip())
+
+
+class _AdaptiveDFlashController:
+    """Asymmetric saturation-EMA controller selecting DFlash2 verify block width `B in {6, 8, 10, 12}`.
+
+    Exploits causal DFlash2 prefix-invariance: a single `B = 12` (`K = 11`) drafter CUDA Graph (`~0.62 ms`)
+    produces 11 draft tokens, and the controller slices `draft_toks[:k_verify]` (`k_verify in {5, 7, 9, 11}`)
+    so the 40-layer Sparse-MoE target verifier avoids wasted unique-expert fan-out during low-acceptance
+    `<think>` / stochastic phases (`B = 6..8`) while surging to `B = 10..12` (`240-250+ tok/s`) whenever
+    recent steps saturate the current draft window.
+    """
+
+    def __init__(self, max_block_size: int = 12) -> None:
+        self.max_b = max(6, min(MAX_FUSED_DECODE_TOKENS, int(max_block_size)))
+        base_ladder = [b for b in (6, 8, 10, 12, 14, 16) if b <= self.max_b]
+        if self.max_b not in base_ladder:
+            base_ladder.append(self.max_b)
+            base_ladder.sort()
+        self.ladder: Tuple[int, ...] = tuple(base_ladder)
+        self.b_cur: int = 8 if 8 in self.ladder else self.ladder[-1]
+        self.sat_ema: float = 0.30
+        self.emit_ema: float = 4.50
+        self.consec_full: int = 0
+        self.consec_low: int = 0
+        self.step_hist: Dict[int, int] = {}
+
+    @property
+    def current_k(self) -> int:
+        return self.b_cur - 1
+
+    def on_exit_thinking(self) -> None:
+        """Immediately restores `B = 8` when transitioning from `<think>` reasoning into structured answer/code."""
+        if self.b_cur < 8 and 8 in self.ladder:
+            self.b_cur = 8
+            self.emit_ema = max(self.emit_ema, 4.20)
+            self.consec_low = 0
+
+    def record_step(self, k_requested: int, k_verified: int, n_accepted: int, rem_clipped: bool = False) -> None:
+        if k_requested <= 0:
+            return
+        b_used = k_verified + 1
+        self.step_hist[b_used] = self.step_hist.get(b_used, 0) + 1
+        if rem_clipped and n_accepted >= k_requested:
+            return
+
+        is_full = n_accepted >= k_requested
+        is_near_full = n_accepted >= max(1, k_requested - 1)
+        self.sat_ema = 0.70 * self.sat_ema + (0.30 if is_full else 0.0)
+        self.emit_ema = 0.70 * self.emit_ema + 0.30 * float(n_accepted + 1)
+        self.consec_full = (self.consec_full + 1) if is_full else 0
+        self.consec_low = (self.consec_low + 1) if (n_accepted <= 1) else 0
+
+        idx = self.ladder.index(self.b_cur) if self.b_cur in self.ladder else 0
+        b = self.b_cur
+
+        if b <= 6:
+            if idx + 1 < len(self.ladder) and (
+                self.consec_full >= 1 or (self.sat_ema >= 0.24 and self.emit_ema >= 3.35)
+            ):
+                self.b_cur = self.ladder[idx + 1]
+                self.consec_full = 0
+                self.consec_low = 0
+        elif b == 8:
+            if idx + 1 < len(self.ladder) and (
+                self.consec_full >= 2 or (self.sat_ema >= 0.42 and is_near_full)
+            ):
+                self.b_cur = self.ladder[idx + 1]
+                self.consec_full = 0
+                self.sat_ema = 0.35
+            elif idx > 0 and (
+                (self.consec_low >= 2 and self.emit_ema < 3.15)
+                or (self.emit_ema < 2.85 and self.sat_ema < 0.12)
+            ):
+                self.b_cur = self.ladder[idx - 1]
+                self.consec_low = 0
+        elif b == 10:
+            if idx + 1 < len(self.ladder) and (
+                self.consec_full >= 2 or (self.sat_ema >= 0.50 and is_near_full)
+            ):
+                self.b_cur = self.ladder[idx + 1]
+                self.consec_full = 0
+                self.sat_ema = 0.40
+            elif idx > 0 and (n_accepted <= 4 or self.emit_ema < 5.40):
+                self.b_cur = self.ladder[idx - 1]
+                self.consec_full = 0
+        else:
+            if n_accepted <= 3 and 8 in self.ladder:
+                self.b_cur = 8
+                self.consec_full = 0
+            elif idx > 0 and (n_accepted <= (b - 6) or self.emit_ema < float(b) - 5.20):
+                self.b_cur = self.ladder[idx - 1]
+                self.consec_full = 0
+            elif idx + 1 < len(self.ladder) and (
+                self.consec_full >= 3 or (self.sat_ema >= 0.58 and is_near_full)
+            ):
+                self.b_cur = self.ladder[idx + 1]
+                self.consec_full = 0
+                self.sat_ema = 0.45
+
+
 class TensorMMUEngine:
     """Thread-safe GPU Virtual Memory engine exposing `.tmmu`/`.nvm` cartridges to OpenAI & Anthropic agents."""
 
@@ -665,6 +772,7 @@ class TensorMMUEngine:
         self.native_mtp: Optional[NativeMTPModule] = None
         self.dflash_drafter: Optional[DFlash2DraftModule] = None
         self.dflash_model_spec: Optional[str] = dflash_model or (os.environ.get("TMMU_DFLASH_MODEL", "").strip() or None)
+        self.dflash_adaptive: bool = _env_dflash_adaptive_default()
         self.lookahead_bank: Optional[LookaheadRouterBank] = None
         self.pld_drafter = PromptLookupDrafter()
         self.fit_assessment: Optional[FitAssessment] = None
@@ -1067,11 +1175,26 @@ class TensorMMUEngine:
             self.page_storage = eff_storage
             self.draft_mode = eff_draft
 
-            warm_m_list = (
-                [1, self.dflash_drafter.block_size]
-                if (self.dflash_drafter is not None and self.draft_mode in ("dflash", "dflash_only", "two_tier"))
-                else ([1, 2, 3, 4] if self.draft_mode != "none" else [1])
+            dflash_is_causal = bool(
+                self.dflash_drafter is not None
+                and all(getattr(lyr, "is_causal", True) for lyr in self.dflash_drafter.layers)
             )
+            if (
+                self.dflash_drafter is not None
+                and self.draft_mode in ("dflash", "dflash_only", "two_tier")
+                and self.dflash_adaptive
+                and dflash_is_causal
+            ):
+                if not os.environ.get("TMMU_DFLASH_BLOCK_SIZE", "").strip() and self.dflash_drafter.block_size < 12:
+                    self.dflash_drafter.set_block_size(12)
+                ladder_m = [b for b in (6, 8, 10, 12, 14, 16) if b <= self.dflash_drafter.block_size]
+                if self.dflash_drafter.block_size not in ladder_m:
+                    ladder_m.append(self.dflash_drafter.block_size)
+                warm_m_list = [1, *sorted(ladder_m)]
+            elif self.dflash_drafter is not None and self.draft_mode in ("dflash", "dflash_only", "two_tier"):
+                warm_m_list = [1, self.dflash_drafter.block_size]
+            else:
+                warm_m_list = [1, 2, 3, 4] if self.draft_mode != "none" else [1]
             self.set_bootstrap_state("loading", f"Capturing initial M={warm_m_list} CUDA Graphs for `{model_id}`...")
             with torch.no_grad():
                 w_ids = torch.tensor([[1, 2]], dtype=torch.long, device=self.device)
@@ -1087,6 +1210,10 @@ class TensorMMUEngine:
                 if self.dflash_drafter is not None and torch.cuda.is_available() and str(self.device).startswith("cuda"):
                     self.dflash_drafter.ensure_kv_capacity(4096)
                     self.dflash_drafter._capture_draft_graph()
+                    if dflash_is_causal and self.dflash_drafter.dtype == torch.bfloat16:
+                        for t_c in range(1, self.dflash_drafter.block_size + 1):
+                            if t_c not in self.dflash_drafter._commit_plans:
+                                self.dflash_drafter._capture_commit_graph(t_c)
                 del w_out
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
@@ -1107,6 +1234,7 @@ class TensorMMUEngine:
         draft_mode: Optional[str] = None,
         confidence_gated_moe: Optional[bool] = None,
         dflash_block_size: Optional[int] = None,
+        dflash_adaptive: Optional[bool] = None,
         mtp_warm_k: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Dynamically resizes GPU TLB slots or switches strategies in `< 50 ms` without reloading weights."""
@@ -1153,11 +1281,25 @@ class TensorMMUEngine:
         if confidence_gated_moe is not None:
             self.confidence_gated_moe = bool(confidence_gated_moe)
 
+        if dflash_adaptive is not None:
+            self.dflash_adaptive = bool(dflash_adaptive)
+            os.environ["TMMU_DFLASH_ADAPTIVE"] = "1" if self.dflash_adaptive else "0"
+            if (
+                self.dflash_adaptive
+                and dflash_block_size is None
+                and self.dflash_drafter is not None
+                and self.dflash_drafter.block_size < 12
+            ):
+                self.dflash_drafter.set_block_size(12)
+
         if dflash_block_size is not None:
             new_bs = max(2, min(MAX_FUSED_DECODE_TOKENS, int(dflash_block_size)))
             os.environ["TMMU_DFLASH_BLOCK_SIZE"] = str(new_bs)
             if self.dflash_drafter is not None:
                 self.dflash_drafter.set_block_size(new_bs)
+            if dflash_adaptive is None:
+                self.dflash_adaptive = False
+                os.environ["TMMU_DFLASH_ADAPTIVE"] = "0"
 
         if mtp_warm_k is not None:
             new_k = max(1, min(MAX_FUSED_DECODE_TOKENS - 1, int(mtp_warm_k)))
@@ -1234,6 +1376,7 @@ class TensorMMUEngine:
             "has_dflash2": self.dflash_drafter is not None,
             "dflash_model": self.dflash_drafter.source_id if self.dflash_drafter is not None else None,
             "dflash_block_size": self.dflash_drafter.block_size if self.dflash_drafter is not None else None,
+            "dflash_adaptive": self.dflash_adaptive,
             "max_fused_decode_tokens": MAX_FUSED_DECODE_TOKENS,
             "mtp_warm_k": max(1, min(MAX_FUSED_DECODE_TOKENS - 1, int(os.environ.get("TMMU_MTP_WARM_K", "2").strip() or "2"))),
             "has_lookahead_bank": self.lookahead_bank is not None,
@@ -1832,6 +1975,18 @@ class TensorMMUEngine:
             eagle_accepted = 0
             dflash_proposed = 0
             dflash_accepted = 0
+            use_dflash_adaptive = bool(
+                self.dflash_adaptive
+                and dflash_active
+                and self.dflash_drafter is not None
+                and self.dflash_drafter.block_size >= 8
+                and all(getattr(lyr, "is_causal", True) for lyr in self.dflash_drafter.layers)
+            )
+            dflash_ctrl = (
+                _AdaptiveDFlashController(max_block_size=self.dflash_drafter.block_size)
+                if (use_dflash_adaptive and self.dflash_drafter is not None)
+                else None
+            )
             prev_demand_misses = 0
             l3_misses_per_tok_ema = 32.0
             try:
@@ -1866,6 +2021,8 @@ class TensorMMUEngine:
                     still_thinking = True
                 elif still_thinking and (first_tok == thought_end_id or first_tok in tool_open_ids):
                     still_thinking = False
+                    if dflash_ctrl is not None:
+                        dflash_ctrl.on_exit_thinking()
                 if grammar_tracker is not None and not still_thinking and first_tok != thought_end_id:
                     grammar_tracker.accept_token(first_tok)
                 gen_ids.append(first_tok)
@@ -1912,6 +2069,8 @@ class TensorMMUEngine:
                 # Enforce separate `thinking_token_budget` (`doug.sh`) so reasoning never starves file writes!
                 if still_thinking and len(gen_ids) >= eff_think_budget and force_close_ids:
                     still_thinking = False
+                    if dflash_ctrl is not None:
+                        dflash_ctrl.on_exit_thinking()
                     if len(gen_ids) + len(force_close_ids) < max_new_tokens:
                         feed_seq = [last_tok, *force_close_ids[:-1]]
                         advanced_ok = True
@@ -1976,6 +2135,8 @@ class TensorMMUEngine:
                 )
                 draft_toks: List[int] = []
                 draft_source = "none"
+                dflash_k_req = 0
+                dflash_rem_clipped = False
                 if k_budget > 0:
                     if eff_draft_mode == "pld_only":
                         k_lim = min(gen_helper.pld_long_draft_tokens, k_budget)
@@ -2005,9 +2166,14 @@ class TensorMMUEngine:
                                 draft_source = "eagle"
                     elif eff_draft_mode in ("dflash", "dflash_only"):
                         if dflash_active and self.dflash_drafter is not None:
+                            if dflash_ctrl is not None:
+                                dflash_k_req = min(k_budget, dflash_ctrl.current_k)
+                                dflash_rem_clipped = k_budget < dflash_ctrl.current_k
+                            else:
+                                dflash_k_req = min(k_budget, self.dflash_drafter.max_draft_tokens)
                             draft_toks = self.dflash_drafter.draft_block(
                                 anchor_tok_id=last_tok,
-                                max_draft_tokens=k_budget,
+                                max_draft_tokens=dflash_k_req,
                                 step0_bitmask_gpu=step0_bm_gpu,
                             )
                             if draft_toks:
@@ -2038,7 +2204,11 @@ class TensorMMUEngine:
                                 draft_source = "mtp"
                     elif eff_draft_mode == "two_tier":
                         if dflash_active and self.dflash_drafter is not None:
-                            k_df = min(self.dflash_drafter.max_draft_tokens, k_budget)
+                            if dflash_ctrl is not None:
+                                k_df = min(k_budget, dflash_ctrl.current_k)
+                                dflash_rem_clipped = k_budget < dflash_ctrl.current_k
+                            else:
+                                k_df = min(self.dflash_drafter.max_draft_tokens, k_budget)
                             cand_pld, matched_n = self.pld_drafter.draft(
                                 seq_ids, k_df, eos_ids=eos_ids, min_order_override=5
                             )
@@ -2046,6 +2216,7 @@ class TensorMMUEngine:
                                 draft_toks = cand_pld
                                 draft_source = "pld"
                             else:
+                                dflash_k_req = k_df
                                 draft_toks = self.dflash_drafter.draft_block(
                                     anchor_tok_id=last_tok,
                                     max_draft_tokens=k_df,
@@ -2248,6 +2419,13 @@ class TensorMMUEngine:
                     eagle_accepted += n_acc
                 elif draft_source == "dflash":
                     dflash_accepted += n_acc
+                    if dflash_ctrl is not None and dflash_k_req > 0:
+                        dflash_ctrl.record_step(
+                            k_requested=dflash_k_req,
+                            k_verified=K,
+                            n_accepted=n_acc,
+                            rem_clipped=dflash_rem_clipped,
+                        )
 
                 eff_kv_add = max(1, valid_kv_added)
                 if use_graph_step:
@@ -2299,6 +2477,8 @@ class TensorMMUEngine:
                         or any(t in tool_open_ids for t in emitted_visible)
                     ):
                         still_thinking = False
+                        if dflash_ctrl is not None:
+                            dflash_ctrl.on_exit_thinking()
                     gen_ids.extend(emitted_visible)
                     seq_ids.extend(emitted_visible)
                     last_tok = emitted_visible[-1]
@@ -2399,7 +2579,11 @@ class TensorMMUEngine:
         self.requests_served += 1
         self.total_emitted_tokens += len(gen_ids)
         self.last_request_telemetry = self._format_telemetry(
-            stats, ttft_ms=ttft_ms, prefix_reused_tokens=prefix_reused_tokens
+            stats,
+            ttft_ms=ttft_ms,
+            prefix_reused_tokens=prefix_reused_tokens,
+            dflash_adaptive=use_dflash_adaptive,
+            dflash_block_hist=(dict(sorted(dflash_ctrl.step_hist.items())) if dflash_ctrl is not None else None),
         )
         if dev.type == "cuda":
             torch.cuda.empty_cache()
@@ -2410,6 +2594,8 @@ class TensorMMUEngine:
         stats: SpeculativeDecodeStats,
         ttft_ms: Optional[float] = None,
         prefix_reused_tokens: int = 0,
+        dflash_adaptive: Optional[bool] = None,
+        dflash_block_hist: Optional[Dict[int, int]] = None,
     ) -> Dict[str, Any]:
         alloc_mb = float(torch.cuda.memory_allocated() / (1024 ** 2)) if torch.cuda.is_available() else 0.0
         out_tel: Dict[str, Any] = {
@@ -2429,10 +2615,18 @@ class TensorMMUEngine:
             "draft_mode": self.draft_mode,
             "gdn_in_proj_dtype": get_gdn_in_proj_dtype(),
             "has_dflash2": self.dflash_drafter is not None,
+            "dflash_adaptive": self.dflash_adaptive if dflash_adaptive is None else bool(dflash_adaptive),
             "dflash_proposed": int(stats.dflash_proposed),
             "dflash_accepted": int(stats.dflash_accepted),
             "prefix_reused_tokens": int(prefix_reused_tokens),
         }
+        if dflash_block_hist:
+            out_tel["dflash_block_hist"] = {str(k): int(v) for k, v in dflash_block_hist.items()}
+            tot_s = sum(dflash_block_hist.values())
+            if tot_s > 0:
+                out_tel["dflash_avg_block_size"] = round(
+                    sum(float(k) * float(v) for k, v in dflash_block_hist.items()) / float(tot_s), 2
+                )
         if ttft_ms is not None:
             out_tel["ttft_ms"] = round(ttft_ms, 1)
         return out_tel
@@ -2963,6 +3157,7 @@ def create_openai_web_app(
                         draft_mode=body.get("draft_mode"),
                         confidence_gated_moe=body.get("confidence_gated_moe"),
                         dflash_block_size=int(body["dflash_block_size"]) if body.get("dflash_block_size") is not None else None,
+                        dflash_adaptive=bool(body["dflash_adaptive"]) if body.get("dflash_adaptive") is not None else None,
                         mtp_warm_k=int(body["mtp_warm_k"]) if body.get("mtp_warm_k") is not None else None,
                     ),
                 )

@@ -3884,7 +3884,8 @@ class CUDAGraphDecodeRunner:
         ):
             return
         n_gdn, old_slots, b_sz, h_v, k_d, v_d = self.step_rec_slab.shape
-        new_slots = max(int(M), min(MAX_FUSED_DECODE_TOKENS, int(old_slots) * 2))
+        tier_cap = 12 if int(M) <= 12 else MAX_FUSED_DECODE_TOKENS
+        new_slots = max(int(M), min(MAX_FUSED_DECODE_TOKENS, tier_cap))
         for m_key in [k for k in list(self._plans_by_m.keys()) if k > 1]:
             del self._plans_by_m[m_key]
         self.step_rec_slab = None
@@ -4229,9 +4230,12 @@ class CUDAGraphDecodeRunner:
         if self._captured_sig != sig:
             self.invalidate_graphs()
             self._captured_sig = sig
-        for m_val in m_values:
-            m_int = int(m_val)
-            if self.can_run_step(m_int) and m_int not in self._plans_by_m:
+        valid_ms = [int(m_val) for m_val in m_values if self.can_run_step(int(m_val))]
+        max_m = max(valid_ms, default=1)
+        if max_m > 1:
+            self._ensure_step_rec_slots(max_m)
+        for m_int in valid_ms:
+            if m_int not in self._plans_by_m:
                 self._capture_plan(m_int)
 
     @torch.no_grad()
