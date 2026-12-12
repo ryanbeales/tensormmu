@@ -668,7 +668,14 @@ class _AdaptiveDFlashController:
             self.emit_ema = max(self.emit_ema, 4.20)
             self.consec_low = 0
 
-    def record_step(self, k_requested: int, k_verified: int, n_accepted: int, rem_clipped: bool = False) -> None:
+    def record_step(
+        self,
+        k_requested: int,
+        k_verified: int,
+        n_accepted: int,
+        rem_clipped: bool = False,
+        allow_b6: bool = True,
+    ) -> None:
         if k_requested <= 0:
             return
         b_used = k_verified + 1
@@ -688,27 +695,35 @@ class _AdaptiveDFlashController:
 
         if b <= 6:
             if idx + 1 < len(self.ladder) and (
-                self.consec_full >= 1 or (self.sat_ema >= 0.24 and self.emit_ema >= 3.35)
+                not allow_b6 or self.consec_full >= 1 or (self.sat_ema >= 0.24 and self.emit_ema >= 3.35)
             ):
                 self.b_cur = self.ladder[idx + 1]
                 self.consec_full = 0
                 self.consec_low = 0
         elif b == 8:
             if idx + 1 < len(self.ladder) and (
-                self.consec_full >= 2 or (self.sat_ema >= 0.42 and is_near_full)
+                self.consec_full >= 2
+                or (self.sat_ema >= 0.42 and is_near_full)
+                or (self.emit_ema >= 6.10 and is_near_full)
             ):
                 self.b_cur = self.ladder[idx + 1]
                 self.consec_full = 0
                 self.sat_ema = 0.35
-            elif idx > 0 and (
-                (self.consec_low >= 2 and self.emit_ema < 3.15)
-                or (self.emit_ema < 2.85 and self.sat_ema < 0.12)
+            elif (
+                allow_b6
+                and idx > 0
+                and (
+                    (self.consec_low >= 2 and self.emit_ema < 3.15)
+                    or (self.emit_ema < 2.85 and self.sat_ema < 0.12)
+                )
             ):
                 self.b_cur = self.ladder[idx - 1]
                 self.consec_low = 0
         elif b == 10:
             if idx + 1 < len(self.ladder) and (
-                self.consec_full >= 2 or (self.sat_ema >= 0.50 and is_near_full)
+                self.consec_full >= 2
+                or (self.sat_ema >= 0.48 and is_near_full)
+                or (self.emit_ema >= 7.20 and is_near_full)
             ):
                 self.b_cur = self.ladder[idx + 1]
                 self.consec_full = 0
@@ -720,7 +735,7 @@ class _AdaptiveDFlashController:
             if n_accepted <= 3 and 8 in self.ladder:
                 self.b_cur = 8
                 self.consec_full = 0
-            elif idx > 0 and (n_accepted <= (b - 6) or self.emit_ema < float(b) - 5.20):
+            elif idx > 0 and (n_accepted <= (b - 7) or self.emit_ema < float(b) - 5.50):
                 self.b_cur = self.ladder[idx - 1]
                 self.consec_full = 0
             elif idx + 1 < len(self.ladder) and (
@@ -2425,6 +2440,7 @@ class TensorMMUEngine:
                             k_verified=K,
                             n_accepted=n_acc,
                             rem_clipped=dflash_rem_clipped,
+                            allow_b6=bool(still_thinking or temperature <= 1e-5),
                         )
 
                 eff_kv_add = max(1, valid_kv_added)
