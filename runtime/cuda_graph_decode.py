@@ -3660,12 +3660,12 @@ class CUDAGraphDecodeRunner:
                     if n_complete > 0 and l_idx in self.qsa_block_keys:
                         comp_dict["indexer"] = self.qsa_block_keys[l_idx][:n_complete].unsqueeze(0).to(cpu_dev, copy=True)
                     else:
-                        comp_dict["indexer"] = torch.empty((1, 0, self.qsa_head_dim), dtype=torch.bfloat16, device=cpu_dev)
+                        comp_dict.pop("indexer", None)
                 if isinstance(tail_dict, dict):
+                    tail_cpu = torch.zeros((1, c_rat, state_dim), dtype=torch.bfloat16, device=cpu_dev)
                     if tail_len > 0 and self.qsa_tail_slab is not None:
-                        tail_dict["indexer"] = self.qsa_tail_slab[q_pos, :tail_len].unsqueeze(0).to(cpu_dev, copy=True)
-                    else:
-                        tail_dict["indexer"] = torch.empty((1, 0, state_dim), dtype=torch.bfloat16, device=cpu_dev)
+                        tail_cpu[0, :tail_len].copy_(self.qsa_tail_slab[q_pos, :tail_len].to(cpu_dev))
+                    tail_dict["indexer"] = tail_cpu
 
         if hasattr(out_pkv, "_seen_tokens"):
             out_pkv._seen_tokens = L

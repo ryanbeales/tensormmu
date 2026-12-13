@@ -205,6 +205,16 @@ def _select_batch_rows_in_cache(batched_pkv: Any, keep_idx_gpu: torch.Tensor, ke
             lyr.batch_size = new_b
 
 
+def _find_mmap_ple_embeddings(model: Any) -> List[Tuple[Any, Any]]:
+    """Finds `(ple_ngram_parent, MmapNGramEmbedding)` pairs for pre-graph CPU N-gram precomputation."""
+    pairs: List[Tuple[Any, Any]] = []
+    for mod in model.modules():
+        ng = getattr(mod, "ngram_embedding", None)
+        if ng is not None and ng.__class__.__name__ == "MmapNGramEmbedding":
+            pairs.append((mod, ng))
+    return pairs
+
+
 def _can_capture_batched_cuda_graph(engine: Any) -> bool:
     """Returns True when `engine.model` can capture a zero-sync full-model `[B, 1]` CUDA Graph."""
     if os.environ.get("TMMU_DISABLE_BATCH_CUDA_GRAPH", "").strip() == "1":
@@ -215,13 +225,97 @@ def _can_capture_batched_cuda_graph(engine: Any) -> bool:
         tlb = getattr(mlp, "tlb_cache", None)
         if tlb is not None and not getattr(tlb, "all_experts_mapped", False):
             return False
+    ple_mmap_set = {id(ng) for _, ng in _find_mmap_ple_embeddings(engine.model)}
     for mod in engine.model.modules():
         cls_n = mod.__class__.__name__
-        if cls_n == "MmapNGramEmbedding":
+        if cls_n == "MmapNGramEmbedding" and id(mod) not in ple_mmap_set:
             return False
         if cls_n == "CpuOffloadEmbedding" and int(getattr(mod, "_zc_dev_ptr", 0)) == 0:
             return False
     return True
+
+
+def _prepare_ple_override_specs(
+    model: Any,
+    batch_size: int,
+    dev: torch.device,
+) -> List[Dict[str, Any]]:
+    """Allocates `[B, 1, H_ng, D_ng]` static GPU override buffers for any `MmapNGramEmbedding` PLE layers."""
+    specs: List[Dict[str, Any]] = []
+    for ple_mod, mmap_mod in _find_mmap_ple_embeddings(model):
+        ov_gpu = torch.empty(
+            (batch_size, 1, int(ple_mod.ngram_heads), int(mmap_mod.embedding_dim)),
+            dtype=mmap_mod.dtype,
+            device=dev,
+        )
+        specs.append(
+            {
+                "ple_mod": ple_mod,
+                "mmap_mod": mmap_mod,
+                "ngram_size": int(ple_mod.ngram_size),
+                "heads_per_ngram": int(ple_mod.heads_per_ngram),
+                "ngram_heads": int(ple_mod.ngram_heads),
+                "eos_id": int(ple_mod.eos_token_id),
+                "lm_cpu": ple_mod.layer_multipliers.detach().to(device="cpu", dtype=torch.long),
+                "vs_cpu": ple_mod.ngram_heads_vocab_sizes.detach().to(device="cpu", dtype=torch.long),
+                "off_cpu": ple_mod.ngram_heads_offsets.detach().to(device="cpu", dtype=torch.long),
+                "ov_gpu": ov_gpu,
+            }
+        )
+    return specs
+
+
+def _update_ple_overrides_for_step(
+    ple_specs: List[Dict[str, Any]],
+    grp_slots: Sequence["_ActiveSlotState"],
+) -> None:
+    """Computes exact hashed N-gram rows on CPU (`~0.02 ms` for `B=4`) and stages into `ov_gpu` before replay."""
+    if not ple_specs:
+        return
+    B_now = len(grp_slots)
+    for sp in ple_specs:
+        ple_mod = sp["ple_mod"]
+        mmap_mod = sp["mmap_mod"]
+        ng_sz = sp["ngram_size"]
+        h_per = sp["heads_per_ngram"]
+        ng_heads = sp["ngram_heads"]
+        eos_id = sp["eos_id"]
+        lm_cpu = sp["lm_cpu"]
+        vs_cpu = sp["vs_cpu"]
+        off_cpu = sp["off_cpu"]
+        ov_gpu = sp["ov_gpu"]
+
+        rows_hist: List[List[int]] = []
+        for s_obj in grp_slots:
+            tail = s_obj.seq_ids[-ng_sz:]
+            if len(tail) < ng_sz:
+                tail = [eos_id] * (ng_sz - len(tail)) + tail
+            rows_hist.append(tail)
+        hist_cpu = torch.tensor(rows_hist, dtype=torch.long, device="cpu")
+        shifted = [ple_mod._shift_right_ignore_eos(hist_cpu, sh_i) for sh_i in range(ng_sz)]
+
+        blocks: List[torch.Tensor] = []
+        for ngram in range(2, ng_sz + 1):
+            s_idx = (ngram - 2) * h_per
+            e_idx = s_idx + h_per
+            mixed = shifted[0] * lm_cpu[0]
+            for pos in range(1, ngram):
+                mixed = torch.bitwise_xor(mixed, shifted[pos] * lm_cpu[pos])
+            h_vs = vs_cpu[s_idx:e_idx].view(1, 1, -1)
+            h_off = off_cpu[s_idx:e_idx].view(1, 1, -1)
+            blocks.append(torch.remainder(mixed.unsqueeze(-1), h_vs) + h_off)
+
+        ngram_ids = torch.cat(blocks, dim=-1)[:, -1:]  # [B_now, 1, ng_heads]
+        emb_cpu = mmap_mod._mmap_table[ngram_ids.reshape(-1)].view(
+            B_now, 1, ng_heads, int(mmap_mod.embedding_dim)
+        )
+        ov_gpu.copy_(emb_cpu, non_blocking=True)
+        mmap_mod._graph_override_gpu = ov_gpu
+
+
+def _clear_ple_overrides(ple_specs: List[Dict[str, Any]]) -> None:
+    for sp in ple_specs:
+        sp["mmap_mod"]._graph_override_gpu = None
 
 
 def _try_build_static_batched_cache(
@@ -293,9 +387,18 @@ def _try_build_static_batched_cache(
                 for st_i, rs_t in src_rs.items():
                     if rs_t is not None:
                         dst_l.recurrent_states[st_i] = rs_t.clone().contiguous()
-            src_hps = getattr(src_l, "has_previous_state", None)
-            if isinstance(src_hps, dict) and hasattr(dst_l, "has_previous_state"):
-                dst_l.has_previous_state = dict(src_hps)
+            for dict_attr in ("has_previous_state", "is_conv_states_initialized", "is_recurrent_states_initialized", "conv_kernel_size"):
+                src_d = getattr(src_l, dict_attr, None)
+                if isinstance(src_d, dict) and hasattr(dst_l, dict_attr):
+                    dst_d = getattr(dst_l, dict_attr)
+                    if isinstance(dst_d, dict):
+                        dst_d.update(src_d)
+                    else:
+                        setattr(dst_l, dict_attr, dict(src_d))
+            if isinstance(getattr(src_l, "cumulative_length_linear", None), torch.Tensor) and hasattr(dst_l, "cumulative_length_linear"):
+                dst_l.cumulative_length_linear = src_l.cumulative_length_linear.to(device=dev).clone()
+            elif isinstance(getattr(dst_l, "cumulative_length_linear", None), torch.Tensor):
+                dst_l.cumulative_length_linear = dst_l.cumulative_length_linear.to(device=dev)
             if hasattr(dst_l, "record_past"):
                 dst_l.record_past = False
 
@@ -328,6 +431,8 @@ def _snapshot_static_cache_at_pos(st_pkv: Any, write_pos: int) -> List[Dict[str,
             d_obj = getattr(lyr, d_attr, None)
             if isinstance(d_obj, dict) and d_obj:
                 d[d_attr] = {k: v.clone() for k, v in d_obj.items() if isinstance(v, torch.Tensor)}
+        if isinstance(getattr(lyr, "cumulative_length_linear", None), torch.Tensor):
+            d["cum_len_lin"] = lyr.cumulative_length_linear.clone()
         if isinstance(getattr(lyr, "has_previous_state", None), dict):
             d["hps"] = dict(lyr.has_previous_state)
         snaps.append(d)
@@ -339,6 +444,8 @@ def _restore_static_cache_at_pos(st_pkv: Any, snaps: List[Dict[str, Any]]) -> No
     for lyr, d in zip(st_pkv.layers, snaps):
         if "cum_len" in d:
             lyr.cumulative_length.copy_(d["cum_len"])
+        if "cum_len_lin" in d:
+            lyr.cumulative_length_linear.copy_(d["cum_len_lin"])
         if "kv_span" in d:
             s_p, e_p, ks, vs = d["kv_span"]
             lyr.keys[:, :, s_p:e_p, :].copy_(ks)
@@ -709,6 +816,7 @@ def run_batched_generation_sync(
         static_toks: Optional[torch.Tensor] = None
         static_pos: Optional[torch.Tensor] = None
         static_logits: Optional[torch.Tensor] = None
+        ple_specs: List[Dict[str, Any]] = []
 
         try:
             while grp_slots:
@@ -719,6 +827,8 @@ def run_batched_generation_sync(
                 rem_now = max(max(1, int(s.ticket.max_new_tokens)) - len(s.gen_ids) for s in grp_slots)
                 if use_static_graph and captured_graph is None and B_now >= 1 and rem_now >= 4:
                     try:
+                        ple_specs = _prepare_ple_override_specs(engine.model, B_now, dev)
+                        _update_ple_overrides_for_step(ple_specs, grp_slots)
                         static_toks = torch.tensor([[s.last_tok] for s in grp_slots], dtype=torch.long, device=dev)
                         static_pos = torch.tensor([[len(s.seq_ids) - 1] for s in grp_slots], dtype=torch.long, device=dev)
                         static_logits = torch.empty((B_now, model_vocab_sz), dtype=torch.bfloat16, device=dev)
@@ -757,10 +867,13 @@ def run_batched_generation_sync(
                         captured_graph = g_b
                         captured_b = B_now
                     except Exception:
+                        _clear_ple_overrides(ple_specs)
+                        ple_specs = []
                         captured_graph = None
                         use_static_graph = False
 
                 if captured_graph is not None and captured_b == B_now and static_toks is not None and static_pos is not None and static_logits is not None:
+                    _update_ple_overrides_for_step(ple_specs, grp_slots)
                     tok_cpu = torch.tensor([[s.last_tok] for s in grp_slots], dtype=torch.long)
                     pos_cpu = torch.tensor([[len(s.seq_ids) - 1] for s in grp_slots], dtype=torch.long)
                     static_toks.copy_(tok_cpu, non_blocking=True)
@@ -768,6 +881,7 @@ def run_batched_generation_sync(
                     captured_graph.replay()
                     logits_b = static_logits
                 else:
+                    _clear_ple_overrides(ple_specs)
                     step_toks = torch.tensor([[s.last_tok] for s in grp_slots], dtype=torch.long, device=dev)
                     step_pos_ids = torch.tensor([[len(s.seq_ids) - 1] for s in grp_slots], dtype=torch.long, device=dev)
                     cur_mask = attn_mask_buf if use_static_graph else attn_mask_buf[:, :cur_cache_width]
@@ -887,6 +1001,8 @@ def run_batched_generation_sync(
                         results[s_obj.slot_id] = (st_b, s_obj.finish_reason)
 
                     if keep_local_indices:
+                        _clear_ple_overrides(ple_specs)
+                        ple_specs = []
                         captured_graph = None
                         captured_b = 0
                         static_toks = None
@@ -898,6 +1014,8 @@ def run_batched_generation_sync(
                         attn_mask_buf = attn_mask_buf.index_select(0, keep_gpu).contiguous()
                     grp_slots = [grp_slots[i] for i in keep_local_indices]
         finally:
+            _clear_ple_overrides(ple_specs)
+            ple_specs = []
             captured_graph = None
             static_toks = None
             static_pos = None

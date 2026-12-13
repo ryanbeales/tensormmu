@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -156,9 +156,13 @@ class MmapNGramEmbedding(nn.Module):
         self._mmap_table = torch.from_numpy(self._np_mmap).view(dtype)
         # Dummy 0-element CPU tensor so `self.ngram_embedding.weight.device` resolves to `cpu` in HF forward.
         self._dummy_weight = torch.empty((0,), dtype=dtype, device="cpu")
+        # Optional precomputed static GPU `[B, 1, H_ng, D_ng]` buffer for zero-sync CUDA-Graphed decode!
+        self._graph_override_gpu: Optional[torch.Tensor] = None
 
     @property
     def weight(self) -> torch.Tensor:
+        if self._graph_override_gpu is not None:
+            return self._graph_override_gpu
         return self._dummy_weight
 
     @property
@@ -166,6 +170,8 @@ class MmapNGramEmbedding(nn.Module):
         return (self.num_embeddings * self.embedding_dim * self._dummy_weight.element_size()) / float(1024 ** 3)
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        if self._graph_override_gpu is not None:
+            return self._graph_override_gpu
         orig_shape = indices.shape
         flat_idx = indices.reshape(-1)
         if flat_idx.device.type != "cpu":
