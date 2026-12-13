@@ -318,51 +318,106 @@ extern "C" __global__ void moe_pack_routes_kernel(
     int num_experts,
     int d_model
 ) {
-    __shared__ short s_u_idx[MAX_EXPERTS];
-    __shared__ short s_cnt[MAX_EXPERTS];
+    __shared__ unsigned char s_exp_hit[MAX_EXPERTS];
+    __shared__ int s_pair_e[MAX_ACTIVE];
+    __shared__ int s_pair_slot[MAX_ACTIVE];
+    __shared__ float s_pair_w[MAX_ACTIVE];
+    __shared__ unsigned char s_need_zero[MAX_ACTIVE];
+    __shared__ int s_num_u;
+    __shared__ int s_written_l1;
 
     const int tid = threadIdx.x;
-    const int total_partial = T * K * d_model;
-    for (int i = tid; i < total_partial; i += blockDim.x) {
-        partial_f32[i] = 0.0f;
-    }
-
+    const int total_pairs = T * K;
     const int n_exp = (num_experts <= MAX_EXPERTS) ? num_experts : MAX_EXPERTS;
+    const int lim = (total_pairs <= MAX_ACTIVE) ? total_pairs : MAX_ACTIVE;
+
+    if (tid == 0) {
+        s_num_u = 0;
+        s_written_l1 = 0;
+    }
     for (int e = tid; e < n_exp; e += blockDim.x) {
-        s_u_idx[e] = -1;
-        s_cnt[e] = 0;
+        s_exp_hit[e] = 0;
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < lim; idx += blockDim.x) {
+        const int e = (int)__ldg(&top_k_index[idx]);
+        const int slot = (e >= 0 && e < n_exp) ? __ldg(&expert_to_slot[e]) : -1;
+        s_pair_e[idx] = e;
+        s_pair_slot[idx] = slot;
+        s_pair_w[idx] = __ldg(&top_k_weights[idx]);
+        s_need_zero[idx] = 1;
+        if (slot != -1) {
+            s_exp_hit[e] = 1;
+        }
+    }
+    __syncthreads();
+
+    // Parallel across all active experts (`~230` inactive threads exit in 1 cycle!)
+    for (int e = tid; e < n_exp; e += blockDim.x) {
+        if (!s_exp_hit[e]) continue;
+        const int u = atomicAdd(&s_num_u, 1);
+        int slot_val = -1;
+        int pos = 0;
+        int last_t = -1;
+        int last_pair = 0;
+        float acc_w = 0.0f;
+        for (int idx = 0; idx < lim; ++idx) {
+            if (s_pair_e[idx] != e) continue;
+            slot_val = s_pair_slot[idx];
+            if (slot_val == -1) continue;
+            const int t = idx / K;
+            const float w = s_pair_w[idx];
+            if (t == last_t) {
+                acc_w += w;
+            } else {
+                if (last_t >= 0 && pos < MAX_M) {
+                    const int dst = u * MAX_M + pos;
+                    active_tok_ids[dst] = last_t;
+                    active_pair_ids[dst] = last_pair;
+                    active_weights[dst] = acc_w;
+                    if (slot_val >= 0) {
+                        s_need_zero[last_pair] = 0;
+                        atomicAdd(&s_written_l1, 1);
+                    }
+                    pos++;
+                }
+                if (pos < MAX_M) {
+                    last_t = t;
+                    last_pair = idx;
+                    acc_w = w;
+                } else {
+                    last_t = -2;
+                }
+            }
+        }
+        if (last_t >= 0 && pos < MAX_M) {
+            const int dst = u * MAX_M + pos;
+            active_tok_ids[dst] = last_t;
+            active_pair_ids[dst] = last_pair;
+            active_weights[dst] = acc_w;
+            if (slot_val >= 0) {
+                s_need_zero[last_pair] = 0;
+                atomicAdd(&s_written_l1, 1);
+            }
+            pos++;
+        }
+        active_slots[u] = slot_val;
+        active_counts[u] = pos;
     }
     __syncthreads();
 
     if (tid == 0) {
-        int num_u = 0;
-        const int total_pairs = T * K;
-        for (int idx = 0; idx < total_pairs; ++idx) {
-            const int t = idx / K;
-            const int e = (int)top_k_index[idx];
-            if (e < 0 || e >= n_exp) continue;
-            const int slot = expert_to_slot[e];
-            if (slot == -1) continue;
-            const float w = top_k_weights[idx];
-
-            int u = (int)s_u_idx[e];
-            if (u < 0) {
-                u = num_u++;
-                s_u_idx[e] = (short)u;
-                active_slots[u] = slot;
-            }
-            int pos = (int)s_cnt[e];
-            if (pos > 0 && active_tok_ids[u * MAX_M + pos - 1] == t) {
-                active_weights[u * MAX_M + pos - 1] += w;
-            } else if (pos < MAX_M) {
-                active_tok_ids[u * MAX_M + pos] = t;
-                active_pair_ids[u * MAX_M + pos] = idx;
-                active_weights[u * MAX_M + pos] = w;
-                s_cnt[e] = (short)(pos + 1);
-                active_counts[u] = pos + 1;
+        *num_unique_out = s_num_u;
+    }
+    if (s_written_l1 >= total_pairs) return;
+    for (int idx = 0; idx < total_pairs; ++idx) {
+        if (idx >= MAX_ACTIVE || s_need_zero[idx]) {
+            float* dst_p = partial_f32 + (size_t)idx * (size_t)d_model;
+            for (int d = tid; d < d_model; d += blockDim.x) {
+                dst_p[d] = 0.0f;
             }
         }
-        *num_unique_out = num_u;
     }
 }
 
@@ -714,13 +769,89 @@ extern "C" __global__ void moe_uint4_down_accum_kernel(
     }
 }
 
+#define RHT64_SIGN_MASK 0x9E3779B97F4A7C15ULL
+
+__device__ __forceinline__ float rht64_sign(int k) {
+    return ((RHT64_SIGN_MASK >> (k & 63)) & 1ULL) ? -1.0f : 1.0f;
+}
+
+__device__ __forceinline__ void hadamard64_warp_2elem(float& v0, float& v1, int lane) {
+    {
+        const float a = v0 + v1;
+        const float b = v0 - v1;
+        v0 = a;
+        v1 = b;
+    }
+    #pragma unroll
+    for (int lxor = 1; lxor <= 16; lxor <<= 1) {
+        const float p0 = __shfl_xor_sync(0xffffffffU, v0, lxor);
+        const float p1 = __shfl_xor_sync(0xffffffffU, v1, lxor);
+        if (lane & lxor) {
+            v0 = p0 - v0;
+            v1 = p1 - v1;
+        } else {
+            v0 = v0 + p0;
+            v1 = v1 + p1;
+        }
+    }
+}
+
+__device__ __forceinline__ void rht64_fwd_warp_2elem(float& v0, float& v1, int lane) {
+    v0 *= rht64_sign(lane << 1);
+    v1 *= rht64_sign((lane << 1) + 1);
+    hadamard64_warp_2elem(v0, v1, lane);
+    v0 *= 0.125f;
+    v1 *= 0.125f;
+}
+
+__device__ __forceinline__ void rht64_inv_warp_2elem(float& v0, float& v1, int lane) {
+    hadamard64_warp_2elem(v0, v1, lane);
+    v0 *= 0.125f * rht64_sign(lane << 1);
+    v1 *= 0.125f * rht64_sign((lane << 1) + 1);
+}
+
+__device__ __forceinline__ float rht64_fwd_smem64(float val, int tid, float* s_w) {
+    val *= rht64_sign(tid);
+    #pragma unroll
+    for (int st = 1; st <= 16; st <<= 1) {
+        const float p = __shfl_xor_sync(0xffffffffU, val, st);
+        val = (tid & st) ? (p - val) : (val + p);
+    }
+    s_w[tid] = val;
+    __syncthreads();
+    const float p32 = s_w[tid ^ 32];
+    val = ((tid & 32) ? (p32 - val) : (val + p32)) * 0.125f;
+    __syncthreads();
+    return val;
+}
+
 extern "C" __global__ void moe_f32_to_bf16_kernel(
     const float* __restrict__ partial_f32,  // [T, K, d_model]
     bf16_t* __restrict__ out_bf16,          // [T, d_model]
     int total_elems,
     int K,
-    int d_model
+    int d_model,
+    int use_rht64
 ) {
+    if (use_rht64) {
+        const int pair_idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const int idx0 = pair_idx << 1;
+        if (idx0 >= total_elems) return;
+        const int lane = threadIdx.x & 31;
+        const int t = idx0 / d_model;
+        const int col0 = idx0 - t * d_model;
+        const float* base = partial_f32 + ((size_t)t * (size_t)K) * (size_t)d_model + col0;
+        float v0 = 0.0f, v1 = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const float2 p = __ldg(reinterpret_cast<const float2*>(base + (size_t)k * (size_t)d_model));
+            v0 += p.x;
+            v1 += p.y;
+        }
+        rht64_inv_warp_2elem(v0, v1, lane);
+        out_bf16[idx0] = f32_to_bf16(v0);
+        out_bf16[idx0 + 1] = f32_to_bf16(v1);
+        return;
+    }
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total_elems) {
         const int t = idx / d_model;
@@ -763,64 +894,114 @@ extern "C" __global__ void moe_pack_routes_wina_kernel(
     int num_experts,
     int d_model
 ) {
-    __shared__ short s_u_idx[MAX_EXPERTS];
-    __shared__ short s_cnt[MAX_EXPERTS];
+    __shared__ unsigned char s_exp_hit[MAX_EXPERTS];
+    __shared__ int s_pair_e[MAX_ACTIVE];
+    __shared__ int s_pair_slot[MAX_ACTIVE];
+    __shared__ float s_pair_w[MAX_ACTIVE];
+    __shared__ unsigned char s_need_zero[MAX_ACTIVE];
+    __shared__ int s_num_u;
+    __shared__ int s_num_l2;
+    __shared__ int s_written_l1;
 
     const int tid = threadIdx.x;
-    const int total_partial = T * K * d_model;
-    for (int i = tid; i < total_partial; i += blockDim.x) {
-        partial_f32[i] = 0.0f;
-    }
-
+    const int total_pairs = T * K;
     const int n_exp = (num_experts <= MAX_EXPERTS) ? num_experts : MAX_EXPERTS;
+    const int lim = (total_pairs <= MAX_ACTIVE) ? total_pairs : MAX_ACTIVE;
+
+    if (tid == 0) {
+        s_num_u = 0;
+        s_num_l2 = 0;
+        s_written_l1 = 0;
+    }
     for (int e = tid; e < n_exp; e += blockDim.x) {
-        s_u_idx[e] = -1;
-        s_cnt[e] = 0;
+        s_exp_hit[e] = 0;
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < lim; idx += blockDim.x) {
+        const int e = (int)__ldg(&top_k_index[idx]);
+        const int slot = (e >= 0 && e < n_exp) ? __ldg(&expert_to_slot[e]) : -1;
+        const float w = __ldg(&top_k_weights[idx]);
+        s_pair_e[idx] = e;
+        s_pair_slot[idx] = slot;
+        s_pair_w[idx] = w;
+        s_need_zero[idx] = 1;
+        if (slot >= 0) {
+            s_exp_hit[e] = 1;
+        } else if (slot <= -2) {
+            const int l2_pos = atomicAdd(&s_num_l2, 1);
+            if (l2_pos < MAX_ACTIVE) {
+                wina_l2_slots[l2_pos] = -2 - slot;
+                wina_l2_tok_ids[l2_pos] = idx / K;
+                wina_l2_pair_ids[l2_pos] = idx;
+                wina_l2_weights[l2_pos] = w;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int e = tid; e < n_exp; e += blockDim.x) {
+        if (!s_exp_hit[e]) continue;
+        const int u = atomicAdd(&s_num_u, 1);
+        int slot_val = -1;
+        int pos = 0;
+        int last_t = -1;
+        int last_pair = 0;
+        float acc_w = 0.0f;
+        for (int idx = 0; idx < lim; ++idx) {
+            if (s_pair_e[idx] != e) continue;
+            const int sl = s_pair_slot[idx];
+            if (sl < 0) continue;
+            slot_val = sl;
+            const int t = idx / K;
+            const float w = s_pair_w[idx];
+            if (t == last_t) {
+                acc_w += w;
+            } else {
+                if (last_t >= 0 && pos < MAX_M) {
+                    const int dst = u * MAX_M + pos;
+                    active_tok_ids[dst] = last_t;
+                    active_pair_ids[dst] = last_pair;
+                    active_weights[dst] = acc_w;
+                    s_need_zero[last_pair] = 0;
+                    atomicAdd(&s_written_l1, 1);
+                    pos++;
+                }
+                if (pos < MAX_M) {
+                    last_t = t;
+                    last_pair = idx;
+                    acc_w = w;
+                } else {
+                    last_t = -2;
+                }
+            }
+        }
+        if (last_t >= 0 && pos < MAX_M) {
+            const int dst = u * MAX_M + pos;
+            active_tok_ids[dst] = last_t;
+            active_pair_ids[dst] = last_pair;
+            active_weights[dst] = acc_w;
+            s_need_zero[last_pair] = 0;
+            atomicAdd(&s_written_l1, 1);
+            pos++;
+        }
+        active_slots[u] = slot_val;
+        active_counts[u] = pos;
     }
     __syncthreads();
 
     if (tid == 0) {
-        int num_u = 0;
-        int num_l2 = 0;
-        const int total_pairs = T * K;
-        for (int idx = 0; idx < total_pairs; ++idx) {
-            const int t = idx / K;
-            const int e = (int)top_k_index[idx];
-            if (e < 0 || e >= n_exp) continue;
-            const int slot = expert_to_slot[e];
-            if (slot == -1) continue;
-            const float w = top_k_weights[idx];
-
-            if (slot <= -2) {
-                if (num_l2 < MAX_ACTIVE) {
-                    wina_l2_slots[num_l2] = -2 - slot;
-                    wina_l2_tok_ids[num_l2] = t;
-                    wina_l2_pair_ids[num_l2] = idx;
-                    wina_l2_weights[num_l2] = w;
-                    num_l2++;
-                }
-                continue;
-            }
-
-            int u = (int)s_u_idx[e];
-            if (u < 0) {
-                u = num_u++;
-                s_u_idx[e] = (short)u;
-                active_slots[u] = slot;
-            }
-            int pos = (int)s_cnt[e];
-            if (pos > 0 && active_tok_ids[u * MAX_M + pos - 1] == t) {
-                active_weights[u * MAX_M + pos - 1] += w;
-            } else if (pos < MAX_M) {
-                active_tok_ids[u * MAX_M + pos] = t;
-                active_pair_ids[u * MAX_M + pos] = idx;
-                active_weights[u * MAX_M + pos] = w;
-                s_cnt[e] = (short)(pos + 1);
-                active_counts[u] = pos + 1;
+        *num_unique_out = s_num_u;
+        *wina_num_l2_out = (s_num_l2 <= MAX_ACTIVE) ? s_num_l2 : MAX_ACTIVE;
+    }
+    if (s_written_l1 >= total_pairs) return;
+    for (int idx = 0; idx < total_pairs; ++idx) {
+        if (idx >= MAX_ACTIVE || s_need_zero[idx]) {
+            float* dst_p = partial_f32 + (size_t)idx * (size_t)d_model;
+            for (int d = tid; d < d_model; d += blockDim.x) {
+                dst_p[d] = 0.0f;
             }
         }
-        *num_unique_out = num_u;
-        *wina_num_l2_out = num_l2;
     }
 }
 
@@ -1677,7 +1858,8 @@ extern "C" __global__ void moe_quantize_x_int8_grp64_kernel(
     int T,
     int d_model,
     int n_groups_d,
-    int write_nat
+    int write_nat,
+    int use_rht64
 ) {
     const int warp_global = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int total_tg = T * n_groups_d;
@@ -1688,8 +1870,11 @@ extern "C" __global__ void moe_quantize_x_int8_grp64_kernel(
     const int lane = threadIdx.x & 31;
     const int col0 = (g << 6) + (lane << 1);
     const bf16_t* row_x = x_in + (size_t)t * (size_t)d_model;
-    const float v0 = (col0 < d_model) ? bf16_to_f32(__ldg(&row_x[col0])) : 0.0f;
-    const float v1 = (col0 + 1 < d_model) ? bf16_to_f32(__ldg(&row_x[col0 + 1])) : 0.0f;
+    float v0 = (col0 < d_model) ? bf16_to_f32(__ldg(&row_x[col0])) : 0.0f;
+    float v1 = (col0 + 1 < d_model) ? bf16_to_f32(__ldg(&row_x[col0 + 1])) : 0.0f;
+    if (use_rht64) {
+        rht64_fwd_warp_2elem(v0, v1, lane);
+    }
 
     float s = warp_sum(v0 + v1);
     float amax = fmaxf(fabsf(v0), fabsf(v1));
@@ -2222,7 +2407,8 @@ extern "C" __global__ void moe_dequant_wina_to_bf16_kernel(
     int wina_slab_bytes,
     int wina_page_bytes,
     int wina_off_gate,
-    int wina_off_slabs
+    int wina_off_slabs,
+    int use_rht64
 ) {
     const int b = blockIdx.y;
     if (b >= num_pages) return;
@@ -2278,6 +2464,7 @@ extern "C" __global__ void moe_dequant_wina_to_bf16_kernel(
         uint2 v1 = __ldg(&src_q3[1]);
         uint2 v2 = __ldg(&src_q3[2]);
         unsigned int w[6] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y};
+        float vals[64];
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             unsigned int u0 = w[h * 3 + 0];
@@ -2292,16 +2479,35 @@ extern "C" __global__ void moe_dequant_wina_to_bf16_kernel(
             q[21] = ((u1 >> 31) & 1U) | ((u2 & 3U) << 1);
             #pragma unroll
             for (int i = 0; i < 10; ++i) q[22 + i] = (u2 >> (2 + i * 3)) & 7U;
-
             #pragma unroll
-            for (int blk = 0; blk < 4; ++blk) {
-                bf16_t out8[8];
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    out8[k] = f32_to_bf16((float)q[(blk << 3) + k] * sc + mn);
-                }
-                dst_vec[h * 4 + blk] = *reinterpret_cast<const uint4*>(out8);
+            for (int i = 0; i < 32; ++i) {
+                vals[h * 32 + i] = (float)q[i] * sc + mn;
             }
+        }
+        if (use_rht64) {
+            for (int st = 1; st <= 32; st <<= 1) {
+                for (int base = 0; base < 64; base += (st << 1)) {
+                    for (int j = 0; j < st; ++j) {
+                        const float a = vals[base + j];
+                        const float b_v = vals[base + j + st];
+                        vals[base + j] = a + b_v;
+                        vals[base + j + st] = a - b_v;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < 64; ++k) {
+                vals[k] *= 0.125f * rht64_sign(k);
+            }
+        }
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) {
+            bf16_t out8[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                out8[k] = f32_to_bf16(vals[(blk << 3) + k]);
+            }
+            dst_vec[blk] = *reinterpret_cast<const uint4*>(out8);
         }
     }
 }
@@ -2603,7 +2809,8 @@ extern "C" __global__ void moe_repack_u4_gu_to_wina_q3_kernel(
     int off_gate,
     int off_slabs,
     int row_bytes,
-    int slab_bytes
+    int slab_bytes,
+    int use_rht64
 ) {
     // Grid: (n_groups_d, 2 * d_ffn), Block: 64 threads (1 weight per thread)
     const int g = blockIdx.x;
@@ -2618,10 +2825,13 @@ extern "C" __global__ void moe_repack_u4_gu_to_wina_q3_kernel(
 
     const uint8_t packed = __ldg(&src_u4_page[off_gu_q4 + (size_t)r * (size_t)d_pad_half + (size_t)g * 32 + (tid >> 1)]);
     const unsigned int nib = (tid & 1) ? ((packed >> 4) & 0x0FU) : (packed & 0x0FU);
-    const float val = (float)nib * sc4 + mn4;
+    float val = (float)nib * sc4 + mn4;
 
     __shared__ float s_w[64];
     __shared__ unsigned char s_q[64];
+    if (use_rht64) {
+        val = rht64_fwd_smem64(val, tid, s_w);
+    }
     s_w[tid] = val;
     __syncthreads();
 
@@ -2684,7 +2894,8 @@ extern "C" __global__ void moe_repack_u4_dn_to_wina_q3_kernel(
     int off_wina_norm,
     int off_slabs,
     int row_bytes,
-    int slab_bytes
+    int slab_bytes,
+    int use_rht64
 ) {
     // Grid: (d_ffn,), Block: 64 threads -> column j of down_proj becomes row j of down_col!
     const int j = blockIdx.x;
@@ -2711,6 +2922,9 @@ extern "C" __global__ void moe_repack_u4_dn_to_wina_q3_kernel(
             val = (float)nib * bf16_to_f32(sc4_bf) + bf16_to_f32(mn4_bf);
         }
         local_norm_sq += val * val;
+        if (use_rht64) {
+            val = rht64_fwd_smem64(val, tid, s_w);
+        }
         s_w[tid] = val;
         __syncthreads();
 
@@ -2816,7 +3030,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
 #endif
 }
 
-// 1. W3A8 Tensor-Core `down_proj` (`Grid: (n_groups_d, max_u, 1)`, `Block: 128` = 4 warps, 3.1 KB SMEM, 0 atomics!)
+// 1. W3A8 Tensor-Core `down_proj` (`Grid: (n_groups_d, max_u, 1)`, `Block: 128` = 4 warps, 2-barrier race-free pipeline, 0 atomics!)
 extern "C" __global__ void moe_q3_l1_mma_down_kernel(
     const float* __restrict__ inter_f32,      // [MAX_ACTIVE * MAX_M * d_ffn]
     const uint8_t* __restrict__ tlb_pages,    // [tlb_slots, page_bytes]
@@ -2842,7 +3056,7 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
     const int g = blockIdx.x;
     if (g >= n_groups_d) return;
 
-    __shared__ alignas(16) signed char s_w[64][36]; // [64 cols][32 neurons + 4 pad] (9 uint32 banks stride)
+    __shared__ alignas(16) signed char s_w[64][36];
     __shared__ float s_sc[32];
     __shared__ float s_mn_adj[32];
     __shared__ unsigned int s_b_u32[MAX_M][8];
@@ -2856,7 +3070,6 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
     const int t_sub = tid & 3;    // 0..3 sub-lane per neuron
     const int base4 = lane & ~3;
 
-    // Zero unused `m >= m_cnt` slots in `s_b_u32`, `s_csc`, `s_bias` once outside the neuron tile loop
     for (int idx = m_cnt * 8 + tid; idx < MAX_M * 8; idx += 128) {
         (&s_b_u32[0][0])[idx] = 0U;
     }
@@ -2895,15 +3108,24 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
         const unsigned int u_h1 = (t_sub < 2) ? w_b : w_c;
         const unsigned int u_h2 = (t_sub < 2) ? w_c : w_b;
 
-        if (j < d_ffn) {
-            if (t_sub == 3) {
+        // Disjoint write set before Barrier #1: ONLY `{s_sc, s_mn_adj}` (never read during Phase B `mma`!)
+        if (t_sub == 3) {
+            if (j < d_ffn) {
                 const float mn = bf16_to_f32((bf16_t)(my_ms & 0xFFFFU));
                 const float sc = bf16_to_f32((bf16_t)(my_ms >> 16));
                 s_sc[n_sub] = sc;
                 s_mn_adj[n_sub] = mn + 4.0f * sc;
+            } else {
+                s_sc[n_sub] = 0.0f;
+                s_mn_adj[n_sub] = 0.0f;
             }
-            uint2 qw_vec[4];
-            unpack_q3_half32_to_u8x4(u_h0, u_h1, u_h2, qw_vec);
+        }
+        uint2 qw_vec[4];
+        unpack_q3_half32_to_u8x4(u_h0, u_h1, u_h2, qw_vec);
+        __syncthreads();
+
+        // Phase A: Read `{s_sc, s_mn_adj}`, Write `{s_w, s_b_u32, s_csc, s_bias}`
+        if (j < d_ffn) {
             const int vec_start = (t_sub & 1) << 1;
             const int c_base = t_sub << 4;
             #pragma unroll
@@ -2921,24 +3143,20 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
                 s_w[c0 + 7][n_sub] = (signed char)((sy >> 24) & 0xFFU);
             }
         } else {
-            if (t_sub == 3) {
-                s_sc[n_sub] = 0.0f;
-                s_mn_adj[n_sub] = 0.0f;
-            }
             const int c_base = t_sub << 4;
             #pragma unroll
             for (int ci = 0; ci < 16; ++ci) {
                 s_w[c_base + ci][n_sub] = 0;
             }
         }
-        __syncthreads();
 
-        // Quantize `C_{m, j0 + lane} * sc_{j0 + lane, g}` (`group_size=32`) to INT8 + exact FP32 `bias`
+        const int jj = j0 + lane;
+        const float sc_l = s_sc[lane];
+        const float mn_l = s_mn_adj[lane];
         for (int m = warp; m < m_cnt; m += 4) {
-            const int jj = j0 + lane;
             const float cm = (jj < d_ffn) ? __ldg(&coeff_base[(size_t)m * (size_t)d_ffn + jj]) : 0.0f;
-            const float b_sum = warp_sum(cm * s_mn_adj[lane]);
-            const float c_tilde = cm * s_sc[lane];
+            const float b_sum = warp_sum(cm * mn_l);
+            const float c_tilde = cm * sc_l;
             float amax = fabsf(c_tilde);
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -2963,6 +3181,7 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
         }
         __syncthreads();
 
+        // Phase B: Disjoint Read `{s_w, s_b_u32, s_csc, s_bias}` -> 0 tail barrier before next tile's DRAM loads!
         const int gid = lane >> 2;
         const int sub = lane & 3;
         const int row_base = warp << 4;
@@ -3002,7 +3221,6 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
             acc1_c1_r0 = fmaf((float)e1, sc3, acc1_c1_r0 + bi3);
             acc1_c1_r1 = fmaf((float)e3, sc3, acc1_c1_r1 + bi3);
         }
-        __syncthreads();
     }
 
     const int gid = lane >> 2;
@@ -3908,14 +4126,15 @@ class SharedMoEWorkspace:
         if d_ffn > self.max_d_ffn:
             self.max_d_ffn = int(d_ffn)
             max_n_groups_i = (self.max_d_ffn + 63) // 64
+            max_n_tiles32 = (self.max_d_ffn + 31) // 32
             n_um = MAX_ACTIVE_UNIQUE * MAX_FUSED_DECODE_TOKENS
             self.inter_f32 = torch.zeros(
                 (n_um * self.max_d_ffn,),
                 dtype=torch.float32,
                 device=self.device,
             )
-            self.inter_q8_eo_buf = torch.zeros((n_um * max_n_groups_i * 64,), dtype=torch.uint8, device=self.device)
-            self.inter_scale_buf = torch.zeros((n_um * max_n_groups_i,), dtype=torch.float32, device=self.device)
+            self.inter_q8_eo_buf = torch.zeros((n_um * max_n_tiles32 * 32,), dtype=torch.uint8, device=self.device)
+            self.inter_scale_buf = torch.zeros((n_um * max_n_tiles32,), dtype=torch.float32, device=self.device)
             self.inter_sum_buf = torch.zeros((n_um * max_n_groups_i,), dtype=torch.float32, device=self.device)
             self.wina_gate_act = torch.zeros((MAX_ACTIVE_UNIQUE * self.max_d_ffn,), dtype=torch.float32, device=self.device)
             self.wina_scores = torch.zeros((MAX_ACTIVE_UNIQUE * self.max_d_ffn,), dtype=torch.float32, device=self.device)
@@ -4069,6 +4288,7 @@ class MoETLBLayerLauncher:
         self._grid_gu_dp4a_x = (layout.d_ffn + 7) // 8
         self._grid_dn_dp4a_x = (layout.d_model + 15) // 16
         self._dp4a_write_nat = ctypes.c_int(0)
+        self._use_rht64 = ctypes.c_int(0)
         self.dp4a_enabled: bool = os.environ.get("TMMU_MOE_DP4A", "1").strip().lower() not in (
             "0",
             "false",
@@ -4209,6 +4429,7 @@ class MoETLBLayerLauncher:
                 self._total_elems,
                 self._K,
                 lay.d_model,
+                self._use_rht64,
             ],
             refs,
         )
@@ -4223,6 +4444,7 @@ class MoETLBLayerLauncher:
                 lay.d_model,
                 lay.n_groups_d,
                 self._dp4a_write_nat,
+                self._use_rht64,
             ],
             refs,
         )
@@ -4510,6 +4732,7 @@ class MoETLBLayerLauncher:
         l2_wina_dev_ptr: int = 0,
         wina_keep_ratio: float = 1.0,
         l1_is_wina_q3: bool = False,
+        l1_is_rht64: bool = False,
     ) -> None:
         T = int(x_bf16.shape[0])
         K = int(top_k_idx_i64.shape[1])
@@ -4549,6 +4772,16 @@ class MoETLBLayerLauncher:
         use_mma = use_dp4a and self.mma_enabled and (T >= self.mma_min_m)
         use_q3_dn_mma = (T <= MAX_FUSED_DECODE_TOKENS) and self.mma_enabled
         grid_qx = (T * self.layout.n_groups_d + 3) // 4
+        eff_rht64 = 1 if (
+            l1_is_rht64
+            and l1_is_wina_q3
+            and self.wina_layout is not None
+            and self.wina_layout.bits == 3
+            and use_dp4a
+            and self._args_l1_q3_gu_dp4a is not None
+            and l2_wina_dev_ptr == 0
+        ) else 0
+        self._use_rht64.value = eff_rht64
 
         if l1_is_wina_q3 and self.wina_layout is not None and self.wina_layout.bits == 3:
             max_pairs = min(T * K, MAX_ACTIVE_UNIQUE)
@@ -4579,6 +4812,7 @@ class MoETLBLayerLauncher:
                     self._kd["moe_q3_l1_gate_up_act_kernel"].func,
                     (self.wina_layout.d_ffn + 7) // 8, max_u, 1, 256, 1, 1, smem_bytes, stream_h, self._args_l1_q3_gu, None,
                 )
+            rqi_q3 = 0
             if use_q3_dn_mma:
                 rl1_u = libcuda.cuLaunchKernel(
                     self._kd["moe_q3_l1_mma_down_kernel"].func,
@@ -4606,14 +4840,14 @@ class MoETLBLayerLauncher:
                     self._kd["moe_wina_up_down_q3_kernel"].func,
                     (k_keep + 3) // 4, max_pairs, 1, 128, 1, 1, 0, stream_h, self._args_wina_ud, None,
                 )
-            grid_ep = (tot_el + 255) // 256
+            grid_ep = (((tot_el >> 1) + 255) // 256) if eff_rht64 else ((tot_el + 255) // 256)
             r3 = libcuda.cuLaunchKernel(
                 self._kd["moe_f32_to_bf16_kernel"].func,
                 grid_ep, 1, 1, 256, 1, 1, 0, stream_h, self._args_ep, None,
             )
-            if (r0 | rqx | rl1_g | rl1_u | rw0 | rw1 | rw2 | r3) != 0:
+            if (r0 | rqx | rl1_g | rqi_q3 | rl1_u | rw0 | rw1 | rw2 | r3) != 0:
                 raise RuntimeError(
-                    f"MoE INT3-L1 kernel launch failed: r=({r0},{rqx},{rl1_g},{rl1_u},{rw0},{rw1},{rw2},{r3})"
+                    f"MoE INT3-L1 kernel launch failed: r=({r0},{rqx},{rl1_g},{rqi_q3},{rl1_u},{rw0},{rw1},{rw2},{r3})"
                 )
             return
 
@@ -4649,7 +4883,7 @@ class MoETLBLayerLauncher:
                 )
                 rqi = libcuda.cuLaunchKernel(
                     self._kd["moe_quantize_inter_int8_grp64_kernel"].func,
-                    self.layout.n_groups_i, max_u, 1, 256, 1, 1, 0, stream_h, self._args_quant_inter, None,
+                    self.layout.n_groups_i, max_u, 1, 128, 1, 1, 0, stream_h, self._args_quant_inter, None,
                 )
                 r2 = libcuda.cuLaunchKernel(
                     dn_fn,
@@ -4683,7 +4917,7 @@ class MoETLBLayerLauncher:
                 self._kd[ud_k_name].func,
                 (k_keep + 3) // 4, max_l2_pairs, 1, 128, 1, 1, 0, stream_h, self._args_wina_ud, None,
             )
-            grid_ep = (tot_el + 255) // 256
+            grid_ep = (((tot_el >> 1) + 255) // 256) if eff_rht64 else ((tot_el + 255) // 256)
             r3 = libcuda.cuLaunchKernel(
                 self._kd["moe_f32_to_bf16_kernel"].func,
                 grid_ep, 1, 1, 256, 1, 1, 0, stream_h, self._args_ep, None,
@@ -4714,7 +4948,7 @@ class MoETLBLayerLauncher:
             )
             rqi = libcuda.cuLaunchKernel(
                 self._kd["moe_quantize_inter_int8_grp64_kernel"].func,
-                self.layout.n_groups_i, max_u, 1, 256, 1, 1, 0, stream_h, self._args_quant_inter, None,
+                self.layout.n_groups_i, max_u, 1, 128, 1, 1, 0, stream_h, self._args_quant_inter, None,
             )
             r2 = libcuda.cuLaunchKernel(
                 dn_fn,
@@ -4906,6 +5140,7 @@ class MoETLBLayerLauncher:
         num_pages: int,
         src_slots: Optional[List[int]] = None,
         src_slots_gpu_ptr: int = 0,
+        use_rht64: bool = False,
     ) -> None:
         """Dequantizes `num_pages` WINA (`UINT3`/`UINT4`) pages directly into `BF16` `[B_e, 2*d_ffn, d_model]` & `[B_e, d_ffn, d_model]`."""
         n_pg = int(num_pages)
@@ -4940,6 +5175,7 @@ class MoETLBLayerLauncher:
                 wl.page_bytes,
                 wl.off_gate,
                 wl.off_slabs,
+                1 if (use_rht64 and wl.bits == 3) else 0,
             ],
             refs_dq,
         )
@@ -5006,6 +5242,7 @@ class MoETLBLayerLauncher:
             self._out_bf16_ptr.value = out_bf16.data_ptr()
             self._total_elems.value = tot_el
             self._K.value = int(K)
+            self._use_rht64.value = 0
             grid_ep = (tot_el + 255) // 256
             re = libcuda.cuLaunchKernel(
                 self._kd["moe_f32_to_bf16_kernel"].func,
@@ -5021,6 +5258,7 @@ def launch_repack_u4_page_to_wina_q3_cuda(
     layout: ContiguousExpertPageLayout,
     wina_layout: WINAExpertPageLayout,
     stream: Optional[torch.cuda.Stream] = None,
+    use_rht64: bool = False,
 ) -> None:
     """Zero-alloc fused CUDA repack from `ContiguousExpertPageLayout` (INT4, gs=64) -> `WINAExpertPageLayout(bits=3)` (`~8 us`)."""
     assert layout.group_size == 64 and wina_layout.bits == 3
@@ -5043,8 +5281,9 @@ def launch_repack_u4_page_to_wina_q3_cuda(
     c_oslab = ctypes.c_int(wina_layout.off_slabs)
     c_rowb = ctypes.c_int(wina_layout.row_bytes)
     c_slabb = ctypes.c_int(wina_layout.slab_bytes)
+    c_rht = ctypes.c_int(1 if use_rht64 else 0)
 
-    args_gu = (ctypes.c_void_p * 12)(
+    args_gu = (ctypes.c_void_p * 13)(
         ctypes.cast(ctypes.byref(p_src), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_dst), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_dffn), ctypes.c_void_p),
@@ -5057,6 +5296,7 @@ def launch_repack_u4_page_to_wina_q3_cuda(
         ctypes.cast(ctypes.byref(c_oslab), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_rowb), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_slabb), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_rht), ctypes.c_void_p),
     )
     r0 = libcuda.cuLaunchKernel(
         kd["moe_repack_u4_gu_to_wina_q3_kernel"].func,
@@ -5071,7 +5311,7 @@ def launch_repack_u4_page_to_wina_q3_cuda(
     c_ods = ctypes.c_int(layout.off_dn_scale)
     c_own = ctypes.c_int(wina_layout.off_wina_norm)
 
-    args_dn = (ctypes.c_void_p * 14)(
+    args_dn = (ctypes.c_void_p * 15)(
         ctypes.cast(ctypes.byref(p_src), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_dst), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_dm), ctypes.c_void_p),
@@ -5086,6 +5326,7 @@ def launch_repack_u4_page_to_wina_q3_cuda(
         ctypes.cast(ctypes.byref(c_oslab), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_rowb), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_slabb), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(c_rht), ctypes.c_void_p),
     )
     r1 = libcuda.cuLaunchKernel(
         kd["moe_repack_u4_dn_to_wina_q3_kernel"].func,

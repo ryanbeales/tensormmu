@@ -6,6 +6,7 @@ Tensor Core GEMM for `M > 8` prefill. Crucial for keeping 32B-70B Self-Attention
 """
 
 import ctypes
+import os
 from typing import Any, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
@@ -360,6 +361,130 @@ extern "C" __global__ void phase_c_linear_int8_dp4a_kernel(
             }
         }
     }
+}
+
+extern "C" __global__ void phase_c_linear_int8_mma_kernel(
+    const int8_t* __restrict__ x_q8,       // [M, d_in] (d_in % 512 == 0)
+    const float* __restrict__ x_scale,     // [M, n_tiles512]
+    const int8_t* __restrict__ q_weight,   // [d_out, d_in] (d_out % 16 == 0)
+    const bf16_t* __restrict__ row_scale,  // [d_out]
+    const bf16_t* __restrict__ bias,       // [d_out] or nullptr
+    bf16_t* __restrict__ out_bf16,         // [M, d_out]
+    int M,
+    int d_in,
+    int d_out,
+    int has_bias
+) {
+#if __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;  // 0..7
+    const int sub = lane & 3;   // 0..3
+
+    // 16 output rows per warp (`rows_per_cta = (blockDim.x / 32) * 16 = blockDim.x >> 1`)
+    const int row_base = blockIdx.x * (blockDim.x >> 1) + (warp_id << 4);
+    if (row_base >= d_out) return;
+
+    const int r0 = row_base + gid;
+    const int r1 = row_base + gid + 8;
+    const int m0 = (sub << 1) + 0;
+    const int m1 = (sub << 1) + 1;
+    const int m2 = 8 + m0;
+    const int m3 = 8 + m1;
+    const int n_tiles512 = d_in >> 9;
+
+    float acc0_0 = 0.0f, acc0_1 = 0.0f, acc0_2 = 0.0f, acc0_3 = 0.0f;
+    float acc1_0 = 0.0f, acc1_1 = 0.0f, acc1_2 = 0.0f, acc1_3 = 0.0f;
+
+    const int8_t* w_r0_base = q_weight + (size_t)r0 * (size_t)d_in;
+    const int8_t* w_r1_base = q_weight + (size_t)r1 * (size_t)d_in;
+    const int8_t* x_g0_base = (gid < M) ? (x_q8 + (size_t)gid * (size_t)d_in) : nullptr;
+    const int8_t* x_g1_base = (gid + 8 < M) ? (x_q8 + (size_t)(gid + 8) * (size_t)d_in) : nullptr;
+
+    for (int t = 0; t < n_tiles512; ++t) {
+        const int tile_col = t << 9;
+        int t0_0 = 0, t0_1 = 0, t0_2 = 0, t0_3 = 0;
+        int t1_0 = 0, t1_1 = 0, t1_2 = 0, t1_3 = 0;
+
+        #pragma unroll 4
+        for (int s = 0; s < 16; ++s) {
+            const int col_k = tile_col + (s << 5);
+            const unsigned int* w0_u32 = (const unsigned int*)(w_r0_base + col_k);
+            const unsigned int* w1_u32 = (const unsigned int*)(w_r1_base + col_k);
+            unsigned int a0 = __ldg(&w0_u32[sub]);
+            unsigned int a1 = __ldg(&w1_u32[sub]);
+            unsigned int a2 = __ldg(&w0_u32[4 + sub]);
+            unsigned int a3 = __ldg(&w1_u32[4 + sub]);
+
+            unsigned int b0 = 0U, b1 = 0U;
+            if (x_g0_base != nullptr) {
+                const unsigned int* xb0 = (const unsigned int*)(x_g0_base + col_k);
+                b0 = __ldg(&xb0[sub]);
+                b1 = __ldg(&xb0[4 + sub]);
+            }
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+r"(t0_0), "+r"(t0_1), "+r"(t0_2), "+r"(t0_3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+            );
+
+            if (M > 8) {
+                unsigned int b2 = 0U, b3 = 0U;
+                if (x_g1_base != nullptr) {
+                    const unsigned int* xb1 = (const unsigned int*)(x_g1_base + col_k);
+                    b2 = __ldg(&xb1[sub]);
+                    b3 = __ldg(&xb1[4 + sub]);
+                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+r"(t1_0), "+r"(t1_1), "+r"(t1_2), "+r"(t1_3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3)
+                );
+            }
+        }
+
+        const float sc_m0 = (m0 < M) ? __ldg(&x_scale[m0 * n_tiles512 + t]) : 0.0f;
+        const float sc_m1 = (m1 < M) ? __ldg(&x_scale[m1 * n_tiles512 + t]) : 0.0f;
+        acc0_0 = fmaf((float)t0_0, sc_m0, acc0_0);
+        acc0_1 = fmaf((float)t0_1, sc_m1, acc0_1);
+        acc0_2 = fmaf((float)t0_2, sc_m0, acc0_2);
+        acc0_3 = fmaf((float)t0_3, sc_m1, acc0_3);
+
+        if (M > 8) {
+            const float sc_m2 = (m2 < M) ? __ldg(&x_scale[m2 * n_tiles512 + t]) : 0.0f;
+            const float sc_m3 = (m3 < M) ? __ldg(&x_scale[m3 * n_tiles512 + t]) : 0.0f;
+            acc1_0 = fmaf((float)t1_0, sc_m2, acc1_0);
+            acc1_1 = fmaf((float)t1_1, sc_m3, acc1_1);
+            acc1_2 = fmaf((float)t1_2, sc_m2, acc1_2);
+            acc1_3 = fmaf((float)t1_3, sc_m3, acc1_3);
+        }
+    }
+
+    const float rs0 = bf16_to_f32(__ldg(&row_scale[r0]));
+    const float rs1 = bf16_to_f32(__ldg(&row_scale[r1]));
+    const float bv0 = has_bias ? bf16_to_f32(__ldg(&bias[r0])) : 0.0f;
+    const float bv1 = has_bias ? bf16_to_f32(__ldg(&bias[r1])) : 0.0f;
+
+    if (m0 < M) {
+        out_bf16[(size_t)m0 * (size_t)d_out + r0] = f32_to_bf16(acc0_0 * rs0 + bv0);
+        out_bf16[(size_t)m0 * (size_t)d_out + r1] = f32_to_bf16(acc0_2 * rs1 + bv1);
+    }
+    if (m1 < M) {
+        out_bf16[(size_t)m1 * (size_t)d_out + r0] = f32_to_bf16(acc0_1 * rs0 + bv0);
+        out_bf16[(size_t)m1 * (size_t)d_out + r1] = f32_to_bf16(acc0_3 * rs1 + bv1);
+    }
+    if (m2 < M) {
+        out_bf16[(size_t)m2 * (size_t)d_out + r0] = f32_to_bf16(acc1_0 * rs0 + bv0);
+        out_bf16[(size_t)m2 * (size_t)d_out + r1] = f32_to_bf16(acc1_2 * rs1 + bv1);
+    }
+    if (m3 < M) {
+        out_bf16[(size_t)m3 * (size_t)d_out + r0] = f32_to_bf16(acc1_1 * rs0 + bv0);
+        out_bf16[(size_t)m3 * (size_t)d_out + r1] = f32_to_bf16(acc1_3 * rs1 + bv1);
+    }
+#endif
 }
 
 extern "C" __global__ void phase_c_linear_uint4_kernel(
@@ -965,6 +1090,7 @@ def get_or_compile_quant_linear_kernels(device: torch.device) -> Dict[str, Any]:
             "phase_c_linear_int8_vec16_kernel",
             "quantize_bf16_to_int8_tile512_kernel",
             "phase_c_linear_int8_dp4a_kernel",
+            "phase_c_linear_int8_mma_kernel",
             "phase_c_linear_uint4_kernel",
             "phase_c_linear_fp8_vec16_kernel",
             "quantize_bf16_to_fp8_tile512_kernel",
@@ -977,6 +1103,7 @@ def get_or_compile_quant_linear_kernels(device: torch.device) -> Dict[str, Any]:
         kd["phase_c_linear_uint4_kernel"].set_shared_memory_config(65536)
         kd["libcuda"] = libcuda
         cap_maj, cap_min = torch.cuda.get_device_capability(dev_idx)
+        kd["has_sm80_mma"] = bool(cap_maj >= 8)
         kd["has_sm89_fp8"] = bool((cap_maj > 8) or (cap_maj == 8 and cap_min >= 9))
         kd["one_f32"] = torch.ones((1,), dtype=torch.float32, device=f"cuda:{dev_idx}")
         # Static per-device scratch workspace for 100% CUDA-Graph-safe dynamic INT8 / FP8 activation quantization
@@ -1056,12 +1183,14 @@ class PhaseCQuantLinear(nn.Module):
             self.quant_mode == "int8"
             and (self.in_features & 511) == 0
             and self.in_features <= 16384
-            and (self.in_features * self.out_features) >= 4_194_304
+            and (self.in_features * self.out_features) >= 1_048_576
         )
+        self._use_int8_mma = False
         self._use_fp8_mma = False
         self._use_int8_vec16 = (self.quant_mode in ("int8", "fp8") and (self.in_features & 15) == 0)
         self._v16_grid_x = (self.out_features + 7) // 8
-        self._block_x = 256 if (self._use_int8_dp4a or self._use_int8_vec16 or self.quant_mode == "fp8") else 128
+        self._v16_block_x = 256 if (self._use_int8_dp4a or self._use_int8_vec16 or self.quant_mode == "fp8") else 128
+        self._block_x = self._v16_block_x
         self._grid_x = (self.out_features + 7) // 8 if (self._use_int8_dp4a or self._use_int8_vec16 or self.quant_mode == "fp8") else (self.out_features + 3) // 4
         self._n_tiles512 = self.in_features >> 9
 
@@ -1228,8 +1357,24 @@ class PhaseCQuantLinear(nn.Module):
                     has_bias,
                 ]
         elif self.quant_mode == "int8" and self._use_int8_dp4a:
+            self._use_int8_mma = bool(
+                kd.get("has_sm80_mma", False)
+                and (self.out_features & 15) == 0
+                and os.environ.get("TMMU_ENABLE_INT8_MMA", "").strip() == "1"
+            )
             self._q_func = kd["quantize_bf16_to_int8_tile512_kernel"].func
-            self._kernel_func = kd["phase_c_linear_int8_dp4a_kernel"].func
+            if self._use_int8_mma:
+                self._kernel_func = kd["phase_c_linear_int8_mma_kernel"].func
+                if self.out_features <= 4096:
+                    self._block_x = 64   # 2 warps = 32 rows/CTA -> saturates 128 SMs even on 512..4096 out_features!
+                    self._grid_x = (self.out_features + 31) // 32
+                else:
+                    self._block_x = 256  # 8 warps = 128 rows/CTA
+                    self._grid_x = (self.out_features + 127) // 128
+            else:
+                self._kernel_func = kd["phase_c_linear_int8_dp4a_kernel"].func
+                self._block_x = 256
+                self._grid_x = (self.out_features + 7) // 8
             self._v16_func = kd["phase_c_linear_int8_vec16_kernel"].func
             q_spec = [
                 self._x_ptr,
@@ -1458,7 +1603,7 @@ class PhaseCQuantLinear(nn.Module):
             stream_h = torch.cuda.current_stream(x_bf.device)._as_parameter_
             if (self._use_int8_dp4a or self._use_fp8_mma) and M == 1:
                 res = self._libcuda.cuLaunchKernel(
-                    self._v16_func, self._v16_grid_x, 1, 1, self._block_x, 1, 1, 0, stream_h, self._v16_args, None
+                    self._v16_func, self._v16_grid_x, 1, 1, self._v16_block_x, 1, 1, 0, stream_h, self._v16_args, None
                 )
             elif self._use_int8_dp4a or self._use_fp8_mma:
                 rq = self._libcuda.cuLaunchKernel(

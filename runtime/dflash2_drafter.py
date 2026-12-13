@@ -256,7 +256,7 @@ extern "C" __global__ void dflash2_merge_and_select_kernel(
     const bf16_t* __restrict__ pred_cb_bf16,     // [vocab_size, rank] (GPU or Zero-Copy dev ptr) or nullptr
     const bf16_t* __restrict__ succ_cb_bf16,     // [vocab_size, rank] (GPU or Zero-Copy dev ptr) or nullptr
     const long long* __restrict__ anchor_id_ptr, // [1] int64
-    long long* __restrict__ out_draft_ids,       // [N_pos] int64
+    long long* __restrict__ out_draft_ids,       // [N_pos] or [2 * N_pos] int64 (when write_conf != 0)
     const bf16_t* __restrict__ logits_bf16,      // [N_pos, V_stride] for out-of-topK PLD symbol injection
     const int* __restrict__ step0_bm,            // [n_bm_words] or nullptr
     const int* __restrict__ has_bm_ptr,          // [1] or nullptr
@@ -270,12 +270,14 @@ extern "C" __global__ void dflash2_merge_and_select_kernel(
     int n_bm_words,
     int V_stride,
     float out_mult,
-    float softcap
+    float softcap,
+    int write_conf
 ) {
     __shared__ float s_wval[8];
     __shared__ int s_widx[8];
     __shared__ float s_uval[32];
     __shared__ int s_uid[32];
+    __shared__ float s_sc[32];
     __shared__ long long s_pred_id;
     __shared__ int s_pld_len;
     __shared__ int s_pld_alive;
@@ -403,6 +405,9 @@ extern "C" __global__ void dflash2_merge_and_select_kernel(
             if (tid == 0) {
                 const int chosen0 = s_uid[0];
                 out_draft_ids[pos] = (long long)chosen0;
+                if (write_conf) {
+                    out_draft_ids[N_pos + pos] = 1000LL;
+                }
                 if (s_pld_alive && (pos >= s_pld_len || chosen0 != (int)pld_ctrl_ptr[2 + pos])) {
                     s_pld_alive = 0;
                 }
@@ -440,6 +445,7 @@ extern "C" __global__ void dflash2_merge_and_select_kernel(
                 float tot = 0.0f;
                 for (int w = 0; w < 8; ++w) tot += s_wval[w];
                 const float sc = s_uval[k] + tot;
+                s_sc[k] = sc;
                 if (sc > best_score) {
                     best_score = sc;
                     best_cand = cid;
@@ -449,9 +455,23 @@ extern "C" __global__ void dflash2_merge_and_select_kernel(
         }
 
         if (tid == 0) {
+            const bool pld_hit = (s_pld_alive && pos < s_pld_len && best_cand == (int)pld_ctrl_ptr[2 + pos]);
+            if (write_conf) {
+                int conf_milli = 1000;
+                if (!pld_hit && top_k > 1) {
+                    float denom = 0.0f;
+                    for (int k = 0; k < top_k; ++k) {
+                        denom += expf(s_sc[k] - best_score);
+                    }
+                    conf_milli = (int)(1000.0f / fmaxf(denom, 1.0f) + 0.5f);
+                    if (conf_milli < 1) conf_milli = 1;
+                    else if (conf_milli > 1000) conf_milli = 1000;
+                }
+                out_draft_ids[N_pos + pos] = (long long)conf_milli;
+            }
             s_pred_id = (long long)best_cand;
             out_draft_ids[pos] = (long long)best_cand;
-            if (s_pld_alive && (pos >= s_pld_len || best_cand != (int)pld_ctrl_ptr[2 + pos])) {
+            if (s_pld_alive && !pld_hit) {
                 s_pld_alive = 0;
             }
         }
@@ -987,8 +1007,10 @@ class DFlash2DraftModule(nn.Module):
         self.max_seq_cap: int = 0
         self.cur_seq_len: int = 0
 
-        # CUDA Graph state for fixed-width block drafting (`block_size`) and `O(1)` context KV commit (`1..block_size`)
+        # CUDA Graph state for multi-width block drafting (`B_eff in {4, 6, 8, 10, 12}`) and `O(1)` context KV commit (`1..block_size`)
         self._graph: Optional[torch.cuda.CUDAGraph] = None
+        self._graph_pool: Any = None
+        self._width_plans: Dict[int, Dict[str, Any]] = {}
         self._commit_plans: Dict[int, Tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._stat_noise_emb: Optional[torch.Tensor] = None
         self._stat_pos_ids: Optional[torch.Tensor] = None
@@ -1004,6 +1026,16 @@ class DFlash2DraftModule(nn.Module):
         self._stat_step0_bm_i32: Optional[torch.Tensor] = None
         self._stat_has_bm_i32: Optional[torch.Tensor] = None
         self._bm_was_active: bool = False
+        self.survival_gate_enabled: bool = os.environ.get("TMMU_DFLASH_SURVIVAL_GATE", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        self.survival_min_cum: float = float(os.environ.get("TMMU_DFLASH_MIN_SURVIVAL", "0.0025"))
+        self.survival_min_tok_milli: int = int(
+            round(float(os.environ.get("TMMU_DFLASH_MIN_TOK_PROB", "0.080")) * 1000.0)
+        )
         self._done_event: Optional[torch.cuda.Event] = (
             torch.cuda.Event() if (torch.cuda.is_available() and self.device.type == "cuda") else None
         )
@@ -1175,10 +1207,12 @@ class DFlash2DraftModule(nn.Module):
             self.block_size = clamped
             self.max_draft_tokens = clamped - 1
             self._graph = None
+            self._width_plans.clear()
         return self.block_size
 
     def invalidate_graph(self) -> None:
         self._graph = None
+        self._width_plans.clear()
         self._commit_plans.clear()
 
     def release(self) -> None:
@@ -1329,8 +1363,10 @@ class DFlash2DraftModule(nn.Module):
             _run_commit()
         cap_stream.synchronize()
 
+        if self._graph_pool is None:
+            self._graph_pool = torch.cuda.graph_pool_handle()
         g_c = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g_c, stream=cap_stream):
+        with torch.cuda.graph(g_c, pool=self._graph_pool, stream=cap_stream):
             _run_commit()
         torch.cuda.current_stream(self.device).wait_stream(cap_stream)
 
@@ -1434,10 +1470,12 @@ class DFlash2DraftModule(nn.Module):
             total_cands = num_chunks * eff_top_k
             if (
                 self._stat_part_vals is None
-                or tuple(self._stat_part_vals.shape) != (K_draft, total_cands)
+                or int(self._stat_part_vals.shape[0]) < K_draft
+                or int(self._stat_part_vals.shape[1]) != total_cands
             ):
-                self._stat_part_vals = torch.empty((K_draft, total_cands), dtype=torch.float32, device=self.device)
-                self._stat_part_ids = torch.empty((K_draft, total_cands), dtype=torch.int32, device=self.device)
+                cap_k = max(K_draft, self.max_draft_tokens)
+                self._stat_part_vals = torch.empty((cap_k, total_cands), dtype=torch.float32, device=self.device)
+                self._stat_part_ids = torch.empty((cap_k, total_cands), dtype=torch.int32, device=self.device)
 
             h_sel: Optional[torch.Tensor] = None
             if self.has_selector and self.selector_hidden_proj is not None:
@@ -1502,7 +1540,8 @@ class DFlash2DraftModule(nn.Module):
             c_rk = ctypes.c_int(self.selector_rank)
             c_voc = ctypes.c_int(self.vocab_size)
             c_has = ctypes.c_int(1 if self.has_selector else 0)
-            args2 = (ctypes.c_void_p * 21)(
+            c_wconf = ctypes.c_int(1 if int(out_ids_gpu_i64.numel()) >= 2 * K_draft else 0)
+            args2 = (ctypes.c_void_p * 22)(
                 ctypes.cast(ctypes.byref(p_pv), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(p_pi), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(p_hs), ctypes.c_void_p),
@@ -1524,6 +1563,7 @@ class DFlash2DraftModule(nn.Module):
                 ctypes.cast(ctypes.byref(c_vs), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(c_om), ctypes.c_void_p),
                 ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_wconf), ctypes.c_void_p),
             )
             r2 = libcuda.cuLaunchKernel(
                 kd["dflash2_merge_and_select_kernel"].func,
@@ -1579,7 +1619,9 @@ class DFlash2DraftModule(nn.Module):
                 chosen_no_sel.append(best_id)
                 if pld_alive and (pos >= pld_len or pld_ctrl_gpu_i64 is None or best_id != int(pld_ctrl_gpu_i64[2 + pos].item())):
                     pld_alive = False
-            out_ids_gpu_i64.copy_(torch.tensor(chosen_no_sel, dtype=torch.long, device=self.device))
+            out_ids_gpu_i64[:K_draft].copy_(torch.tensor(chosen_no_sel, dtype=torch.long, device=self.device))
+            if int(out_ids_gpu_i64.numel()) >= 2 * K_draft:
+                out_ids_gpu_i64[K_draft : 2 * K_draft].fill_(1000)
             return
         unary, cands = torch.topk(lg, self.selector_top_k, dim=-1)
         h_p = self.selector_hidden_proj(draft_hidden).float()
@@ -1588,6 +1630,7 @@ class DFlash2DraftModule(nn.Module):
         assert pred_tbl is not None and succ_tbl is not None
         pred_id = int(anchor_id_gpu_i64.item())
         chosen: List[int] = []
+        confs: List[int] = []
         for pos in range(K_draft):
             u_pos = unary[0, pos].clone()
             c_pos = cands[0, pos].clone()
@@ -1612,30 +1655,67 @@ class DFlash2DraftModule(nn.Module):
             best_idx = int(sc.argmax(dim=-1).item())
             pred_id = int(c_pos[best_idx].item())
             chosen.append(pred_id)
-            if pld_alive and (pos >= pld_len or pld_ctrl_gpu_i64 is None or pred_id != int(pld_ctrl_gpu_i64[2 + pos].item())):
+            pld_hit = bool(
+                pld_alive and pos < pld_len and pld_ctrl_gpu_i64 is not None and pred_id == int(pld_ctrl_gpu_i64[2 + pos].item())
+            )
+            if pld_hit or self.selector_top_k <= 1:
+                confs.append(1000)
+            else:
+                p_win = float(torch.softmax(sc, dim=-1)[best_idx].item())
+                confs.append(max(1, min(1000, int(round(p_win * 1000.0)))))
+            if pld_alive and not pld_hit:
                 pld_alive = False
-        out_ids_gpu_i64.copy_(torch.tensor(chosen, dtype=torch.long, device=self.device))
+        out_ids_gpu_i64[:K_draft].copy_(torch.tensor(chosen, dtype=torch.long, device=self.device))
+        if int(out_ids_gpu_i64.numel()) >= 2 * K_draft:
+            out_ids_gpu_i64[K_draft : 2 * K_draft].copy_(torch.tensor(confs, dtype=torch.long, device=self.device))
 
-    def _run_block_forward_on_statics(self) -> None:
-        assert self._stat_noise_emb is not None and self._stat_pos_ids is not None
+    def _ensure_shared_draft_statics(self) -> None:
+        if self._stat_past_len_i32 is None:
+            self._stat_past_len_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            self._stat_anchor_i64 = torch.zeros((1,), dtype=torch.long, device=self.device)
+            n_bm_words = (self.vocab_size + 31) // 32
+            self._stat_step0_bm_i32 = torch.zeros((n_bm_words,), dtype=torch.int32, device=self.device)
+            self._stat_has_bm_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            self._bm_was_active = False
+
+        lm_head = self._get_lm_head()
+        out_f = int(getattr(lm_head, "out_features", self.vocab_size))
+        v_valid = min(out_f, self.vocab_size)
+        eff_k = self.selector_top_k if self.has_selector else 1
+        n_chunks = (v_valid + 2047) // 2048
+        total_cands = n_chunks * eff_k
+        max_k = max(1, self.max_draft_tokens)
+        if (
+            self._stat_part_vals is None
+            or int(self._stat_part_vals.shape[0]) < max_k
+            or int(self._stat_part_vals.shape[1]) != total_cands
+        ):
+            self._stat_part_vals = torch.empty((max_k, total_cands), dtype=torch.float32, device=self.device)
+            self._stat_part_ids = torch.empty((max_k, total_cands), dtype=torch.int32, device=self.device)
+
+    def _run_width_plan_forward(self, plan: Dict[str, Any]) -> None:
         assert self._stat_past_len_i32 is not None and self._stat_anchor_i64 is not None
-        assert self._stat_ctrl_gpu is not None
-        assert self._stat_out_ids_gpu is not None and self._stat_out_ids_pin is not None
+        B_eff = int(plan["B_eff"])
+        noise_emb: torch.Tensor = plan["noise_emb"]
+        pos_ids: torch.Tensor = plan["pos_ids"]
+        ctrl_gpu: torch.Tensor = plan["ctrl_gpu"]
+        pld_ctrl_gpu: torch.Tensor = plan["pld_ctrl_gpu"]
+        out_ids_gpu: torch.Tensor = plan["out_ids_gpu"]
+        out_ids_pin: torch.Tensor = plan["out_ids_pin"]
 
-        B_blk = self.block_size
-        self._stat_past_len_i32.copy_(self._stat_ctrl_gpu[:1].to(torch.int32))
-        self._stat_anchor_i64.copy_(self._stat_ctrl_gpu[1:2])
-        self._stat_pos_ids[0].copy_(self._stat_ctrl_gpu[2 : 2 + B_blk])
+        self._stat_past_len_i32.copy_(ctrl_gpu[:1].to(torch.int32))
+        self._stat_anchor_i64.copy_(ctrl_gpu[1:2])
+        pos_ids[0].copy_(ctrl_gpu[2 : 2 + B_eff])
 
         emb = self._get_embed_tokens()
         if not hasattr(emb, "lookup_into_gpu"):
             anc_emb = emb(self._stat_anchor_i64.view(1, 1)).to(dtype=self.dtype)
             if self.input_embedding_scale != 1.0:
                 anc_emb = anc_emb * self.input_embedding_scale
-            self._stat_noise_emb[:, :1, :].copy_(anc_emb)
+            noise_emb[:, :1, :].copy_(anc_emb)
 
-        h = self._stat_noise_emb
-        cos_blk, sin_blk = self._compute_rope(self._stat_pos_ids)
+        h = noise_emb
+        cos_blk, sin_blk = self._compute_rope(pos_ids)
         for idx in range(self.num_layers):
             lyr: _DFlash2Layer = self.layers[idx]  # type: ignore[assignment]
             h = lyr.forward_block(
@@ -1653,80 +1733,122 @@ class DFlash2DraftModule(nn.Module):
             draft_hidden=h_draft,
             logits=logits,
             anchor_id_gpu_i64=self._stat_anchor_i64,
-            out_ids_gpu_i64=self._stat_out_ids_gpu,
+            out_ids_gpu_i64=out_ids_gpu,
             step0_bm_gpu_i32=self._stat_step0_bm_i32,
             has_bm_gpu_i32=self._stat_has_bm_i32,
-            pld_ctrl_gpu_i64=self._stat_pld_ctrl_gpu,
+            pld_ctrl_gpu_i64=pld_ctrl_gpu,
         )
-        self._stat_out_ids_pin.copy_(self._stat_out_ids_gpu, non_blocking=True)
+        out_ids_pin.copy_(out_ids_gpu, non_blocking=True)
 
-    def _capture_draft_graph(self) -> None:
-        B_blk = self.block_size
-        K_draft = self.max_draft_tokens
+    def _capture_draft_graph_for_width(self, B_eff: int) -> Dict[str, Any]:
+        B_eff = max(2, min(self.block_size, int(B_eff)))
+        K_eff = B_eff - 1
         mask_emb = self._ensure_mask_embed()
+        self._ensure_shared_draft_statics()
 
-        self._stat_noise_emb = mask_emb.expand(1, B_blk, self.hidden_size).clone().contiguous()
-        self._stat_pos_ids = torch.arange(B_blk, dtype=torch.long, device=self.device).unsqueeze(0)
-        self._stat_past_len_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        self._stat_anchor_i64 = torch.zeros((1,), dtype=torch.long, device=self.device)
-        # Control packet: `[past_len, anchor_id, pos_0 .. pos_{B_blk-1}, pld_len, pld_bonus_milli, hint_0 .. hint_{K_draft-1}]`
-        n_ctrl = 2 + B_blk + 2 + K_draft
-        self._stat_ctrl_pin = torch.zeros((n_ctrl,), dtype=torch.long, device="cpu").pin_memory()
-        self._stat_ctrl_gpu = torch.zeros((n_ctrl,), dtype=torch.long, device=self.device)
-        self._stat_pld_ctrl_gpu = self._stat_ctrl_gpu[2 + B_blk :]
-        self._stat_out_ids_gpu = torch.zeros((K_draft,), dtype=torch.long, device=self.device)
-        self._stat_out_ids_pin = torch.zeros((K_draft,), dtype=torch.long, device="cpu").pin_memory()
-        n_bm_words = (self.vocab_size + 31) // 32
-        self._stat_step0_bm_i32 = torch.zeros((n_bm_words,), dtype=torch.int32, device=self.device)
-        self._stat_has_bm_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        self._bm_was_active = False
+        noise_emb = mask_emb.expand(1, B_eff, self.hidden_size).clone().contiguous()
+        pos_ids = torch.arange(B_eff, dtype=torch.long, device=self.device).unsqueeze(0)
+        n_ctrl = 2 + B_eff + 2 + K_eff
+        ctrl_pin = torch.zeros((n_ctrl,), dtype=torch.long, device="cpu").pin_memory()
+        ctrl_gpu = torch.zeros((n_ctrl,), dtype=torch.long, device=self.device)
+        pld_ctrl_gpu = ctrl_gpu[2 + B_eff :]
+        # `[id_0 .. id_{K_eff-1}, conf_milli_0 .. conf_milli_{K_eff-1}]` in 1 single pinned D2H buffer!
+        out_ids_gpu = torch.zeros((2 * K_eff,), dtype=torch.long, device=self.device)
+        out_ids_pin = torch.zeros((2 * K_eff,), dtype=torch.long, device="cpu").pin_memory()
 
-        # Pre-allocate Top-K workspace BEFORE entering CUDA Graph capture!
-        lm_head = self._get_lm_head()
-        out_f = int(getattr(lm_head, "out_features", self.vocab_size))
-        v_valid = min(out_f, self.vocab_size)
-        eff_k = self.selector_top_k if self.has_selector else 1
-        n_chunks = (v_valid + 2047) // 2048
-        self._stat_part_vals = torch.empty((K_draft, n_chunks * eff_k), dtype=torch.float32, device=self.device)
-        self._stat_part_ids = torch.empty((K_draft, n_chunks * eff_k), dtype=torch.int32, device=self.device)
+        plan: Dict[str, Any] = {
+            "B_eff": B_eff,
+            "K_eff": K_eff,
+            "noise_emb": noise_emb,
+            "pos_ids": pos_ids,
+            "ctrl_pin": ctrl_pin,
+            "ctrl_gpu": ctrl_gpu,
+            "pld_ctrl_gpu": pld_ctrl_gpu,
+            "out_ids_gpu": out_ids_gpu,
+            "out_ids_pin": out_ids_pin,
+            "graph": None,
+        }
 
-        # Snapshot KV slots `[safe_past : safe_past + B_blk]` so capture is 100% side-effect free
-        safe_past = min(int(self.cur_seq_len), max(0, self.max_seq_cap - B_blk - 1))
+        safe_past = min(int(self.cur_seq_len), max(0, self.max_seq_cap - B_eff - 1))
         kv_snaps = [
             (
-                self.k_bufs[i][:, :, safe_past : safe_past + B_blk, :].clone(),
-                self.v_bufs[i][:, :, safe_past : safe_past + B_blk, :].clone(),
+                self.k_bufs[i][:, :, safe_past : safe_past + B_eff, :].clone(),
+                self.v_bufs[i][:, :, safe_past : safe_past + B_eff, :].clone(),
             )
             for i in range(self.num_layers)
         ]
 
-        self._stat_ctrl_gpu[0] = safe_past
-        self._stat_ctrl_gpu[1] = 1
-        self._stat_ctrl_gpu[2 : 2 + B_blk].copy_(
-            torch.arange(safe_past, safe_past + B_blk, dtype=torch.long, device=self.device)
+        ctrl_gpu[0] = safe_past
+        ctrl_gpu[1] = 1
+        ctrl_gpu[2 : 2 + B_eff].copy_(
+            torch.arange(safe_past, safe_past + B_eff, dtype=torch.long, device=self.device)
         )
 
-        # Ensure NVRTC modules and shared `lm_head` launchers are compiled/bound outside capture
+        lm_head = self._get_lm_head()
         _get_dflash2_kernels(self.device)
         if hasattr(lm_head, "_bound_ready") and not getattr(lm_head, "_bound_ready", False):
             lm_head._init_cuda_launcher()
 
+        if self._graph_pool is None:
+            self._graph_pool = torch.cuda.graph_pool_handle()
+
         cap_stream = torch.cuda.Stream(device=self.device)
         cap_stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(cap_stream):
-            self._run_block_forward_on_statics()
+            self._run_width_plan_forward(plan)
         cap_stream.synchronize()
 
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=cap_stream):
-            self._run_block_forward_on_statics()
+        with torch.cuda.graph(g, pool=self._graph_pool, stream=cap_stream):
+            self._run_width_plan_forward(plan)
         torch.cuda.current_stream(self.device).wait_stream(cap_stream)
 
         for i, (ks, vs) in enumerate(kv_snaps):
-            self.k_bufs[i][:, :, safe_past : safe_past + B_blk, :].copy_(ks)
-            self.v_bufs[i][:, :, safe_past : safe_past + B_blk, :].copy_(vs)
+            self.k_bufs[i][:, :, safe_past : safe_past + B_eff, :].copy_(ks)
+            self.v_bufs[i][:, :, safe_past : safe_past + B_eff, :].copy_(vs)
 
-        self._graph = g
+        plan["graph"] = g
+        self._width_plans[B_eff] = plan
+        if B_eff == self.block_size:
+            self._graph = g
+            self._stat_noise_emb = noise_emb
+            self._stat_pos_ids = pos_ids
+            self._stat_ctrl_pin = ctrl_pin
+            self._stat_ctrl_gpu = ctrl_gpu
+            self._stat_pld_ctrl_gpu = pld_ctrl_gpu
+            self._stat_out_ids_gpu = out_ids_gpu
+            self._stat_out_ids_pin = out_ids_pin
+        return plan
+
+    def _capture_draft_graph(self) -> None:
+        self._capture_draft_graph_for_width(self.block_size)
+
+    def _apply_survival_tail_gate(
+        self,
+        ids: List[int],
+        confs_milli: List[int],
+        k_req: int,
+    ) -> List[int]:
+        """Prunes doomed low-survival tail draft tokens (snapping to warm target ladder widths `{5, 7, 9, 11}`)."""
+        if k_req <= 5 or len(ids) <= 5 or len(confs_milli) < k_req:
+            return ids[:k_req]
+        min_cum = self.survival_min_cum
+        min_tok = self.survival_min_tok_milli
+        if min_cum <= 0.0 and min_tok <= 0:
+            return ids[:k_req]
+        cum_p = 1.0
+        raw_keep = k_req
+        for j in range(k_req):
+            cm = int(confs_milli[j])
+            cum_p *= max(0.001, min(1.0, float(cm) * 0.001))
+            if j >= 5 and (cm < min_tok or cum_p < min_cum):
+                raw_keep = j
+                break
+        if raw_keep >= k_req:
+            return ids[:k_req]
+        # Snap UP to even target block-width ladder `{6, 8, 10, 12}` -> `k_keep in {5, 7, 9, 11}` (0 new target graphs!)
+        k_keep = min(k_req, max(5, ((raw_keep + 1) // 2) * 2 - 1))
+        return ids[:k_keep]
 
     @torch.no_grad()
     def draft_block(
@@ -1737,19 +1859,27 @@ class DFlash2DraftModule(nn.Module):
         step0_bitmask_gpu: Optional[torch.Tensor] = None,
         pld_hint_ids: Optional[Sequence[int]] = None,
         pld_logit_bonus: float = 0.0,
+        enable_survival_gate: bool = False,
     ) -> List[int]:
-        """Drafts up to `block_size - 1` parallel continuation tokens in 1 CUDA-Graphed forward pass."""
+        """Drafts up to `block_size - 1` parallel continuation tokens in 1 width-matched CUDA-Graphed forward pass."""
         k_req = self.max_draft_tokens if max_draft_tokens is None else min(int(max_draft_tokens), self.max_draft_tokens)
         if k_req <= 0:
             return []
 
-        B_blk = self.block_size
-        K_draft = self.max_draft_tokens
-        self.ensure_kv_capacity(self.cur_seq_len + B_blk + 16)
+        is_all_causal = all(getattr(lyr, "is_causal", True) for lyr in self.layers)
+        if is_all_causal:
+            # Snap causal DFlash2 graph width tightly to `{4, 6, 8, 10, 12}` (`K_eff in {3, 5, 7, 9, 11}`) instead of always running `block_size=12`!
+            k_bucket = min(self.max_draft_tokens, max(3, ((k_req + 1) // 2) * 2 - 1))
+            B_eff = min(self.block_size, k_bucket + 1)
+        else:
+            B_eff = self.block_size
+        K_eff = B_eff - 1
+
+        self.ensure_kv_capacity(self.cur_seq_len + self.block_size + 16)
         mask_emb = self._ensure_mask_embed()
 
         pld_slice: List[int] = (
-            [int(x) for x in pld_hint_ids[:K_draft]] if (pld_hint_ids and pld_logit_bonus > 0.0) else []
+            [int(x) for x in pld_hint_ids[:K_eff]] if (pld_hint_ids and pld_logit_bonus > 0.0) else []
         )
         pld_len = len(pld_slice)
         pld_bonus_milli = int(round(float(pld_logit_bonus) * 1000.0)) if pld_len > 0 else 0
@@ -1759,16 +1889,13 @@ class DFlash2DraftModule(nn.Module):
             and self.device.type == "cuda"
             and torch.cuda.is_available()
             and self.dtype == torch.bfloat16
-            and all(getattr(lyr, "is_causal", True) for lyr in self.layers)
+            and is_all_causal
         )
         if can_graph:
-            if self._graph is None:
-                self._capture_draft_graph()
-            assert self._graph is not None
-            assert self._stat_noise_emb is not None and self._stat_pos_ids is not None
-            assert self._stat_past_len_i32 is not None and self._stat_anchor_i64 is not None
-            assert self._stat_ctrl_pin is not None and self._stat_ctrl_gpu is not None
-            assert self._stat_out_ids_pin is not None and self._done_event is not None
+            plan = self._width_plans.get(B_eff)
+            if plan is None:
+                plan = self._capture_draft_graph_for_width(B_eff)
+            assert self._done_event is not None
             assert self._stat_step0_bm_i32 is not None and self._stat_has_bm_i32 is not None
 
             if step0_bitmask_gpu is not None:
@@ -1783,25 +1910,36 @@ class DFlash2DraftModule(nn.Module):
                 self._stat_has_bm_i32.zero_()
                 self._bm_was_active = False
 
-            # Slot 0 holds `embed(anchor_tok_id)`; slots `1..B_blk-1` permanently hold `embed(mask_token_id)`!
-            if hasattr(self._get_embed_tokens(), "lookup_into_gpu"):
-                self._lookup_embed_row_into(int(anchor_tok_id), self._stat_noise_emb[:, :1, :])
-            plen = int(self.cur_seq_len)
-            padded_hints = pld_slice + [-1] * (K_draft - pld_len)
-            pkt = [plen, int(anchor_tok_id), *[plen + j for j in range(B_blk)], pld_len, pld_bonus_milli, *padded_hints]
-            self._stat_ctrl_pin.copy_(torch.tensor(pkt, dtype=torch.long))
-            self._stat_ctrl_gpu.copy_(self._stat_ctrl_pin, non_blocking=True)
+            noise_emb: torch.Tensor = plan["noise_emb"]
+            ctrl_pin: torch.Tensor = plan["ctrl_pin"]
+            ctrl_gpu: torch.Tensor = plan["ctrl_gpu"]
+            out_ids_pin: torch.Tensor = plan["out_ids_pin"]
+            g_w: torch.cuda.CUDAGraph = plan["graph"]
 
-            self._graph.replay()
+            if hasattr(self._get_embed_tokens(), "lookup_into_gpu"):
+                self._lookup_embed_row_into(int(anchor_tok_id), noise_emb[:, :1, :])
+            plen = int(self.cur_seq_len)
+            padded_hints = pld_slice + [-1] * (K_eff - pld_len)
+            pkt = [plen, int(anchor_tok_id), *[plen + j for j in range(B_eff)], pld_len, pld_bonus_milli, *padded_hints]
+            ctrl_pin.copy_(torch.tensor(pkt, dtype=torch.long))
+            ctrl_gpu.copy_(ctrl_pin, non_blocking=True)
+
+            g_w.replay()
             self._done_event.record(torch.cuda.current_stream(self.device))
             self._done_event.synchronize()
-            return [int(x) for x in self._stat_out_ids_pin[:k_req].tolist()]
+            raw_out = [int(x) for x in out_ids_pin.tolist()]
+            ids_out = raw_out[:k_req]
+            if enable_survival_gate:
+                return self._apply_survival_tail_gate(ids_out, raw_out[K_eff : K_eff + k_req], k_req)
+            return ids_out
 
         # Eager execution path (CPU / bidirectional DFlash v1 / unit tests)
-        noise = mask_emb.expand(1, B_blk, self.hidden_size).clone()
+        B_eag = (k_req + 1) if is_all_causal else self.block_size
+        K_eag = B_eag - 1
+        noise = mask_emb.expand(1, B_eag, self.hidden_size).clone()
         self._lookup_embed_row_into(int(anchor_tok_id), noise[:, :1, :])
         plen = int(self.cur_seq_len)
-        pos_ids = torch.arange(plen, plen + B_blk, dtype=torch.long, device=self.device).unsqueeze(0)
+        pos_ids = torch.arange(plen, plen + B_eag, dtype=torch.long, device=self.device).unsqueeze(0)
         past_i32 = torch.tensor([plen], dtype=torch.int32, device=self.device)
         cos_blk, sin_blk = self._compute_rope(pos_ids)
         h = noise
@@ -1811,18 +1949,28 @@ class DFlash2DraftModule(nn.Module):
         h_draft = self._rmsnorm(h[:, 1:, :], self.norm_w)
         logits = self._get_lm_head()(h_draft)
         anc_gpu = torch.tensor([int(anchor_tok_id)], dtype=torch.long, device=self.device)
-        out_gpu = torch.empty((self.max_draft_tokens,), dtype=torch.long, device=self.device)
+        out_gpu = torch.empty((2 * K_eag,), dtype=torch.long, device=self.device)
         bm_eager = (
             step0_bitmask_gpu.view(-1).to(device=self.device, dtype=torch.int32)
             if step0_bitmask_gpu is not None
             else None
         )
+        pld_eag_slice = pld_slice[:K_eag]
+        pld_eag_len = len(pld_eag_slice)
         pld_eager = (
-            torch.tensor([pld_len, pld_bonus_milli, *(pld_slice + [-1] * (K_draft - pld_len))], dtype=torch.long, device=self.device)
-            if pld_len > 0
+            torch.tensor(
+                [pld_eag_len, pld_bonus_milli, *(pld_eag_slice + [-1] * (K_eag - pld_eag_len))],
+                dtype=torch.long,
+                device=self.device,
+            )
+            if pld_eag_len > 0
             else None
         )
         self._select_candidates_cuda_or_torch(
             h_draft, logits, anc_gpu, out_gpu, step0_bm_gpu_i32=bm_eager, pld_ctrl_gpu_i64=pld_eager
         )
-        return [int(x) for x in out_gpu[:k_req].tolist()]
+        raw_eag = [int(x) for x in out_gpu.tolist()]
+        ids_eag = raw_eag[:k_req]
+        if enable_survival_gate:
+            return self._apply_survival_tail_gate(ids_eag, raw_eag[K_eag : K_eag + k_req], k_req)
+        return ids_eag

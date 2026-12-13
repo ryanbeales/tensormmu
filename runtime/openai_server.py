@@ -2028,6 +2028,7 @@ class TensorMMUEngine:
                                     step0_bitmask_gpu=step0_bm_gpu,
                                     pld_hint_ids=cand_pld if pld_bonus > 0.0 else None,
                                     pld_logit_bonus=pld_bonus,
+                                    enable_survival_gate=self.dflash_drafter.survival_gate_enabled,
                                 )
                                 if draft_toks:
                                     draft_source = "dflash"
@@ -2317,8 +2318,13 @@ class TensorMMUEngine:
                 del eager_aux_step
 
                 last_valid_pos = max(0, valid_kv_added - 1)
-                h_verified = h_step_all[:, last_valid_pos : last_valid_pos + 1, :].clone()
-                if c_ema.shape[-1] == h_step_all.shape[-1]:
+                h_slice_v = h_step_all[:, last_valid_pos : last_valid_pos + 1, :]
+                h_verified = (
+                    h_slice_v.clone()
+                    if (self.draft_head is not None or self.native_mtp is not None)
+                    else h_slice_v
+                )
+                if self.draft_head is not None and c_ema.shape[-1] == h_step_all.shape[-1]:
                     for pos_i in range(max(1, valid_kv_added)):
                         c_ema.mul_(0.75).add_(h_step_all[:, pos_i : pos_i + 1, :], alpha=0.25)
                 cur_demand_misses = sum(int(getattr(m.tlb_cache, "_demand_misses", 0)) for m in self.paged_layers.values())

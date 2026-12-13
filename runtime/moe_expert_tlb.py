@@ -463,6 +463,19 @@ class GPUExpertTLBCache(nn.Module):
         )
         self.l1_bits: int = 3 if (req_l1_bits == 3 and self.wina_layout is not None and self.wina_layout.bits == 3) else 4
         self.l1_page_bytes: int = int(self.wina_layout.page_bytes) if self.l1_bits == 3 and self.wina_layout is not None else self.bytes_per_page
+        self._rht64_requested: bool = os.environ.get("TMMU_W3A8_RHT64", "1").strip().lower() not in (
+            "0",
+            "false",
+            "off",
+            "no",
+        )
+        self._dp4a_requested: bool = os.environ.get("TMMU_MOE_DP4A", "1").strip().lower() not in (
+            "0",
+            "false",
+            "off",
+            "no",
+        )
+        self._dp4a_min_m_cfg: int = max(1, int(os.environ.get("TMMU_MOE_DP4A_MIN_M", "1")))
 
         if expert_freq_rank is not None:
             self.freq_rank_list: List[int] = [int(x) for x in expert_freq_rank.detach().cpu().tolist()]
@@ -814,6 +827,22 @@ class GPUExpertTLBCache(nn.Module):
             "distinct_pages": float(len(self._distinct_pages)),
         }
 
+    @property
+    def rht64_enabled(self) -> bool:
+        """True when all L1 `W3A8` (`3-bit`) expert pages are stored with `RHT64` orthogonal Hadamard outlier rotation."""
+        return (
+            self._rht64_requested
+            and self._dp4a_requested
+            and self._dp4a_min_m_cfg == 1
+            and self.l1_bits == 3
+            and self.wina_layout is not None
+            and self.wina_layout.bits == 3
+            and self.tlb_slots >= self.num_experts
+            and self.layout.group_size == 64
+            and (self.layout.d_model % 64) == 0
+            and self.device.type == "cuda"
+        )
+
     def _write_staged_to_l1(self, slot: int, src: torch.Tensor) -> None:
         """Copies `src` into `tlb_pages[slot]`, repacking INT4 -> UINT3-WINA via fused CUDA kernel (`~8 us`) if `l1_bits == 3`."""
         if self.l1_bits == 3 and self.wina_layout is not None and int(src.numel()) != self.l1_page_bytes:
@@ -825,7 +854,13 @@ class GPUExpertTLBCache(nn.Module):
                     ws.ensure_capacity(self.layout.d_model, self.layout.d_ffn, self.bytes_per_page)
                 scratch = ws.repack_u4_scratch[: self.bytes_per_page]
                 scratch.copy_(src, non_blocking=True)
-                launch_repack_u4_page_to_wina_q3_cuda(scratch, self.tlb_pages[slot], self.layout, self.wina_layout)
+                launch_repack_u4_page_to_wina_q3_cuda(
+                    scratch,
+                    self.tlb_pages[slot],
+                    self.layout,
+                    self.wina_layout,
+                    use_rht64=self.rht64_enabled,
+                )
                 return
             q3_gpu = repack_uint4_page_to_wina_q3(
                 src, self.layout, self.wina_layout, self.device, lut_uint4=self._l2_lut_uint4, keep_on_gpu=True
@@ -1922,6 +1957,7 @@ class SparseMoETLBExperts(nn.Module):
                         w_sorted_gpu=w_sorted_gpu,
                         out_acc_f32=tc_acc_f32,
                         wina_gpu_ptr=self.tlb_cache.tlb_pages.data_ptr(),
+                        use_rht64=self.tlb_cache.rht64_enabled,
                     )
                 if wina_stage_spans:
                     assert l2_wina_pages is not None and wina_lay is not None
@@ -2031,6 +2067,7 @@ class SparseMoETLBExperts(nn.Module):
         wina_gpu_ptr: int,
         host_wina_pages: Optional[torch.Tensor] = None,
         stage_wina_2d: Optional[torch.Tensor] = None,
+        use_rht64: bool = False,
     ) -> None:
         """Executes grouped `UINT3`/`UINT4-WINA` prefill on `BF16` Tensor Cores (`torch.bmm`, ~5x faster than SIMT waves)."""
         assert self._cuda_launcher is not None
@@ -2089,6 +2126,7 @@ class SparseMoETLBExperts(nn.Module):
                     dn_bf16_ptr=dn_slab.data_ptr(),
                     num_pages=B_e,
                     src_slots=mapped_slots,
+                    use_rht64=use_rht64,
                 )
             else:
                 self._cuda_launcher.launch_dequant_wina_to_bf16(
@@ -2097,6 +2135,7 @@ class SparseMoETLBExperts(nn.Module):
                     dn_bf16_ptr=dn_slab.data_ptr(),
                     num_pages=B_e,
                     src_slots_gpu_ptr=int(all_slots_gpu[b_idx:].data_ptr()),
+                    use_rht64=use_rht64,
                 )
 
             starts_t = all_starts_gpu[b_idx : b_idx + B_e].unsqueeze(1)
@@ -2235,6 +2274,7 @@ class SparseMoETLBExperts(nn.Module):
                     l2_wina_dev_ptr=self.tlb_cache.l2_wina_dev_ptr,
                     wina_keep_ratio=self.tlb_cache.wina_keep_ratio,
                     l1_is_wina_q3=(self.tlb_cache.l1_bits == 3),
+                    l1_is_rht64=self.tlb_cache.rht64_enabled,
                 )
                 self.tlb_cache.record_compute_read(torch.cuda.current_stream(x_bf.device))
                 self._dispatch_queued_lookahead()

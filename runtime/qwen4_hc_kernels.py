@@ -346,6 +346,69 @@ extern "C" __global__ void qwen4_hc_residual_inject_kernel(
         ho_u4[v] = ov;
     }
 }
+
+// 5. Fused Tensor-Core `M >= 2` epilogue 1: `[M, R + hc]` raw GEMM -> `mw_low[M, R]` + `inj_out[M, hc]`
+extern "C" __global__ void qwen4_hc_act_split_kernel(
+    const bf16_t* __restrict__ dn_raw,     // [M, R_tot] where R_tot = R + (has_inj ? hc : 0)
+    bf16_t* __restrict__ mw_low_out,       // [M, R]
+    bf16_t* __restrict__ inj_out,          // [M, hc] or nullptr
+    int R,
+    int hc,
+    int has_inj
+) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int R_tot = R + (has_inj ? hc : 0);
+    if (row >= R_tot) return;
+    const int m = blockIdx.y;
+    const float inv_hc = 1.0f / (float)hc;
+    const float s = bf16_to_f32(__ldg(&dn_raw[(size_t)m * (size_t)R_tot + row]));
+    if (row < R) {
+        mw_low_out[(size_t)m * (size_t)R + row] = f32_to_bf16(silu_f(s * inv_hc));
+    } else if (has_inj) {
+        inj_out[(size_t)m * (size_t)hc + (row - R)] = f32_to_bf16(2.0f * sigmoid_f(s * inv_hc));
+    }
+}
+
+// 6. Fused Tensor-Core `M >= 2` epilogue 2: `up_raw[M, hc*D]` + `xn_in[M, hc*D]` -> `mixed_out[M, D]` (`uint4` vec8)
+extern "C" __global__ void qwen4_hc_gate_mix_mean_kernel(
+    const bf16_t* __restrict__ up_raw,     // [M, hc * D]
+    const bf16_t* __restrict__ xn_in,      // [M, hc * D]
+    bf16_t* __restrict__ mixed_out,        // [M, D]
+    int D,
+    int hc
+) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n_vec8 = D >> 3;
+    if (v >= n_vec8) return;
+    const int m = blockIdx.y;
+    const int HD = hc * D;
+    const float inv_hc = 1.0f / (float)hc;
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+
+    for (int s = 0; s < hc; ++s) {
+        const size_t base = (size_t)m * (size_t)HD + (size_t)s * (size_t)D;
+        const uint4 uv = __ldg(&((const uint4*)(up_raw + base))[v]);
+        const uint4 xv = __ldg(&((const uint4*)(xn_in + base))[v]);
+
+        s0 += bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sigmoid_f(bf16_to_f32((bf16_t)(uv.x & 0xFFFFU))))) * bf16_to_f32((bf16_t)(xv.x & 0xFFFFU))));
+        s1 += bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sigmoid_f(bf16_to_f32((bf16_t)(uv.x >> 16)))))     * bf16_to_f32((bf16_t)(xv.x >> 16))));
+        s2 += bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sigmoid_f(bf16_to_f32((bf16_t)(uv.y & 0xFFFFU))))) * bf16_to_f32((bf16_t)(xv.y & 0xFFFFU))));
+        s3 += bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sigmoid_f(bf16_to_f32((bf16_t)(uv.y >> 16)))))     * bf16_to_f32((bf16_t)(xv.y >> 16))));
+        s4 += bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sigmoid_f(bf16_to_f32((bf16_t)(uv.z & 0xFFFFU))))) * bf16_to_f32((bf16_t)(xv.z & 0xFFFFU))));
+        s5 += bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sigmoid_f(bf16_to_f32((bf16_t)(uv.z >> 16)))))     * bf16_to_f32((bf16_t)(xv.z >> 16))));
+        s6 += bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sigmoid_f(bf16_to_f32((bf16_t)(uv.w & 0xFFFFU))))) * bf16_to_f32((bf16_t)(xv.w & 0xFFFFU))));
+        s7 += bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sigmoid_f(bf16_to_f32((bf16_t)(uv.w >> 16)))))     * bf16_to_f32((bf16_t)(xv.w >> 16))));
+    }
+
+    uint4 ov;
+    ov.x = pack2_bf16(s0 * inv_hc, s1 * inv_hc);
+    ov.y = pack2_bf16(s2 * inv_hc, s3 * inv_hc);
+    ov.z = pack2_bf16(s4 * inv_hc, s5 * inv_hc);
+    ov.w = pack2_bf16(s6 * inv_hc, s7 * inv_hc);
+    ((uint4*)(mixed_out + (size_t)m * (size_t)D))[v] = ov;
+}
 """
 
 _HC_KERNELS_BY_DEVICE: Dict[int, Dict[str, Any]] = {}
@@ -369,12 +432,16 @@ def get_or_compile_qwen4_hc_kernels(device: torch.device) -> Dict[str, Any]:
             "qwen4_hc_down_inj_kernel",
             "qwen4_hc_up_mix_kernel",
             "qwen4_hc_residual_inject_kernel",
+            "qwen4_hc_act_split_kernel",
+            "qwen4_hc_gate_mix_mean_kernel",
         ]
         kd = _cuda_load_module(mod_bin, names)
         kd["libcuda"] = libcuda
-        # Static per-device 264 KB scratch buffers (100% CUDA-Graph-safe)
+        # Static per-device scratch buffers (100% CUDA-Graph-safe, zero per-step allocs)
         kd["xn_buf"] = torch.empty((MAX_FUSED_DECODE_TOKENS, 16384), dtype=torch.bfloat16, device=f"cuda:{dev_idx}")
         kd["mw_low_buf"] = torch.empty((MAX_FUSED_DECODE_TOKENS, 512), dtype=torch.bfloat16, device=f"cuda:{dev_idx}")
+        kd["dn_raw_buf"] = torch.empty((MAX_FUSED_DECODE_TOKENS, 544), dtype=torch.bfloat16, device=f"cuda:{dev_idx}")
+        kd["up_raw_buf"] = torch.empty((MAX_FUSED_DECODE_TOKENS, 16384), dtype=torch.bfloat16, device=f"cuda:{dev_idx}")
 
     _HC_KERNELS_BY_DEVICE[dev_idx] = kd
     return kd
@@ -394,18 +461,44 @@ class _FastQwen4HCLauncher:
         dev = mod.hc_norm.weight.device
         kd = get_or_compile_qwen4_hc_kernels(dev)
         self._libcuda = kd["libcuda"]
+        self._kd = kd
         self._fn_norm = kd["qwen4_hc_group_rmsnorm_kernel"].func
         self._fn_dn = kd["qwen4_hc_down_inj_kernel"].func
         self._fn_up = kd["qwen4_hc_up_mix_kernel"].func
+        self._fn_split = kd["qwen4_hc_act_split_kernel"].func
+        self._fn_gmix = kd["qwen4_hc_gate_mix_mean_kernel"].func
 
         norm_w = mod.hc_norm.weight
+        existing_fused = getattr(mod, "_tmmu_fused_dn_w", None)
+        if existing_fused is not None and existing_fused.device == dev:
+            self._fused_dn_w: Optional[torch.Tensor] = existing_fused.detach()
+        elif self.has_inj and not torch.cuda.is_current_stream_capturing():
+            fused_dn = torch.cat(
+                [mod.input_mix_weight_down.weight.detach(), mod.block_inject_weight.weight.detach()], dim=0
+            ).contiguous()
+            mod.input_mix_weight_down.weight = nn.Parameter(fused_dn[: self.R], requires_grad=False)
+            mod.block_inject_weight.weight = nn.Parameter(fused_dn[self.R :], requires_grad=False)
+            mod._tmmu_fused_dn_w = fused_dn
+            self._fused_dn_w = fused_dn.detach()
+        elif not self.has_inj:
+            self._fused_dn_w = mod.input_mix_weight_down.weight.detach()
+        else:
+            self._fused_dn_w = None
+
         down_w = mod.input_mix_weight_down.weight
         up_w = mod.input_mix_weight_up.weight
+        self._fused_dn_w_t: Optional[torch.Tensor] = (
+            self._fused_dn_w.t() if self._fused_dn_w is not None else None
+        )
+        self._up_w_t = up_w.detach().t()
         inj_w_ptr = mod.block_inject_weight.weight.data_ptr() if self.has_inj else 0
 
         self._x_ptr = ctypes.c_void_p(0)
         self._mixed_ptr = ctypes.c_void_p(0)
         self._inj_out_ptr = ctypes.c_void_p(0)
+        self._dn_raw_ptr = ctypes.c_void_p(0)
+        self._mw_low_ptr = ctypes.c_void_p(0)
+        self._up_raw_ptr = ctypes.c_void_p(0)
         self._M = ctypes.c_int(1)
         refs: List[Any] = []
 
@@ -435,9 +528,14 @@ class _FastQwen4HCLauncher:
             self._M, self.HD, self.R, self.hc, self.has_inj,
         ])
         self._args_up = _pack([kd["mw_low_buf"], kd["xn_buf"], up_w, self._mixed_ptr, self._M, self.D, self.R, self.hc])
+        self._args_split = _pack([self._dn_raw_ptr, self._mw_low_ptr, self._inj_out_ptr, self.R, self.hc, self.has_inj])
+        self._args_gmix = _pack([self._up_raw_ptr, kd["xn_buf"], self._mixed_ptr, self.D, self.hc])
         self._refs = refs
-        self._grid_dn = (self.R + (self.hc if self.has_inj else 0) + 7) // 8
+        self._r_tot = self.R + (self.hc if self.has_inj else 0)
+        self._grid_dn = (self._r_tot + 7) // 8
         self._grid_up = (self.D + 7) // 8
+        self._grid_split = (self._r_tot + 127) // 128
+        self._grid_gmix = ((self.D >> 3) + 127) // 128
 
     def launch(self, hyper_input: torch.Tensor) -> Any:
         orig_shape = hyper_input.shape[:-1]
@@ -454,8 +552,26 @@ class _FastQwen4HCLauncher:
 
         sh = torch.cuda.current_stream(dev)._as_parameter_
         r0 = self._libcuda.cuLaunchKernel(self._fn_norm, self.hc, M, 1, 256, 1, 1, 0, sh, self._args_norm, None)
-        r1 = self._libcuda.cuLaunchKernel(self._fn_dn, self._grid_dn, 1, 1, 256, 1, 1, 0, sh, self._args_dn, None)
-        r2 = self._libcuda.cuLaunchKernel(self._fn_up, self._grid_up, 1, 1, 256, 1, 1, 0, sh, self._args_up, None)
+
+        if M >= 2 and self._fused_dn_w_t is not None and self._r_tot <= 544 and self.HD <= 16384:
+            kd = self._kd
+            xn_2d = kd["xn_buf"].view(-1)[: M * self.HD].view(M, self.HD)
+            dn_2d = kd["dn_raw_buf"].view(-1)[: M * self._r_tot].view(M, self._r_tot)
+            mw_2d = kd["mw_low_buf"].view(-1)[: M * self.R].view(M, self.R)
+            up_2d = kd["up_raw_buf"].view(-1)[: M * self.HD].view(M, self.HD)
+
+            torch.mm(xn_2d, self._fused_dn_w_t, out=dn_2d)
+            self._dn_raw_ptr.value = dn_2d.data_ptr()
+            self._mw_low_ptr.value = mw_2d.data_ptr()
+            r1 = self._libcuda.cuLaunchKernel(self._fn_split, self._grid_split, M, 1, 128, 1, 1, 0, sh, self._args_split, None)
+
+            torch.mm(mw_2d, self._up_w_t, out=up_2d)
+            self._up_raw_ptr.value = up_2d.data_ptr()
+            r2 = self._libcuda.cuLaunchKernel(self._fn_gmix, self._grid_gmix, M, 1, 128, 1, 1, 0, sh, self._args_gmix, None)
+        else:
+            r1 = self._libcuda.cuLaunchKernel(self._fn_dn, self._grid_dn, 1, 1, 256, 1, 1, 0, sh, self._args_dn, None)
+            r2 = self._libcuda.cuLaunchKernel(self._fn_up, self._grid_up, 1, 1, 256, 1, 1, 0, sh, self._args_up, None)
+
         if (r0 | r1 | r2) != 0:
             raise RuntimeError(f"Qwen4 HC kernel launch failed: r=({r0},{r1},{r2})")
         if not self.has_inj:
