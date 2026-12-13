@@ -568,14 +568,14 @@ __device__ __forceinline__ bf16_t f32_to_bf16(float f) {
 }
 
 // Fused Online Flash-Sparse-QSA GQA Kernel (`0 B` mask/gather temp VRAM, ~64x faster at 48K-64K context).
-// Grid: (T, H_kv), Block: 256 threads (8 warps). Supports B=1, D in {128, 256}, 1 <= n_rep <= 8.
-// Writes `out` directly in HuggingFace attention layout `[1, T, H_q, D]`.
+// Grid: (T, H_kv, B), Block: 256 threads (8 warps). Supports any B >= 1, D in {128, 256}, 1 <= n_rep <= 8.
+// Writes `out` directly in HuggingFace attention layout `[B, T, H_q, D]`.
 extern "C" __global__ void qwen4_flash_sparse_qsa_gqa_kernel(
-    const bf16_t* __restrict__ q,          // [1, H_q, T, D]
-    const bf16_t* __restrict__ k,          // [1, H_kv, L, D]
-    const bf16_t* __restrict__ v,          // [1, H_kv, L, D]
-    const int* __restrict__ topk_idx,      // [1, T, K_sel]
-    bf16_t* __restrict__ out,              // [1, T, H_q, D]
+    const bf16_t* __restrict__ q,          // [B, H_q, T, D]
+    const bf16_t* __restrict__ k,          // [B, H_kv, L, D]
+    const bf16_t* __restrict__ v,          // [B, H_kv, L, D]
+    const int* __restrict__ topk_idx,      // [B, T, K_sel]
+    bf16_t* __restrict__ out,              // [B, T, H_q, D]
     int T,
     int L,
     int H_q,
@@ -586,7 +586,14 @@ extern "C" __global__ void qwen4_flash_sparse_qsa_gqa_kernel(
 ) {
     const int t = blockIdx.x;
     const int h_kv = blockIdx.y;
+    const int b = blockIdx.z;
     if (t >= T || h_kv >= H_kv) return;
+
+    q += (long long)b * H_q * T * D;
+    k += (long long)b * H_kv * L * D;
+    v += (long long)b * H_kv * L * D;
+    topk_idx += (long long)b * T * K_sel;
+    out += (long long)b * T * H_q * D;
 
     const int n_rep = H_q / H_kv;
     const int tid = threadIdx.x;
@@ -757,18 +764,18 @@ def get_or_compile_qwen4_qsa_kernel(device: torch.device) -> Dict[str, Any]:
 
 
 def qwen4_flash_sparse_qsa_gqa_cuda(
-    query_states: torch.Tensor,  # [1, H_q, T, D]
-    key_states: torch.Tensor,    # [1, H_kv, L, D]
-    value_states: torch.Tensor,  # [1, H_kv, L, D]
-    topk_indices: torch.Tensor,  # [1, T, K_sel]
+    query_states: torch.Tensor,  # [B, H_q, T, D]
+    key_states: torch.Tensor,    # [B, H_kv, L, D]
+    value_states: torch.Tensor,  # [B, H_kv, L, D]
+    topk_indices: torch.Tensor,  # [B, T, K_sel]
     scaling: float,
 ) -> torch.Tensor:
-    """Computes exact sparse QSA GQA attention in `[1, T, H_q, D]` with `0 B` mask/repeat_kv/SDPA temp VRAM."""
-    _, H_q, T, D = query_states.shape
+    """Computes exact sparse QSA GQA attention in `[B, T, H_q, D]` with `0 B` mask/repeat_kv/SDPA temp VRAM."""
+    B, H_q, T, D = query_states.shape
     _, H_kv, L, _ = key_states.shape
     K_sel = int(topk_indices.shape[-1])
-    if T <= 0 or K_sel <= 0 or L <= 0:
-        return torch.zeros((1, T, H_q, D), dtype=query_states.dtype, device=query_states.device)
+    if B <= 0 or T <= 0 or K_sel <= 0 or L <= 0:
+        return torch.zeros((B, T, H_q, D), dtype=query_states.dtype, device=query_states.device)
 
     q_c = query_states if query_states.is_contiguous() else query_states.contiguous()
     k_c = key_states if key_states.is_contiguous() else key_states.contiguous()
@@ -778,7 +785,7 @@ def qwen4_flash_sparse_qsa_gqa_cuda(
         if (topk_indices.dtype == torch.int32 and topk_indices.is_contiguous())
         else topk_indices.to(torch.int32).contiguous()
     )
-    out = torch.empty((1, T, H_q, D), dtype=torch.bfloat16, device=q_c.device)
+    out = torch.empty((B, T, H_q, D), dtype=torch.bfloat16, device=q_c.device)
 
     kd = get_or_compile_qwen4_qsa_kernel(q_c.device)
     libcuda = kd["libcuda"]
@@ -814,7 +821,7 @@ def qwen4_flash_sparse_qsa_gqa_cuda(
         kd["qwen4_flash_sparse_qsa_gqa_kernel"].func,
         T,
         H_kv,
-        1,
+        B,
         256,
         1,
         1,
@@ -851,7 +858,7 @@ def install_qwen4_fast_qsa_attention(root_module: nn.Module) -> int:
                 not hidden_states.is_cuda
                 or hidden_states.dtype != torch.bfloat16
                 or hidden_states.ndim != 3
-                or int(hidden_states.shape[0]) != 1
+                or int(hidden_states.shape[0]) < 1
                 or d_head not in (128, 256)
                 or n_rep < 1
                 or n_rep > 8

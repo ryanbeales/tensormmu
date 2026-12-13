@@ -58,7 +58,10 @@ from runtime.phase_c_kernels import MAX_FUSED_DECODE_TOKENS
 from runtime.moe_expert_tlb import SparseMoETLBExperts, auto_configure_moe_l2_zero_copy
 from runtime.moe_lookahead_router import LookaheadRouterBank
 from runtime.native_mtp import NativeMTPModule
-from runtime.qwen3_next_kernels import get_gdn_in_proj_dtype
+from runtime.qwen3_next_kernels import (
+    get_gdn_in_proj_dtype,
+    hot_quantize_model_gdn_in_proj,
+)
 from runtime.speculative_vm import (
     EagleLiteDraftHead,
     PromptLookupDrafter,
@@ -1040,9 +1043,16 @@ class TensorMMUEngine:
         dflash_block_size: Optional[int] = None,
         dflash_adaptive: Optional[bool] = None,
         mtp_warm_k: Optional[int] = None,
+        gdn_in_proj_dtype: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Dynamically resizes GPU TLB slots or switches strategies in `< 50 ms` without reloading weights."""
+        """Dynamically resizes GPU TLB slots or switches strategies/precisions without reloading weights."""
         runner = getattr(self.model, "_nvm_graph_runner", None) if self.model is not None else None
+        if gdn_in_proj_dtype is not None and self.model is not None:
+            hot_quantize_model_gdn_in_proj(
+                self.model,
+                quant_mode=str(gdn_in_proj_dtype),
+                lut_pool=getattr(self, "lut_pool", None),
+            )
         if tlb_strategy is not None:
             for m in self.paged_layers.values():
                 m.set_tlb_strategy(tlb_strategy)
@@ -3070,6 +3080,7 @@ def create_openai_web_app(
                         dflash_block_size=int(body["dflash_block_size"]) if body.get("dflash_block_size") is not None else None,
                         dflash_adaptive=bool(body["dflash_adaptive"]) if body.get("dflash_adaptive") is not None else None,
                         mtp_warm_k=int(body["mtp_warm_k"]) if body.get("mtp_warm_k") is not None else None,
+                        gdn_in_proj_dtype=str(body["gdn_in_proj_dtype"]) if body.get("gdn_in_proj_dtype") is not None else None,
                     ),
                 )
         return web.json_response(st)

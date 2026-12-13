@@ -341,6 +341,19 @@ class CpuOffloadEmbedding(nn.Module):
             raise RuntimeError(f"zc_embed_lookup_bf16_kernel failed with CUDA error {res}")
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            input_ids.is_cuda
+            and self._zc_dev_ptr != 0
+            and self._cpu_weight.dtype == torch.bfloat16
+            and 0 < int(input_ids.numel()) <= 64
+        ):
+            out_gpu = torch.empty(
+                (*input_ids.shape, self.embedding_dim),
+                dtype=torch.bfloat16,
+                device=input_ids.device,
+            )
+            self.lookup_gpu_chained(input_ids, out_gpu)
+            return out_gpu
         target_dev = input_ids.device if input_ids.device.type == "cuda" else self._output_device
         ids_cpu = input_ids.to(device="cpu", dtype=torch.long) if input_ids.device.type != "cpu" or input_ids.dtype != torch.long else input_ids
         out = torch.nn.functional.embedding(ids_cpu, self._cpu_weight, padding_idx=self.padding_idx)

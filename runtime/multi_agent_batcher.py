@@ -30,7 +30,6 @@ from runtime.grammar_bitmask import (
 from runtime.radix_prefix_cache import clone_cache_tree_to_device
 from runtime.speculative_vm import (
     SpeculativeDecodeStats,
-    _LMHeadInputCaptureHook,
     resolve_eos_token_ids,
 )
 
@@ -162,7 +161,7 @@ def _stack_dynamic_caches_left_padded(
         if hasattr(dst_l, "record_past"):
             dst_l.record_past = False
 
-        # 4. Compressed QSA states (when tail lengths match across batch)
+        # 4. Compressed QSA states (indexed from group 0..past_groups-1 -> right-padded!)
         comp0 = getattr(src_layers[0], "compressed_states", None)
         if isinstance(comp0, dict) and "indexer" in comp0 and comp0["indexer"] is not None:
             max_blk = max(int(sl.compressed_states["indexer"].shape[1]) for sl in src_layers)
@@ -172,7 +171,7 @@ def _stack_dynamic_caches_left_padded(
                 nb = int(cb.shape[1])
                 if nb < max_blk:
                     zb = torch.zeros((1, max_blk - nb, int(cb.shape[2])), dtype=cb.dtype, device=dev)
-                    cb = torch.cat([zb, cb], dim=1)
+                    cb = torch.cat([cb, zb], dim=1)
                 c_list.append(cb)
             dst_l.compressed_states["indexer"] = torch.cat(c_list, dim=0).contiguous()
         tail0 = getattr(src_layers[0], "compression_tails", None)
@@ -187,14 +186,8 @@ def _stack_dynamic_caches_left_padded(
 
 
 def _select_batch_rows_in_cache(batched_pkv: Any, keep_idx_gpu: torch.Tensor, keep_idx_cpu: torch.Tensor) -> None:
-    """In-place compacts `batched_pkv` along `dim=0` when one or more batch slots finish early."""
-    if hasattr(batched_pkv, "reorder_cache"):
-        try:
-            batched_pkv.reorder_cache(keep_idx_gpu)
-            return
-        except Exception:
-            pass
-
+    """In-place compacts `batched_pkv` (`DynamicCache` or `StaticCache`) along `dim=0` when slots finish early."""
+    new_b = int(keep_idx_gpu.numel())
     for lyr in getattr(batched_pkv, "layers", []):
         for attr in ("keys", "values", "indexer_keys"):
             t = getattr(lyr, attr, None)
@@ -208,6 +201,161 @@ def _select_batch_rows_in_cache(batched_pkv: Any, keep_idx_gpu: torch.Tensor, ke
                     if isinstance(t, torch.Tensor) and t.numel() > 0:
                         idx = keep_idx_cpu if t.device.type == "cpu" else keep_idx_gpu.to(t.device)
                         d_obj[k] = t.index_select(0, idx).contiguous()
+        if hasattr(lyr, "batch_size"):
+            lyr.batch_size = new_b
+
+
+def _can_capture_batched_cuda_graph(engine: Any) -> bool:
+    """Returns True when `engine.model` can capture a zero-sync full-model `[B, 1]` CUDA Graph."""
+    if os.environ.get("TMMU_DISABLE_BATCH_CUDA_GRAPH", "").strip() == "1":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    for mlp in getattr(engine, "paged_layers", {}).values():
+        tlb = getattr(mlp, "tlb_cache", None)
+        if tlb is not None and not getattr(tlb, "all_experts_mapped", False):
+            return False
+    for mod in engine.model.modules():
+        cls_n = mod.__class__.__name__
+        if cls_n == "MmapNGramEmbedding":
+            return False
+        if cls_n == "CpuOffloadEmbedding" and int(getattr(mod, "_zc_dev_ptr", 0)) == 0:
+            return False
+    return True
+
+
+def _try_build_static_batched_cache(
+    config: Any,
+    dyn_pkv: Any,
+    max_cache_len: int,
+    dev: torch.device,
+) -> Optional[Any]:
+    """Converts a stacked `[B, ...]` `DynamicCache` into an in-place `StaticCache` for CUDA Graph capture."""
+    try:
+        from transformers.cache_utils import StaticCache
+
+        st_pkv = StaticCache(config=config, max_cache_len=max_cache_len)
+        if len(st_pkv.layers) != len(dyn_pkv.layers):
+            return None
+        if any(bool(getattr(l, "is_sliding", False)) for l in st_pkv.layers):
+            return None
+
+        for src_l, dst_l in zip(dyn_pkv.layers, st_pkv.layers):
+            if getattr(src_l, "keys", None) is not None and src_l.keys.numel() > 0:
+                dst_l.lazy_initialization(src_l.keys, src_l.values)
+                l_k = int(src_l.keys.shape[2])
+                dst_l.keys[:, :, :l_k, :].copy_(src_l.keys)
+                dst_l.values[:, :, :l_k, :].copy_(src_l.values)
+                dst_l.cumulative_length.fill_(l_k)
+
+            if (
+                getattr(src_l, "indexer_keys", None) is not None
+                and src_l.indexer_keys.numel() > 0
+                and hasattr(dst_l, "lazy_initialization_indexer")
+            ):
+                dst_l.lazy_initialization_indexer(src_l.indexer_keys)
+                l_ik = int(src_l.indexer_keys.shape[1])
+                dst_l.indexer_keys[:, :l_ik, :].copy_(src_l.indexer_keys)
+                dst_l.indexer_cumulative_length.fill_(l_ik)
+
+            src_comp = getattr(src_l, "compressed_states", None)
+            src_tail = getattr(src_l, "compression_tails", None)
+            if isinstance(src_comp, dict) and src_comp:
+                for k_name, comp_t in src_comp.items():
+                    if comp_t is None:
+                        continue
+                    t_ref = src_tail.get(k_name) if isinstance(src_tail, dict) else None
+                    g_sz = int(t_ref.shape[1]) if isinstance(t_ref, torch.Tensor) and t_ref.ndim >= 2 else 16
+                    cap_g = max(int(comp_t.shape[1]), (max_cache_len + g_sz - 2) // g_sz)
+                    buf_c = torch.zeros(
+                        (int(comp_t.shape[0]), cap_g, int(comp_t.shape[2])),
+                        dtype=comp_t.dtype,
+                        device=dev,
+                    )
+                    buf_c[:, : int(comp_t.shape[1]), :].copy_(comp_t)
+                    dst_l.compressed_states[k_name] = buf_c
+                dst_l.device = dev
+            if isinstance(src_tail, dict) and src_tail:
+                for k_name, tail_t in src_tail.items():
+                    if tail_t is not None:
+                        dst_l.compression_tails[k_name] = tail_t.clone().contiguous()
+
+            src_cs = getattr(src_l, "conv_states", None)
+            if isinstance(src_cs, dict) and src_cs:
+                for st_i, cs_t in src_cs.items():
+                    if cs_t is not None:
+                        dst_l.conv_states[st_i] = cs_t.clone().contiguous()
+                dst_l.device = dev
+                if hasattr(dst_l, "is_initialized"):
+                    dst_l.is_initialized = True
+            src_rs = getattr(src_l, "recurrent_states", None)
+            if isinstance(src_rs, dict) and src_rs:
+                for st_i, rs_t in src_rs.items():
+                    if rs_t is not None:
+                        dst_l.recurrent_states[st_i] = rs_t.clone().contiguous()
+            src_hps = getattr(src_l, "has_previous_state", None)
+            if isinstance(src_hps, dict) and hasattr(dst_l, "has_previous_state"):
+                dst_l.has_previous_state = dict(src_hps)
+            if hasattr(dst_l, "record_past"):
+                dst_l.record_past = False
+
+        return st_pkv
+    except Exception:
+        return None
+
+
+def _snapshot_static_cache_at_pos(st_pkv: Any, write_pos: int) -> List[Dict[str, Any]]:
+    """Snapshots only the mutable fields touched by a 1-token warmup/capture step at `write_pos`."""
+    snaps: List[Dict[str, Any]] = []
+    for lyr in st_pkv.layers:
+        d: Dict[str, Any] = {}
+        if isinstance(getattr(lyr, "cumulative_length", None), torch.Tensor):
+            d["cum_len"] = lyr.cumulative_length.clone()
+        if isinstance(getattr(lyr, "keys", None), torch.Tensor) and lyr.keys.numel() > 0:
+            end_p = min(int(lyr.keys.shape[2]), write_pos + 2)
+            d["kv_span"] = (
+                write_pos,
+                end_p,
+                lyr.keys[:, :, write_pos:end_p, :].clone(),
+                lyr.values[:, :, write_pos:end_p, :].clone(),
+            )
+        if isinstance(getattr(lyr, "indexer_cumulative_length", None), torch.Tensor):
+            d["idx_cum_len"] = lyr.indexer_cumulative_length.clone()
+        if isinstance(getattr(lyr, "indexer_keys", None), torch.Tensor) and lyr.indexer_keys.numel() > 0:
+            end_ik = min(int(lyr.indexer_keys.shape[1]), write_pos + 2)
+            d["ik_span"] = (write_pos, end_ik, lyr.indexer_keys[:, write_pos:end_ik, :].clone())
+        for d_attr in ("conv_states", "recurrent_states", "compressed_states", "compression_tails"):
+            d_obj = getattr(lyr, d_attr, None)
+            if isinstance(d_obj, dict) and d_obj:
+                d[d_attr] = {k: v.clone() for k, v in d_obj.items() if isinstance(v, torch.Tensor)}
+        if isinstance(getattr(lyr, "has_previous_state", None), dict):
+            d["hps"] = dict(lyr.has_previous_state)
+        snaps.append(d)
+    return snaps
+
+
+def _restore_static_cache_at_pos(st_pkv: Any, snaps: List[Dict[str, Any]]) -> None:
+    """Restores `st_pkv` in-place (preserving every static GPU data pointer!) after warmup/capture."""
+    for lyr, d in zip(st_pkv.layers, snaps):
+        if "cum_len" in d:
+            lyr.cumulative_length.copy_(d["cum_len"])
+        if "kv_span" in d:
+            s_p, e_p, ks, vs = d["kv_span"]
+            lyr.keys[:, :, s_p:e_p, :].copy_(ks)
+            lyr.values[:, :, s_p:e_p, :].copy_(vs)
+        if "idx_cum_len" in d:
+            lyr.indexer_cumulative_length.copy_(d["idx_cum_len"])
+        if "ik_span" in d:
+            s_p, e_p, iks = d["ik_span"]
+            lyr.indexer_keys[:, s_p:e_p, :].copy_(iks)
+        for d_attr in ("conv_states", "recurrent_states", "compressed_states", "compression_tails"):
+            if d_attr in d:
+                dst_d = getattr(lyr, d_attr)
+                for k, v_snap in d[d_attr].items():
+                    dst_d[k].copy_(v_snap)
+        if "hps" in d:
+            lyr.has_previous_state.clear()
+            lyr.has_previous_state.update(d["hps"])
 
 
 @dataclass
@@ -440,8 +588,12 @@ def run_batched_generation_sync(
             )
         del last_logits
 
-        if tk.admit_prefix_cache and seq_len_p >= engine.radix_cache.min_tokens:
-            # Store prompt checkpoint into Radix Trie right away so later slots in THIS same batch hit it!
+        if (
+            tk.admit_prefix_cache
+            and seq_len_p >= engine.radix_cache.min_tokens
+            and (reused_toks == 0 or (seq_len_p - reused_toks) >= 256)
+        ):
+            # Store substantial new prefixes into Radix Trie right away so later slots in THIS same batch hit them!
             p_pkv_cpu = clone_cache_tree_to_device(pkv_b, cpu_dev)
             p_ht_cpu = rolling_tail.detach().to(device=cpu_dev, copy=True)
             engine._store_prefix_entry(p_list, p_pkv_cpu, p_ht_cpu, None, pinned_system=False, dflash_kv_cpu=None)
@@ -536,31 +688,99 @@ def run_batched_generation_sync(
 
         max_rem = max(max(1, int(s.ticket.max_new_tokens)) - len(s.gen_ids) for s in grp_slots)
         B_cur = len(grp_slots)
-        attn_mask_buf = torch.ones((B_cur, p_max + max_rem + 8), dtype=torch.long, device=dev)
+        max_cap = p_max + max_rem + 8
+
+        # Attempt zero-Python-overhead `StaticCache` + Full-Model `CUDAGraph` for `B >= 2`!
+        use_static_graph = False
+        if dev.type == "cuda" and B_cur >= 2 and max_rem >= 4 and _can_capture_batched_cuda_graph(engine):
+            st_try = _try_build_static_batched_cache(engine.model.config, batched_pkv, max_cap, dev)
+            if st_try is not None:
+                del batched_pkv
+                batched_pkv = st_try
+                use_static_graph = True
+
+        attn_mask_buf = torch.zeros((B_cur, max_cap), dtype=torch.long, device=dev)
         for b_i, s_obj in enumerate(grp_slots):
-            if s_obj.left_pad > 0:
-                attn_mask_buf[b_i, : s_obj.left_pad] = 0
+            attn_mask_buf[b_i, s_obj.left_pad : p_max] = 1
 
         cur_cache_width = p_max
-        hook = _LMHeadInputCaptureHook(lm_head_mod)
+        captured_graph: Optional[torch.cuda.CUDAGraph] = None
+        captured_b: int = 0
+        static_toks: Optional[torch.Tensor] = None
+        static_pos: Optional[torch.Tensor] = None
+        static_logits: Optional[torch.Tensor] = None
+
         try:
             while grp_slots:
                 B_now = len(grp_slots)
-                step_toks = torch.tensor([[s.last_tok] for s in grp_slots], dtype=torch.long, device=dev)
-                step_pos_ids = torch.tensor([[len(s.seq_ids) - 1] for s in grp_slots], dtype=torch.long, device=dev)
                 cur_cache_width += 1
-                cur_mask = attn_mask_buf[:, :cur_cache_width]
+                attn_mask_buf[:, cur_cache_width - 1].fill_(1)
 
-                out = engine.model(
-                    input_ids=step_toks,
-                    attention_mask=cur_mask,
-                    position_ids=step_pos_ids,
-                    past_key_values=batched_pkv,
-                    use_cache=True,
-                )
-                batched_pkv = out.past_key_values
-                logits_b = out.logits[:, -1, :]  # [B_now, V]
-                del out
+                rem_now = max(max(1, int(s.ticket.max_new_tokens)) - len(s.gen_ids) for s in grp_slots)
+                if use_static_graph and captured_graph is None and B_now >= 1 and rem_now >= 4:
+                    try:
+                        static_toks = torch.tensor([[s.last_tok] for s in grp_slots], dtype=torch.long, device=dev)
+                        static_pos = torch.tensor([[len(s.seq_ids) - 1] for s in grp_slots], dtype=torch.long, device=dev)
+                        static_logits = torch.empty((B_now, model_vocab_sz), dtype=torch.bfloat16, device=dev)
+
+                        snap = _snapshot_static_cache_at_pos(batched_pkv, cur_cache_width - 1)
+                        cap_stream = torch.cuda.Stream(device=dev)
+                        cap_stream.wait_stream(torch.cuda.current_stream(dev))
+                        with torch.cuda.stream(cap_stream):
+                            out_w = engine.model(
+                                input_ids=static_toks,
+                                attention_mask=attn_mask_buf,
+                                position_ids=static_pos,
+                                past_key_values=batched_pkv,
+                                use_cache=True,
+                            )
+                            static_logits.copy_(out_w.logits[:, -1, :])
+                            del out_w
+                        cap_stream.synchronize()
+                        _restore_static_cache_at_pos(batched_pkv, snap)
+
+                        g_b = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g_b, stream=cap_stream):
+                            out_c = engine.model(
+                                input_ids=static_toks,
+                                attention_mask=attn_mask_buf,
+                                position_ids=static_pos,
+                                past_key_values=batched_pkv,
+                                use_cache=True,
+                            )
+                            static_logits.copy_(out_c.logits[:, -1, :])
+                            del out_c
+                        cap_stream.synchronize()
+                        _restore_static_cache_at_pos(batched_pkv, snap)
+                        torch.cuda.current_stream(dev).wait_stream(cap_stream)
+                        del snap
+                        captured_graph = g_b
+                        captured_b = B_now
+                    except Exception:
+                        captured_graph = None
+                        use_static_graph = False
+
+                if captured_graph is not None and captured_b == B_now and static_toks is not None and static_pos is not None and static_logits is not None:
+                    tok_cpu = torch.tensor([[s.last_tok] for s in grp_slots], dtype=torch.long)
+                    pos_cpu = torch.tensor([[len(s.seq_ids) - 1] for s in grp_slots], dtype=torch.long)
+                    static_toks.copy_(tok_cpu, non_blocking=True)
+                    static_pos.copy_(pos_cpu, non_blocking=True)
+                    captured_graph.replay()
+                    logits_b = static_logits
+                else:
+                    step_toks = torch.tensor([[s.last_tok] for s in grp_slots], dtype=torch.long, device=dev)
+                    step_pos_ids = torch.tensor([[len(s.seq_ids) - 1] for s in grp_slots], dtype=torch.long, device=dev)
+                    cur_mask = attn_mask_buf if use_static_graph else attn_mask_buf[:, :cur_cache_width]
+                    out = engine.model(
+                        input_ids=step_toks,
+                        attention_mask=cur_mask,
+                        position_ids=step_pos_ids,
+                        past_key_values=batched_pkv,
+                        use_cache=True,
+                    )
+                    batched_pkv = out.past_key_values
+                    logits_b = out.logits[:, -1, :]  # [B_now, V]
+                    del out
 
                 keep_local_indices: List[int] = []
                 for b_i, s_obj in enumerate(grp_slots):
@@ -667,13 +887,21 @@ def run_batched_generation_sync(
                         results[s_obj.slot_id] = (st_b, s_obj.finish_reason)
 
                     if keep_local_indices:
+                        captured_graph = None
+                        captured_b = 0
+                        static_toks = None
+                        static_pos = None
+                        static_logits = None
                         keep_gpu = torch.tensor(keep_local_indices, dtype=torch.long, device=dev)
                         keep_cpu = torch.tensor(keep_local_indices, dtype=torch.long, device=cpu_dev)
                         _select_batch_rows_in_cache(batched_pkv, keep_gpu, keep_cpu)
                         attn_mask_buf = attn_mask_buf.index_select(0, keep_gpu).contiguous()
                     grp_slots = [grp_slots[i] for i in keep_local_indices]
         finally:
-            hook.close()
+            captured_graph = None
+            static_toks = None
+            static_pos = None
+            static_logits = None
             del batched_pkv
 
     # Group slots by QSA tail compatibility (`1` single group of `B` on standard GDN/Attention models!)
