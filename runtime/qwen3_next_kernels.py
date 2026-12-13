@@ -1415,12 +1415,13 @@ def _launch_gdn_prep_conv_cuda(
     dev = proj_qkvz.device
     B, S, _ = proj_qkvz.shape
     ws = _get_gdn_decode_workspace(dev, B=B, max_s=S, H_k=H_k, H_v=H_v, K=K, V=V)
-    q_out = ws["q"][:B, :S]
-    k_out = ws["k"][:B, :S]
-    v_out = ws["v"][:B, :S]
-    z_out = ws["z"][:B, :S]
-    g_out = ws["g"][:B, :S]
-    beta_out = ws["beta"][:B, :S]
+    n_bs = B * S
+    q_out = ws["q"].view(-1, H_k, K)[:n_bs].view(B, S, H_k, K)
+    k_out = ws["k"].view(-1, H_k, K)[:n_bs].view(B, S, H_k, K)
+    v_out = ws["v"].view(-1, H_v, V)[:n_bs].view(B, S, H_v, V)
+    z_out = ws["z"].view(-1, H_v, V)[:n_bs].view(B, S, H_v, V)
+    g_out = ws["g"].view(-1, H_v)[:n_bs].view(B, S, H_v)
+    beta_out = ws["beta"].view(-1, H_v)[:n_bs].view(B, S, H_v)
 
     kd = _get_gdn_kernel(dev)
     libcuda = kd["libcuda"]
@@ -1947,10 +1948,10 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
             if alog_f32 is None or alog_f32.device != hidden_states.device:
                 alog_f32 = self.A_log.float().contiguous()
                 self._nvm_alog_f32 = alog_f32
-            dtb_f32 = getattr(self, "_nvm_dt_bias_f32", None)
-            if dtb_f32 is None or dtb_f32.device != hidden_states.device:
-                dtb_f32 = self.dt_bias.float().contiguous()
-                self._nvm_dt_bias_f32 = dtb_f32
+            dtb_bf16 = getattr(self, "_nvm_dt_bias_bf16", None)
+            if dtb_bf16 is None or dtb_bf16.device != hidden_states.device:
+                dtb_bf16 = self.dt_bias.to(torch.bfloat16).contiguous()
+                self._nvm_dt_bias_bf16 = dtb_bf16
 
             B_cur = int(hidden_states.shape[0])
             if cache_layer is not None:
@@ -2088,13 +2089,25 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
 
 def get_gdn_in_proj_dtype() -> str:
     """Returns active `GatedDeltaNet` `in_proj` weight precision mode:
-    - `'bf16'` (default): unquantized 16-bit `BF16` (`0` quantization drift over 100K+ tokens).
-    - `'int8'`: opt-in fast mode (`dp4a`/`vec16` `INT8` on `in_proj_qkv+z`, saving ~1.50 GiB VRAM on 35B while keeping `in_proj_b+a` decay gates in exact `BF16`).
-    - `'int4'`: opt-in compact mode (group-64 `UINT4` on `in_proj_qkv+z`, saving ~2.11 GiB VRAM on 35B while keeping `in_proj_b+a` decay gates in exact `BF16`).
+    - `'fp8'` (auto-selected on `sm_89+` Ada/Hopper/Blackwell when `'auto'`): row-scaled `FP8` (`e4m3fn` Tensor Cores, saving ~1.50 GiB VRAM on 35B while keeping `in_proj_b+a` decay gates in exact `BF16`).
+    - `'bf16'`: unquantized 16-bit `BF16`.
+    - `'int8'`: opt-in `dp4a`/`vec16` `INT8` on `in_proj_qkv+z`, saving ~1.50 GiB VRAM on 35B.
+    - `'int4'`: opt-in group-64 `UINT4` on `in_proj_qkv+z`, saving ~2.11 GiB VRAM on 35B.
     """
     import os
 
-    raw = os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "bf16").strip().lower()
+    raw = os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "auto").strip().lower()
+    if raw in ("fp8", "e4m3", "e4m3fn", "float8"):
+        return "fp8"
+    if raw in ("auto", ""):
+        if torch.cuda.is_available() and hasattr(torch, "float8_e4m3fn"):
+            try:
+                maj, min_v = torch.cuda.get_device_capability(0)
+                if maj > 8 or (maj == 8 and min_v >= 9):
+                    return "fp8"
+            except Exception:
+                pass
+        return "bf16"
     if raw in ("int8", "i8", "8", "q8"):
         return "int8"
     if raw in ("int4", "uint4", "u4", "4", "q4"):
@@ -2121,7 +2134,7 @@ def quantize_qwen4_gdn_in_proj_weights(
         quantize_and_pack_uint4_group,
         quantize_int8_rowwise,
     )
-    from runtime.quant_linear_phase_c import PhaseCQuantLinear
+    from runtime.quant_linear_phase_c import PhaseCQuantLinear, quantize_fp8_rowwise
 
     d_qkv, d_in = int(w_qkv.shape[0]), int(w_qkv.shape[1])
     d_z = int(w_z.shape[0])
@@ -2136,7 +2149,23 @@ def quantize_qwen4_gdn_in_proj_weights(
         ],
         dim=0,
     )
-    if quant_mode == "int8":
+    if quant_mode == "fp8":
+        q_w, sc_bf = quantize_fp8_rowwise(
+            w_qkvz_f32, target_device=dev_str, scale_dtype=dtype
+        )
+        del w_qkvz_f32
+        qlin = PhaseCQuantLinear(
+            in_features=d_in,
+            out_features=d_qkv + d_z,
+            quant_mode="fp8",
+            q_weight=q_w,
+            scale=sc_bf,
+            wmin=None,
+            bias=None,
+            group_size=group_size,
+            lut_pool=lut_pool,
+        )
+    elif quant_mode == "int8":
         q_w, sc_bf = quantize_int8_rowwise(
             w_qkvz_f32, s_in=None, target_device=dev_str, scale_dtype=dtype
         )
@@ -2268,7 +2297,7 @@ def install_qwen4_exp_fast_gdn(model: nn.Module, gdn_in_proj_dtype: Optional[str
                 and self.in_proj_qkv.weight.dtype == torch.bfloat16
             ):
                 active_dt = get_gdn_in_proj_dtype()
-                if active_dt in ("int8", "int4"):
+                if active_dt in ("fp8", "int8", "int4"):
                     quantize_qwen4_gdn_in_proj_weights(
                         self,
                         self.in_proj_qkv.weight.data,

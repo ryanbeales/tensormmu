@@ -50,17 +50,66 @@ class DraftRMSNorm(nn.Module):
 
 
 class PromptLookupDrafter:
-    """Zero-VRAM recency-prioritized multi-order suffix lookup drafter (`n = 5..2`)."""
+    """Zero-VRAM `O(1)` bigram-tail hash-indexed recency suffix lookup drafter (`n = 6..2`, 16K window)."""
 
     def __init__(
         self,
-        max_order: int = 5,
+        max_order: int = 6,
         min_order: int = 2,
-        max_window: int = 2048,
+        max_window: int = 16384,
     ) -> None:
         self.max_order = int(max_order)
         self.min_order = int(min_order)
         self.max_window = int(max_window)
+        self._cached_seq_obj_id: int = 0
+        self._indexed_upto: int = 0
+        self._indexed_prefix_check: Tuple[int, int] = (-1, -1)
+        self._tail2_map: Dict[Tuple[int, int], List[int]] = {}
+
+    def _sync_index(self, seq_ids: Sequence[int]) -> None:
+        seq_len = len(seq_ids)
+        if seq_len < 2:
+            return
+        obj_id = id(seq_ids)
+        start_bound = max(0, seq_len - self.max_window)
+        p_chk = (int(seq_ids[0]), int(seq_ids[min(seq_len - 1, 7)]))
+        need_rebuild = (
+            obj_id != self._cached_seq_obj_id
+            or self._indexed_upto > seq_len
+            or self._indexed_prefix_check != p_chk
+            or (seq_len - self._indexed_upto) > 256
+        )
+        if need_rebuild:
+            tmap: Dict[Tuple[int, int], List[int]] = {}
+            s0 = max(1, start_bound + 1)
+            prev = int(seq_ids[s0 - 1])
+            for idx in range(s0, seq_len - 1):
+                cur = int(seq_ids[idx])
+                key = (prev, cur)
+                lst = tmap.get(key)
+                if lst is None:
+                    tmap[key] = [idx]
+                else:
+                    lst.append(idx)
+                prev = cur
+            self._tail2_map = tmap
+            self._cached_seq_obj_id = obj_id
+            self._indexed_upto = max(1, seq_len - 1)
+            self._indexed_prefix_check = p_chk
+            return
+
+        # Incremental `O(1)` update for newly appended tokens (excluding the live query tip `seq_len - 1`)
+        tmap = self._tail2_map
+        for idx in range(max(1, self._indexed_upto), seq_len - 1):
+            key = (int(seq_ids[idx - 1]), int(seq_ids[idx]))
+            lst = tmap.get(key)
+            if lst is None:
+                tmap[key] = [idx]
+            else:
+                lst.append(idx)
+                if len(lst) > 96:
+                    del lst[:-64]
+        self._indexed_upto = max(1, seq_len - 1)
 
     def draft(
         self,
@@ -73,39 +122,51 @@ class PromptLookupDrafter:
         if max_draft_tokens <= 0:
             return [], 0
         seq_len = len(seq_ids)
-        lo_order = int(min_order_override) if min_order_override is not None else self.min_order
+        lo_order = max(2, int(min_order_override) if min_order_override is not None else self.min_order)
         hi_order = min(self.max_order, seq_len - 1)
-        if hi_order < lo_order:
+        if hi_order < lo_order or seq_len < 3:
+            return [], 0
+
+        self._sync_index(seq_ids)
+        tail_key = (int(seq_ids[seq_len - 2]), int(seq_ids[seq_len - 1]))
+        cand_ends = self._tail2_map.get(tail_key)
+        if not cand_ends:
             return [], 0
 
         start_bound = max(0, seq_len - self.max_window)
-        # Convert window slice to plain list once for fast CPython slice equality
-        win = list(seq_ids[start_bound:])
-        wlen = len(win)
+        best_order = 0
+        best_end_idx = -1
 
-        for n in range(hi_order, lo_order - 1, -1):
-            if wlen <= n:
+        # Walk backwards from most recent bigram-tail occurrence to find highest-order recency match in O(1)
+        for end_idx in reversed(cand_ends):
+            if end_idx >= seq_len - 1:
                 continue
-            target = win[wlen - n :]
-            last_tok = target[-1]
-            first_tok = target[0]
-            # Cap 2-gram drafts to 2 tokens to avoid speculative over-reach on common bigrams
-            k_cap = max_draft_tokens if n >= 3 else min(2, max_draft_tokens)
+            if end_idx - (lo_order - 1) < start_bound:
+                break
+            matched = 2
+            max_check = min(hi_order, end_idx - start_bound + 1)
+            while matched < max_check and seq_ids[end_idx - matched] == seq_ids[seq_len - 1 - matched]:
+                matched += 1
+            if matched >= hi_order:
+                best_order = matched
+                best_end_idx = end_idx
+                break
+            if matched > best_order and matched >= lo_order:
+                best_order = matched
+                best_end_idx = end_idx
 
-            # Scan backwards from most recent occurrence for highest local context relevance
-            for pos in range(wlen - n - 1, -1, -1):
-                if win[pos] == first_tok and win[pos + n - 1] == last_tok:
-                    if win[pos : pos + n] == target:
-                        end_pos = min(wlen, pos + n + k_cap)
-                        cand: List[int] = []
-                        for idx in range(pos + n, end_pos):
-                            tid = int(win[idx])
-                            cand.append(tid)
-                            if eos_ids and tid in eos_ids:
-                                break
-                        if cand:
-                            return cand, n
-        return [], 0
+        if best_order < lo_order or best_end_idx < 0:
+            return [], 0
+
+        k_cap = max_draft_tokens if best_order >= 3 else min(2, max_draft_tokens)
+        lim = min(seq_len, best_end_idx + 1 + k_cap)
+        cand: List[int] = []
+        for idx in range(best_end_idx + 1, lim):
+            tid = int(seq_ids[idx])
+            cand.append(tid)
+            if eos_ids and tid in eos_ids:
+                break
+        return (cand, best_order) if cand else ([], 0)
 
 
 class EagleLiteDraftHead(nn.Module):

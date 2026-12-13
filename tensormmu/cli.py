@@ -271,9 +271,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument(
         "--gdn-in-proj-dtype",
         type=str,
-        default=os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "bf16"),
-        choices=["bf16", "int8", "int4"],
-        help="Runtime GatedDeltaNet in_proj dtype for VRAM fit calculation (default: bf16; opt-in: int8, int4).",
+        default=os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "auto"),
+        choices=["auto", "fp8", "bf16", "int8", "int4"],
+        help="Runtime GatedDeltaNet in_proj dtype for VRAM fit calculation (default: auto -> fp8 on sm_89+, bf16 otherwise).",
     )
     p_chk.add_argument(
         "--kv-cache-dtype",
@@ -381,9 +381,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--gdn-in-proj-dtype",
         type=str,
-        default=os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "bf16"),
-        choices=["bf16", "int8", "int4"],
-        help="GatedDeltaNet in_proj precision: bf16 (default, unquantized precision) or opt-in int8/int4 (-1.5..-2.1 GiB VRAM, zero recompile).",
+        default=os.environ.get("TMMU_GDN_IN_PROJ_DTYPE", "auto"),
+        choices=["auto", "fp8", "bf16", "int8", "int4"],
+        help="GatedDeltaNet in_proj precision: auto (fp8 on sm_89+, bf16 otherwise), fp8, bf16, int8, or int4 (-1.5..-2.1 GiB VRAM, zero recompile).",
     )
     p_srv.add_argument(
         "--kv-cache-dtype",

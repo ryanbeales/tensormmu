@@ -307,7 +307,7 @@ def assess_cartridge_fit(
     from runtime.qwen3_next_kernels import get_gdn_in_proj_dtype
 
     gdn_proj_dt = get_gdn_in_proj_dtype()
-    if gdn_proj_dt in ("int8", "int4") and h_sz > 0:
+    if gdn_proj_dt in ("fp8", "int8", "int4") and h_sz > 0:
         layers_meta_all = manifest.get("layers", {})
         layer_types_cfg = tc.get("layer_types") or []
         n_unquant_gdn = 0
@@ -331,7 +331,7 @@ def assess_cartridge_fit(
             vd = int(tc.get("linear_value_head_dim", 128))
             qkvz_out = 2 * hk * kd + 2 * hv * vd
             bf16_bytes = n_unquant_gdn * qkvz_out * h_sz * 2
-            save_frac = 0.498 if gdn_proj_dt == "int8" else 0.718
+            save_frac = 0.498 if gdn_proj_dt in ("fp8", "int8") else 0.718
             core_disk_gb = max(0.0, core_disk_gb - (bf16_bytes * save_frac) / float(1024 ** 3))
 
     core_vram_gb = core_disk_gb + runtime_overhead_gb

@@ -2722,6 +2722,7 @@ class CUDAGraphDecodeRunner:
         self.aux_capture_layer_ids: Tuple[int, ...] = ()
         self.aux_hc_tap_mode: str = "post_next_hc_mix"
         self.last_aux_hidden_gpu: Optional[torch.Tensor] = None
+        self._pkv_skeleton_cpu: Any = None
 
         if self.is_supported:
             self._init_control_buffers()
@@ -2942,6 +2943,7 @@ class CUDAGraphDecodeRunner:
         self.qsa_step_window_slab = None
         self.max_qsa_blocks = 0
         self.last_aux_hidden_gpu = None
+        self._pkv_skeleton_cpu = None
         self._graph_pool = None
         self.max_seq_cap = 0
         self.requested_max_total_len = 0
@@ -3501,7 +3503,173 @@ class CUDAGraphDecodeRunner:
                     self.qsa_tail_slab[q_pos, :tail_len].copy_(tail_src[0, :tail_len])
 
         self.cur_seq_len = int(seq_len)
+        self._pkv_skeleton_cpu = self._build_pkv_skeleton_cpu(past_key_values)
         return True
+
+    @staticmethod
+    def _build_pkv_skeleton_cpu(past_key_values: Any) -> Any:
+        """Captures a `< 4 KB` tensor-free CPU metadata skeleton of `past_key_values` for post-decode Radix export."""
+        from runtime.radix_prefix_cache import clone_cache_tree_to_device
+
+        cls = type(past_key_values)
+        skel = cls.__new__(cls)
+        skel_dict: Dict[str, Any] = {}
+        for k, v in past_key_values.__dict__.items():
+            if k in ("config", "_config"):
+                skel_dict[k] = v
+            elif k == "layers" and isinstance(v, list):
+                out_layers: List[Any] = []
+                for lyr_c in v:
+                    l_cls = type(lyr_c)
+                    l_copy = l_cls.__new__(l_cls)
+                    l_d: Dict[str, Any] = {}
+                    for lk, lv in lyr_c.__dict__.items():
+                        if lk in (
+                            "keys",
+                            "values",
+                            "indexer_keys",
+                            "indexer_position_ids",
+                            "_nvm_step_conv_states",
+                            "_nvm_step_recurrent_states",
+                        ):
+                            l_d[lk] = None
+                        elif lk in ("conv_states", "recurrent_states") and isinstance(lv, dict):
+                            l_d[lk] = {sk: None for sk in lv.keys()}
+                        elif lk in ("compressed_states", "compression_tails") and isinstance(lv, dict):
+                            l_d[lk] = {}
+                        elif lk == "compression_history" and isinstance(lv, list):
+                            l_d[lk] = []
+                        else:
+                            l_d[lk] = clone_cache_tree_to_device(lv, torch.device("cpu"), quantize_kv=False)
+                    l_copy.__dict__ = l_d
+                    out_layers.append(l_copy)
+                skel_dict[k] = out_layers
+            else:
+                skel_dict[k] = clone_cache_tree_to_device(v, torch.device("cpu"), quantize_kv=False)
+        skel.__dict__ = skel_dict
+        return skel
+
+    def can_export_cache_to_cpu(self) -> bool:
+        """True when all static slabs needed to reconstruct an exact HF `DynamicCache` at `cur_seq_len` are present."""
+        if self._pkv_skeleton_cpu is None or self.cur_seq_len <= 0 or not self.k_bufs:
+            return False
+        skel_layers = getattr(self._pkv_skeleton_cpu, "layers", None)
+        if not skel_layers or len(skel_layers) < self.num_layers:
+            return False
+        for l_idx in range(self.num_layers):
+            if hasattr(skel_layers[l_idx], "indexer_keys") and not isinstance(
+                getattr(skel_layers[l_idx], "compressed_states", None), dict
+            ):
+                # Uncompressed `DynamicIndexedLayer` (`indexer_keys` not retained during compressed QSA decode)
+                return False
+        return True
+
+    @torch.no_grad()
+    def export_cache_to_cpu(self) -> Any:
+        """Exports the live post-decode hybrid cache (`KV` + `GDN` + `QSA` + `PLE`) at `cur_seq_len` to CPU RAM."""
+        if not self.can_export_cache_to_cpu():
+            return None
+        from runtime.radix_prefix_cache import (
+            _QuantizedINT4WHTKVTensor,
+            _QuantizedKVTensor,
+            clone_cache_tree_to_device,
+            quantize_kv_to_device,
+        )
+
+        cpu_dev = torch.device("cpu")
+        L = int(self.cur_seq_len)
+        out_pkv = clone_cache_tree_to_device(self._pkv_skeleton_cpu, cpu_dev, quantize_kv=False)
+        out_layers = out_pkv.layers
+
+        for idx, k_buf in self.k_bufs.items():
+            v_buf = self.v_bufs[idx]
+            c_layer = out_layers[idx]
+            sw = getattr(c_layer, "sliding_window", None)
+            if sw not in (None, 0) and int(sw) > 0:
+                s0 = max(0, L - int(sw))
+                if hasattr(c_layer, "cumulative_length"):
+                    c_layer.cumulative_length = L
+            else:
+                s0 = 0
+            k_sub = k_buf[:, :, s0:L, :]
+            v_sub = v_buf[:, :, s0:L, :]
+            if idx in self.k_scales:
+                ks = self.k_scales[idx]
+                vs = self.v_scales[idx]
+                if ks.ndim == 4:
+                    c_layer.keys = _QuantizedINT4WHTKVTensor(
+                        k_sub.to(cpu_dev, copy=True), ks[:, :, s0:L, :].to(cpu_dev, copy=True), torch.bfloat16
+                    )
+                    c_layer.values = _QuantizedINT4WHTKVTensor(
+                        v_sub.to(cpu_dev, copy=True), vs[:, :, s0:L, :].to(cpu_dev, copy=True), torch.bfloat16
+                    )
+                else:
+                    c_layer.keys = _QuantizedKVTensor(
+                        k_sub.to(cpu_dev, copy=True), ks[:, :, s0:L].to(cpu_dev, copy=True), torch.bfloat16
+                    )
+                    c_layer.values = _QuantizedKVTensor(
+                        v_sub.to(cpu_dev, copy=True), vs[:, :, s0:L].to(cpu_dev, copy=True), torch.bfloat16
+                    )
+            elif get_kv_cache_dtype() in ("int8", "int4"):
+                c_layer.keys = quantize_kv_to_device(k_sub, cpu_dev)
+                c_layer.values = quantize_kv_to_device(v_sub, cpu_dev)
+            else:
+                c_layer.keys = k_sub.to(cpu_dev, copy=True)
+                c_layer.values = v_sub.to(cpu_dev, copy=True)
+            if hasattr(c_layer, "is_initialized"):
+                c_layer.is_initialized = True
+
+        if self.gdn_layer_indices and self.conv_slab is not None and self.rec_slab is not None:
+            for g_pos, l_idx in enumerate(self.gdn_layer_indices):
+                c_layer = out_layers[l_idx]
+                c_layer.conv_states[0] = self.conv_slab[g_pos].to(cpu_dev, copy=True)
+                c_layer.recurrent_states[0] = self.rec_slab[g_pos].to(cpu_dev, copy=True)
+                if hasattr(c_layer, "is_conv_states_initialized"):
+                    c_layer.is_conv_states_initialized[0] = True
+                if hasattr(c_layer, "is_recurrent_states_initialized"):
+                    c_layer.is_recurrent_states_initialized[0] = True
+                if hasattr(c_layer, "has_previous_state"):
+                    c_layer.has_previous_state[0] = True
+                if hasattr(c_layer, "record_past"):
+                    c_layer.record_past = False
+
+        if self.ple_layer_idx is not None and self.ple_conv_state is not None:
+            c_layer = out_layers[self.ple_layer_idx]
+            c_layer.conv_states[1] = self.ple_conv_state.to(cpu_dev, copy=True)
+            if hasattr(c_layer, "is_conv_states_initialized"):
+                c_layer.is_conv_states_initialized[1] = True
+            if hasattr(c_layer, "has_previous_state"):
+                c_layer.has_previous_state[1] = True
+            if self.ple_token_history is not None:
+                c_layer.conv_states[2] = self.ple_token_history.to(cpu_dev, copy=True)
+                if hasattr(c_layer, "is_conv_states_initialized"):
+                    c_layer.is_conv_states_initialized[2] = True
+                if hasattr(c_layer, "has_previous_state"):
+                    c_layer.has_previous_state[2] = True
+
+        if self.qsa_layer_pos:
+            c_rat = max(1, int(self.qsa_compress_ratio))
+            n_complete = L // c_rat
+            tail_len = L % c_rat
+            state_dim = int(self.qsa_head_dim + 2 * self.qsa_rope_dim)
+            for l_idx, q_pos in self.qsa_layer_pos.items():
+                c_layer = out_layers[l_idx]
+                comp_dict = getattr(c_layer, "compressed_states", None)
+                tail_dict = getattr(c_layer, "compression_tails", None)
+                if isinstance(comp_dict, dict):
+                    if n_complete > 0 and l_idx in self.qsa_block_keys:
+                        comp_dict["indexer"] = self.qsa_block_keys[l_idx][:n_complete].unsqueeze(0).to(cpu_dev, copy=True)
+                    else:
+                        comp_dict["indexer"] = torch.empty((1, 0, self.qsa_head_dim), dtype=torch.bfloat16, device=cpu_dev)
+                if isinstance(tail_dict, dict):
+                    if tail_len > 0 and self.qsa_tail_slab is not None:
+                        tail_dict["indexer"] = self.qsa_tail_slab[q_pos, :tail_len].unsqueeze(0).to(cpu_dev, copy=True)
+                    else:
+                        tail_dict["indexer"] = torch.empty((1, 0, state_dim), dtype=torch.bfloat16, device=cpu_dev)
+
+        if hasattr(out_pkv, "_seen_tokens"):
+            out_pkv._seen_tokens = L
+        return out_pkv
 
     def _compute_rotary(self, hidden_states: torch.Tensor, pos_ids: torch.Tensor) -> Any:
         assert self.text_model is not None

@@ -2278,6 +2278,40 @@ def load_nvm_cartridge(
             consumed_base.update({"lm_head.q_weight", "lm_head.scale", "lm_head.wmin", "lm_head.bias"})
 
         tie_word_embeddings = bool(manifest.get("tie_word_embeddings", False))
+        lm_head_dt_raw = os.environ.get("TMMU_LM_HEAD_DTYPE", "auto").strip().lower()
+        use_fp8_lm_head = False
+        if not tie_word_embeddings and dev.type == "cuda" and hasattr(torch, "float8_e4m3fn"):
+            if lm_head_dt_raw in ("fp8", "e4m3", "float8"):
+                use_fp8_lm_head = True
+            elif lm_head_dt_raw in ("auto", ""):
+                try:
+                    c_maj, c_min = torch.cuda.get_device_capability(dev)
+                    use_fp8_lm_head = bool(c_maj > 8 or (c_maj == 8 and c_min >= 9))
+                except Exception:
+                    use_fp8_lm_head = False
+
+        if (
+            use_fp8_lm_head
+            and "lm_head.weight" in base_keys_set
+            and "lm_head.weight" not in consumed_base
+        ):
+            w_lm_cpu = sf.get_tensor("lm_head.weight")
+            b_lm_cpu = sf.get_tensor("lm_head.bias") if "lm_head.bias" in base_keys_set else None
+            tmp_lm = nn.Linear(int(w_lm_cpu.shape[1]), int(w_lm_cpu.shape[0]), bias=(b_lm_cpu is not None))
+            tmp_lm.weight = nn.Parameter(w_lm_cpu, requires_grad=False)
+            if b_lm_cpu is not None:
+                tmp_lm.bias = nn.Parameter(b_lm_cpu, requires_grad=False)
+            model.lm_head = PhaseCQuantLinear.from_linear(
+                tmp_lm,
+                quant_mode="fp8",
+                target_device=str(dev),
+                scale_dtype=dtype,
+                lut_pool=lut_pool,
+            )
+            consumed_base.add("lm_head.weight")
+            if b_lm_cpu is not None:
+                consumed_base.add("lm_head.bias")
+            del w_lm_cpu, b_lm_cpu, tmp_lm
         for key in base_keys_set:
             if key in consumed_base:
                 continue
@@ -2379,7 +2413,7 @@ def load_nvm_cartridge(
 
                 gdn_proj_dt = get_gdn_in_proj_dtype()
                 if (
-                    gdn_proj_dt in ("int8", "int4")
+                    gdn_proj_dt in ("fp8", "int8", "int4")
                     and dev.type == "cuda"
                     and hasattr(layer_mod, "linear_attn")
                     and layer_mod.linear_attn is not None
@@ -2455,7 +2489,7 @@ def load_nvm_cartridge(
 
                 gdn_proj_dt = get_gdn_in_proj_dtype()
                 if (
-                    gdn_proj_dt in ("int8", "int4")
+                    gdn_proj_dt in ("fp8", "int8", "int4")
                     and dev.type == "cuda"
                     and hasattr(layer_mod, "linear_attn")
                     and layer_mod.linear_attn is not None

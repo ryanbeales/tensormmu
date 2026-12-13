@@ -95,200 +95,28 @@ _EFFORT_TO_BUDGET = {
     "xhigh": 20480,
 }
 
-_PREFIX_CACHE_MIN_TOKENS = 512
-_PREFIX_CACHE_MAX_ENTRIES = 4
-_PREFIX_CACHE_MAX_CPU_BYTES = 2 * (1024 ** 3)
+from runtime.multi_agent_batcher import (
+    BatchGenTicket,
+    MultiAgentBatchScheduler,
+)
+from runtime.radix_prefix_cache import (
+    RadixPrefixCache,
+    RadixPrefixMatch,
+    _QuantizedINT4WHTKVTensor,
+    _QuantizedKVTensor,
+    clone_cache_tree_to_device as _clone_cache_tree_to_device,
+    compute_radix_prefill_checkpoints,
+    dequantize_kv_to_device as _dequantize_kv_to_device,
+    estimate_cache_tree_bytes as _estimate_cache_tree_bytes,
+    quantize_kv_to_device as _quantize_kv_to_device,
+)
 
-
-_KV_QUANT_ATTRS = frozenset(("keys", "values", "key_cache", "value_cache"))
-
-
-class _QuantizedKVTensor:
-    """Symmetric per-(head, token) INT8 CPU snapshot of a 4D GQA KV tensor `[B, H_kv, L, D]`."""
-
-    __slots__ = ("q_i8", "scale_f32", "orig_dtype")
-
-    def __init__(self, q_i8: torch.Tensor, scale_f32: torch.Tensor, orig_dtype: torch.dtype) -> None:
-        self.q_i8 = q_i8
-        self.scale_f32 = scale_f32
-        self.orig_dtype = orig_dtype
-
-    @property
-    def nbytes(self) -> int:
-        return int(
-            self.q_i8.numel() * self.q_i8.element_size()
-            + self.scale_f32.numel() * self.scale_f32.element_size()
-        )
-
-
-class _QuantizedINT4WHTKVTensor:
-    """In-register `WHT32` INT4 + per-32-group BF16 CPU snapshot of a 4D GQA KV tensor `[1, H_kv, L, D]` (~3.56x smaller)."""
-
-    __slots__ = ("q_u8", "scale_bf16", "orig_dtype")
-
-    def __init__(self, q_u8: torch.Tensor, scale_bf16: torch.Tensor, orig_dtype: torch.dtype) -> None:
-        self.q_u8 = q_u8
-        self.scale_bf16 = scale_bf16
-        self.orig_dtype = orig_dtype
-
-    @property
-    def nbytes(self) -> int:
-        return int(
-            self.q_u8.numel() * self.q_u8.element_size()
-            + self.scale_bf16.numel() * self.scale_bf16.element_size()
-        )
-
-
-def _quantize_kv_to_device(t: torch.Tensor, target_dev: torch.device) -> Any:
-    """Quantizes a 4D BF16/FP16 KV tensor on its source device before moving INT8/INT4-WHT + scales to `target_dev`."""
-    orig_dtype = t.dtype
-    if (
-        get_kv_cache_dtype() == "int4"
-        and t.is_cuda
-        and t.ndim == 4
-        and int(t.shape[0]) == 1
-        and int(t.shape[3]) <= 512
-        and (int(t.shape[3]) % 64) == 0
-    ):
-        _, h_kv, seq_l, d_h = t.shape
-        q_g = torch.empty((1, h_kv, seq_l, d_h // 2), dtype=torch.uint8, device=t.device)
-        sc_g = torch.empty((1, h_kv, seq_l, d_h // 32), dtype=torch.bfloat16, device=t.device)
-        write_kv_pair_int4_wht_cuda(t, t, q_g, q_g, sc_g, sc_g, start_pos=0)
-        q_dst = q_g.clone() if q_g.device == target_dev else q_g.to(device=target_dev, copy=True)
-        sc_dst = sc_g.clone() if sc_g.device == target_dev else sc_g.to(device=target_dev, copy=True)
-        return _QuantizedINT4WHTKVTensor(q_dst, sc_dst, orig_dtype)
-
-    tf = t.detach().float()
-    sc = (tf.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
-    q = torch.round(tf / sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
-    del tf
-    q_dst = q.clone() if q.device == target_dev else q.to(device=target_dev, copy=True)
-    sc_dst = sc.clone() if sc.device == target_dev else sc.to(device=target_dev, copy=True)
-    return _QuantizedKVTensor(q_dst, sc_dst, orig_dtype)
-
-
-def _dequantize_kv_to_device(qkv: _QuantizedKVTensor, target_dev: torch.device) -> torch.Tensor:
-    """Transfers compact INT8 + FP32 scales to `target_dev` (2x faster H2D) and dequantizes on-device."""
-    q_dst = qkv.q_i8.to(device=target_dev, copy=False)
-    sc_dst = qkv.scale_f32.to(device=target_dev, copy=False)
-    return (q_dst.float() * sc_dst.unsqueeze(-1)).to(dtype=qkv.orig_dtype)
-
-
-def _clone_cache_tree_to_device(
-    obj: Any,
-    target_dev: torch.device,
-    quantize_kv: Optional[bool] = None,
-    _attr_name: str = "",
-) -> Any:
-    """Recursively clones a HF `DynamicCache` (GQA KV + GatedDeltaNet conv/recurrent states) between GPU and CPU RAM.
-
-    When `target_dev` is CPU and `TMMU_KV_CACHE_DTYPE=int8` (default), GQA `keys`/`values` 4D BF16/FP16 tensors are
-    quantized to symmetric per-(head, token) INT8 + FP32 scales (~2x smaller CPU RAM and PCIe transfer) while
-    GatedDeltaNet `conv_states`/`recurrent_states` remain bit-exact in BF16/FP32. On restore to GPU, quantized KV
-    tensors are transferred in INT8 and dequantized on-GPU back to their original dtype.
-    """
-    if quantize_kv is None:
-        quantize_kv = target_dev.type == "cpu" and get_kv_cache_dtype() in ("int8", "int4")
-
-    if obj is None or isinstance(obj, (bool, int, float, str, bytes, torch.dtype, torch.device)):
-        return obj
-    if isinstance(obj, _QuantizedINT4WHTKVTensor):
-        if target_dev.type == "cpu":
-            return _QuantizedINT4WHTKVTensor(obj.q_u8.clone(), obj.scale_bf16.clone(), obj.orig_dtype)
-        return dequantize_kv_int4_wht_cuda(obj.q_u8, obj.scale_bf16, target_dev, orig_dtype=obj.orig_dtype)
-    if isinstance(obj, _QuantizedKVTensor):
-        if target_dev.type == "cpu":
-            return _QuantizedKVTensor(obj.q_i8.clone(), obj.scale_f32.clone(), obj.orig_dtype)
-        return _dequantize_kv_to_device(obj, target_dev)
-    if isinstance(obj, torch.Tensor):
-        if (
-            quantize_kv
-            and _attr_name in _KV_QUANT_ATTRS
-            and obj.ndim == 4
-            and obj.dtype in (torch.bfloat16, torch.float16)
-            and obj.numel() > 0
-        ):
-            return _quantize_kv_to_device(obj, target_dev)
-        t = obj.detach()
-        return t.clone() if t.device == target_dev else t.to(device=target_dev, copy=True)
-    if isinstance(obj, list):
-        return [_clone_cache_tree_to_device(x, target_dev, quantize_kv=quantize_kv, _attr_name=_attr_name) for x in obj]
-    if isinstance(obj, tuple):
-        return tuple(
-            _clone_cache_tree_to_device(x, target_dev, quantize_kv=quantize_kv, _attr_name=_attr_name) for x in obj
-        )
-    if isinstance(obj, dict):
-        cloned_dict = {
-            k: _clone_cache_tree_to_device(
-                v,
-                target_dev,
-                quantize_kv=quantize_kv,
-                _attr_name=(k if isinstance(k, str) and k in _KV_QUANT_ATTRS else ""),
-            )
-            for k, v in obj.items()
-        }
-        if isinstance(obj, collections.defaultdict):
-            return collections.defaultdict(obj.default_factory, cloned_dict)
-        return cloned_dict
-    if isinstance(obj, set):
-        return {_clone_cache_tree_to_device(x, target_dev, quantize_kv=quantize_kv, _attr_name=_attr_name) for x in obj}
-    if hasattr(obj, "__dict__") and not isinstance(obj, torch.nn.Module):
-        cls = type(obj)
-        out_obj = cls.__new__(cls)
-        out_obj.__dict__ = {
-            k: (
-                v
-                if k in ("config", "_config")
-                else _clone_cache_tree_to_device(
-                    v,
-                    target_dev,
-                    quantize_kv=quantize_kv,
-                    _attr_name=(k if k in _KV_QUANT_ATTRS else ""),
-                )
-            )
-            for k, v in obj.__dict__.items()
-        }
-        return out_obj
-    return obj
-
-
-def _estimate_cache_tree_bytes(obj: Any) -> int:
-    if isinstance(obj, (_QuantizedKVTensor, _QuantizedINT4WHTKVTensor)):
-        return obj.nbytes
-    if isinstance(obj, torch.Tensor):
-        return int(obj.numel() * obj.element_size())
-    if isinstance(obj, (list, tuple, set)):
-        return sum(_estimate_cache_tree_bytes(x) for x in obj)
-    if isinstance(obj, dict):
-        return sum(_estimate_cache_tree_bytes(v) for v in obj.values())
-    if hasattr(obj, "__dict__") and not isinstance(obj, torch.nn.Module):
-        return sum(
-            0 if k in ("config", "_config") else _estimate_cache_tree_bytes(v)
-            for k, v in obj.__dict__.items()
-        )
-    return 0
-
-
-class _PrefixCacheEntry:
-    __slots__ = ("token_ids", "pkv_cpu", "h_tail_cpu", "mtp_kv_cpu", "dflash_kv_cpu", "nbytes", "pinned_system")
-
-    def __init__(
-        self,
-        token_ids: List[int],
-        pkv_cpu: Any,
-        h_tail_cpu: torch.Tensor,
-        mtp_kv_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]],
-        nbytes: int,
-        pinned_system: bool = False,
-        dflash_kv_cpu: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None,
-    ) -> None:
-        self.token_ids = token_ids
-        self.pkv_cpu = pkv_cpu
-        self.h_tail_cpu = h_tail_cpu
-        self.mtp_kv_cpu = mtp_kv_cpu
-        self.dflash_kv_cpu = dflash_kv_cpu
-        self.nbytes = int(nbytes)
-        self.pinned_system = bool(pinned_system)
+_PREFIX_CACHE_MIN_TOKENS = max(32, int(os.environ.get("TMMU_RADIX_MIN_TOKENS", "128").strip() or "128"))
+_PREFIX_CACHE_MAX_ENTRIES = 48
+_PREFIX_CACHE_MAX_CPU_BYTES = max(
+    256 * (1024 ** 2),
+    int(os.environ.get("TMMU_PREFIX_CACHE_RAM_MB", "3072").strip() or "3072") * (1024 ** 2),
+)
 
 
 class _DFlashTargetTapHooks:
@@ -802,7 +630,12 @@ class TensorMMUEngine:
         self.requests_served: int = 0
         self.total_emitted_tokens: int = 0
         self.last_request_telemetry: Optional[Dict[str, Any]] = None
-        self._prefix_cache_lru: List[_PrefixCacheEntry] = []
+        self.batch_scheduler: Optional[MultiAgentBatchScheduler] = None
+        self.radix_cache = RadixPrefixCache(
+            min_tokens=_PREFIX_CACHE_MIN_TOKENS,
+            max_cpu_bytes=_PREFIX_CACHE_MAX_CPU_BYTES,
+            max_checkpoints=_PREFIX_CACHE_MAX_ENTRIES,
+        )
         self._last_shared_prefix_len: int = 0
 
         # Async lifecycle state for Docker / Kubernetes startup (`initializing` -> `downloading` -> `compiling` -> `loading` -> `ready` | `failed`)
@@ -916,82 +749,38 @@ class TensorMMUEngine:
             return False
 
     def clear_prefix_cache(self) -> None:
-        self._prefix_cache_lru.clear()
+        self.radix_cache.clear()
 
-    def _find_best_prefix_entry(self, prompt_list: List[int]) -> Optional[_PrefixCacheEntry]:
-        """Finds the longest exact cached prefix `< len(prompt_list)` in CPU RAM (`0` VRAM) and promotes it to MRU."""
-        if os.environ.get("TMMU_DISABLE_PREFIX_CACHE", "").strip() == "1":
-            return None
-        max_p = len(prompt_list) - 1
-        if max_p < _PREFIX_CACHE_MIN_TOKENS or not self._prefix_cache_lru:
-            return None
-        best_idx = -1
-        best_len = 0
-        for idx, entry in enumerate(self._prefix_cache_lru):
-            elen = len(entry.token_ids)
-            if best_len < elen <= max_p and prompt_list[:elen] == entry.token_ids:
-                best_idx = idx
-                best_len = elen
-        if best_idx < 0:
-            return None
-        hit = self._prefix_cache_lru.pop(best_idx)
-        self._prefix_cache_lru.append(hit)
-        return hit
+    def _find_best_prefix_entry(
+        self,
+        prompt_list: List[int],
+        require_dflash: bool = False,
+        require_mtp: bool = False,
+    ) -> Optional[RadixPrefixMatch]:
+        """Finds the deepest cached prefix `< len(prompt_list)` in the CPU Radix Trie (`0` VRAM)."""
+        return self.radix_cache.match_prefix(
+            prompt_list,
+            require_dflash=require_dflash,
+            require_mtp=require_mtp,
+        )
 
     def _store_prefix_entry(
         self,
-        token_ids: List[int],
+        token_ids: Sequence[int],
         pkv_cpu: Any,
         h_tail_cpu: torch.Tensor,
         mtp_kv_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]],
         pinned_system: bool = False,
-        replace_entry: Optional[_PrefixCacheEntry] = None,
         dflash_kv_cpu: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None,
     ) -> None:
-        if os.environ.get("TMMU_DISABLE_PREFIX_CACHE", "").strip() == "1":
-            return
-        if len(token_ids) < _PREFIX_CACHE_MIN_TOKENS:
-            return
-        prev_pinned = any(
-            e.pinned_system and len(e.token_ids) == len(token_ids) and e.token_ids == token_ids
-            for e in self._prefix_cache_lru
-        )
-        eff_pinned = bool(pinned_system or prev_pinned)
-        # Drop exact-match duplicates and any superseded previous-turn tip (`replace_entry`) of the same session
-        self._prefix_cache_lru = [
-            e
-            for e in self._prefix_cache_lru
-            if e is not replace_entry and not (len(e.token_ids) == len(token_ids) and e.token_ids == token_ids)
-        ]
-        nb = (
-            _estimate_cache_tree_bytes(pkv_cpu)
-            + _estimate_cache_tree_bytes(h_tail_cpu)
-            + _estimate_cache_tree_bytes(mtp_kv_cpu)
-            + _estimate_cache_tree_bytes(dflash_kv_cpu)
-        )
-        entry = _PrefixCacheEntry(
-            list(token_ids),
-            pkv_cpu,
-            h_tail_cpu,
-            mtp_kv_cpu,
-            nb,
-            pinned_system=eff_pinned,
+        self.radix_cache.insert(
+            token_ids=token_ids,
+            pkv_cpu=pkv_cpu,
+            h_tail_cpu=h_tail_cpu,
+            mtp_kv_cpu=mtp_kv_cpu,
             dflash_kv_cpu=dflash_kv_cpu,
+            pinned_system=pinned_system,
         )
-        self._prefix_cache_lru.append(entry)
-        while len(self._prefix_cache_lru) > _PREFIX_CACHE_MAX_ENTRIES or (
-            len(self._prefix_cache_lru) > 1
-            and sum(e.nbytes for e in self._prefix_cache_lru) > _PREFIX_CACHE_MAX_CPU_BYTES
-        ):
-            # Cost-aware eviction: protect `pinned_system` entries and evict the smallest non-pinned entry
-            # (lowest recompute cost, oldest on tie) so a short side call never evicts a 20K+ active session.
-            non_pinned = [
-                (len(e.token_ids), i)
-                for i, e in enumerate(self._prefix_cache_lru[:-1])
-                if not e.pinned_system
-            ]
-            evict_idx = min(non_pinned)[1] if non_pinned else 0
-            self._prefix_cache_lru.pop(evict_idx)
 
     def _unload_current(self) -> None:
         self.clear_prefix_cache()
@@ -1373,8 +1162,12 @@ class TensorMMUEngine:
             "l2_wina_ratio": l2_wina_ratio,
             "l2_wina_bits": l2_wina_bits,
             "cold_drop_weight": cold_drop_weight,
-            "prefix_cache_entries": len(self._prefix_cache_lru),
-            "prefix_cache_ram_mb": round(sum(e.nbytes for e in self._prefix_cache_lru) / (1024 ** 2), 1),
+            "prefix_cache_entries": self.radix_cache.num_checkpoints,
+            "prefix_cache_ram_mb": round(self.radix_cache.total_bytes / (1024 ** 2), 1),
+            "radix_cache": self.radix_cache.telemetry_dict(),
+            "multi_agent_batcher": (
+                self.batch_scheduler.telemetry_dict() if self.batch_scheduler is not None else None
+            ),
             "l2_ram_gb": l2_ram_gb,
             "all_experts_mapped": all_mapped,
             "cuda_graph_mode": graph_mode,
@@ -1660,12 +1453,11 @@ class TensorMMUEngine:
                 seq_len_p = int(prompt_ids.shape[1])
                 prefill_chunk = 1024 if seq_len_p > 32768 else (2048 if seq_len_p > 20480 else 4096)
                 cpu_dev = torch.device("cpu")
-                hit_entry = self._find_best_prefix_entry(prompt_list)
-                if hit_entry is not None:
-                    if (dflash_active and hit_entry.dflash_kv_cpu is None) or (
-                        mtp_active and hit_entry.mtp_kv_cpu is None
-                    ):
-                        hit_entry = None
+                hit_entry = self._find_best_prefix_entry(
+                    prompt_list,
+                    require_dflash=dflash_active,
+                    require_mtp=mtp_active,
+                )
                 start_offset = 0
                 pkv = None
                 h_prev_tail_gpu: Optional[torch.Tensor] = None
@@ -1673,9 +1465,9 @@ class TensorMMUEngine:
                 hit_dflash_kv_cpu: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None
 
                 if hit_entry is not None:
-                    start_offset = len(hit_entry.token_ids)
+                    start_offset = hit_entry.matched_len
                     prefix_reused_tokens = start_offset
-                    pkv = _clone_cache_tree_to_device(hit_entry.pkv_cpu, dev)
+                    pkv = hit_entry.materialize_pkv(dev)
                     h_prev_tail_gpu = hit_entry.h_tail_cpu.to(device=dev)
                     hit_mtp_kv_cpu = hit_entry.mtp_kv_cpu
                     hit_dflash_kv_cpu = hit_entry.dflash_kv_cpu
@@ -1721,15 +1513,22 @@ class TensorMMUEngine:
                     )
 
                 eff_shared_len = self._last_shared_prefix_len if shared_prefix_len is None else int(shared_prefix_len)
-                block_ckpt_pos = 0
-                block_is_pinned_sys = False
-                if eff_shared_len >= _PREFIX_CACHE_MIN_TOKENS and start_offset < eff_shared_len < seq_len_p:
-                    block_ckpt_pos = eff_shared_len
-                    block_is_pinned_sys = True
-                elif start_offset == 0 and seq_len_p >= prefill_chunk + 64:
-                    block_ckpt_pos = ((seq_len_p - 64) // prefill_chunk) * prefill_chunk
-                block_pkv_cpu: Any = None
-                block_h_tail_cpu: Optional[torch.Tensor] = None
+                radix_blk_toks = max(128, int(os.environ.get("TMMU_RADIX_BLOCK_TOKENS", "256").strip() or "256"))
+                ckpt_schedule: List[Tuple[int, bool]] = (
+                    compute_radix_prefill_checkpoints(
+                        start_offset=start_offset,
+                        seq_len_p=seq_len_p,
+                        shared_prefix_len=eff_shared_len,
+                        min_tokens=self.radix_cache.min_tokens,
+                        base_block_tokens=radix_blk_toks,
+                    )
+                    if admit_prefix_cache
+                    else []
+                )
+                ckpt_cursor = 0
+                pending_interior_ckpts: List[
+                    Tuple[int, bool, Any, torch.Tensor, Optional[Tuple[int, int, torch.Tensor, torch.Tensor]]]
+                ] = []
 
                 rolling_tail: Optional[torch.Tensor] = h_prev_tail_gpu
                 # For Qwen4Exp MTP, capture 4-stream pre-mixer hidden states (`[1, T, hc*D]`) via a lightweight pre-hook!
@@ -1753,9 +1552,13 @@ class TensorMMUEngine:
                         if cancel_event is not None and cancel_event.is_set():
                             prefill_cancelled = True
                             break
+                        while ckpt_cursor < len(ckpt_schedule) and ckpt_schedule[ckpt_cursor][0] <= p_start:
+                            ckpt_cursor += 1
+                        next_ckpt_pos = ckpt_schedule[ckpt_cursor][0] if ckpt_cursor < len(ckpt_schedule) else 0
+                        next_ckpt_pin = ckpt_schedule[ckpt_cursor][1] if ckpt_cursor < len(ckpt_schedule) else False
                         p_end = min(seq_len_p, p_start + prefill_chunk)
-                        if block_ckpt_pos > p_start and block_ckpt_pos < p_end:
-                            p_end = block_ckpt_pos
+                        if next_ckpt_pos > p_start and next_ckpt_pos < p_end:
+                            p_end = next_ckpt_pos
                         df_keep_s = p_end
                         if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None:
                             d_win = self.dflash_drafter.max_sliding_window
@@ -1763,8 +1566,8 @@ class TensorMMUEngine:
                                 df_keep_s = p_start
                             else:
                                 df_keep_s = max(p_start, seq_len_p - d_win)
-                                if admit_prefix_cache and block_ckpt_pos >= _PREFIX_CACHE_MIN_TOKENS and p_end <= block_ckpt_pos:
-                                    df_keep_s = min(df_keep_s, max(p_start, block_ckpt_pos - d_win))
+                                if admit_prefix_cache and next_ckpt_pos >= self.radix_cache.min_tokens and p_end <= next_ckpt_pos:
+                                    df_keep_s = min(df_keep_s, max(p_start, next_ckpt_pos - d_win))
                             if df_keep_s < p_end:
                                 dflash_hooks.arm(rel_start=df_keep_s - p_start)
                             else:
@@ -1824,11 +1627,16 @@ class TensorMMUEngine:
                             del cat_t
                         del c_h, c_h_mtp
 
-                        if block_ckpt_pos > 0 and p_end == block_ckpt_pos and pkv is not None and rolling_tail is not None:
-                            block_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
-                            block_h_tail_cpu = rolling_tail.detach().to(device=cpu_dev, copy=True)
-                            if dflash_active and self.dflash_drafter is not None:
-                                block_dflash_kv_cpu = self.dflash_drafter.snapshot_kv_cpu(block_ckpt_pos)
+                        if next_ckpt_pos > 0 and p_end == next_ckpt_pos and pkv is not None and rolling_tail is not None:
+                            b_pkv = _clone_cache_tree_to_device(pkv, cpu_dev)
+                            b_htail = rolling_tail.detach().to(device=cpu_dev, copy=True)
+                            b_df = (
+                                self.dflash_drafter.snapshot_kv_cpu(next_ckpt_pos)
+                                if (dflash_active and self.dflash_drafter is not None)
+                                else None
+                            )
+                            pending_interior_ckpts.append((next_ckpt_pos, next_ckpt_pin, b_pkv, b_htail, b_df))
+                            ckpt_cursor += 1
 
                         p_start = p_end
                         if (
@@ -1865,10 +1673,7 @@ class TensorMMUEngine:
                 start_offset = 0
                 h_prev_tail_gpu = None
                 hit_mtp_kv_cpu = None
-                block_ckpt_pos = 0
-                block_is_pinned_sys = False
-                block_pkv_cpu = None
-                block_h_tail_cpu = None
+                pending_interior_ckpts = []
                 df_keep_s_full = 0
                 if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None:
                     seq_len_f = int(prompt_ids.shape[1])
@@ -1923,40 +1728,43 @@ class TensorMMUEngine:
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
 
-            # Save pinned system+tools prefix checkpoint AND session-tip checkpoint into CPU RAM LRU (`0` GPU VRAM!)
+            # Save interior Radix block checkpoints, pinned system+tools boundary, and exact prompt-tip into CPU Radix Trie (`0` VRAM!)
             if (
                 admit_prefix_cache
                 and base_trunk is not None
                 and pkv is not None
-                and int(prompt_ids.shape[1]) >= _PREFIX_CACHE_MIN_TOKENS
+                and int(prompt_ids.shape[1]) >= self.radix_cache.min_tokens
             ):
                 cpu_dev = torch.device("cpu")
-                if block_ckpt_pos >= _PREFIX_CACHE_MIN_TOKENS and block_pkv_cpu is not None and block_h_tail_cpu is not None:
-                    b_mtp = self.native_mtp.snapshot_kv_cpu(block_ckpt_pos - 1) if mtp_active and self.native_mtp is not None else None
-                    self._store_prefix_entry(
-                        prompt_list[:block_ckpt_pos],
-                        block_pkv_cpu,
-                        block_h_tail_cpu,
-                        b_mtp,
-                        pinned_system=block_is_pinned_sys,
-                        dflash_kv_cpu=block_dflash_kv_cpu,
-                    )
+                for c_pos, c_pin, c_pkv_cpu, c_htail_cpu, c_df_cpu in pending_interior_ckpts:
+                    if c_pos >= self.radix_cache.min_tokens:
+                        c_mtp = (
+                            self.native_mtp.snapshot_kv_cpu(c_pos - 1)
+                            if (mtp_active and self.native_mtp is not None)
+                            else None
+                        )
+                        self._store_prefix_entry(
+                            prompt_list[:c_pos],
+                            c_pkv_cpu,
+                            c_htail_cpu,
+                            c_mtp,
+                            pinned_system=c_pin,
+                            dflash_kv_cpu=c_df_cpu,
+                        )
                 full_pkv_cpu = _clone_cache_tree_to_device(pkv, cpu_dev)
                 full_h_tail_cpu = ctx_tail.detach().to(device=cpu_dev, copy=True)
                 full_mtp_cpu = self.native_mtp.snapshot_kv_cpu() if mtp_active and self.native_mtp is not None else None
                 full_dflash_cpu = self.dflash_drafter.snapshot_kv_cpu() if dflash_active and self.dflash_drafter is not None else None
-                superseded = hit_entry if (hit_entry is not None and not hit_entry.pinned_system) else None
                 self._store_prefix_entry(
                     prompt_list,
                     full_pkv_cpu,
                     full_h_tail_cpu,
                     full_mtp_cpu,
                     pinned_system=False,
-                    replace_entry=superseded,
                     dflash_kv_cpu=full_dflash_cpu,
                 )
 
-            del ctx_tail, h_prev_tail_gpu, block_pkv_cpu, block_h_tail_cpu, block_dflash_kv_cpu
+            del ctx_tail, h_prev_tail_gpu, pending_interior_ckpts, block_dflash_kv_cpu
             # Release oversized prefill scratch buffer (`~320 MiB` at 4096 chunk) before KV/graph binding
             if dev.type == "cuda":
                 from runtime.moe_tlb_kernels import get_shared_moe_workspace
@@ -2186,13 +1994,33 @@ class TensorMMUEngine:
                                 dflash_rem_clipped = k_budget < dflash_ctrl.current_k
                             else:
                                 dflash_k_req = min(k_budget, self.dflash_drafter.max_draft_tokens)
-                            draft_toks = self.dflash_drafter.draft_block(
-                                anchor_tok_id=last_tok,
-                                max_draft_tokens=dflash_k_req,
-                                step0_bitmask_gpu=step0_bm_gpu,
+                            pld_fusion_on = (
+                                eff_draft_mode == "dflash"
+                                and os.environ.get("TMMU_DFLASH_PLD_FUSION", "1").strip().lower()
+                                not in ("0", "false", "no", "off")
                             )
-                            if draft_toks:
-                                draft_source = "dflash"
+                            cand_pld: List[int] = []
+                            matched_n = 0
+                            if pld_fusion_on and dflash_k_req > 0:
+                                cand_pld, matched_n = self.pld_drafter.draft(
+                                    seq_ids, dflash_k_req, eos_ids=eos_ids, min_order_override=3
+                                )
+                            if cand_pld and matched_n >= 6 and len(cand_pld) >= dflash_k_req:
+                                draft_toks = cand_pld[:dflash_k_req]
+                                draft_source = "pld"
+                            else:
+                                pld_bonus = (
+                                    5.5 if matched_n >= 5 else (4.25 if matched_n == 4 else (3.25 if matched_n >= 3 else 0.0))
+                                ) if cand_pld else 0.0
+                                draft_toks = self.dflash_drafter.draft_block(
+                                    anchor_tok_id=last_tok,
+                                    max_draft_tokens=dflash_k_req,
+                                    step0_bitmask_gpu=step0_bm_gpu,
+                                    pld_hint_ids=cand_pld if pld_bonus > 0.0 else None,
+                                    pld_logit_bonus=pld_bonus,
+                                )
+                                if draft_toks:
+                                    draft_source = "dflash"
                     elif eff_draft_mode == "mtp_only":
                         if self.native_mtp is not None:
                             all_mapped_now = bool(
@@ -2224,18 +2052,23 @@ class TensorMMUEngine:
                                 dflash_rem_clipped = k_budget < dflash_ctrl.current_k
                             else:
                                 k_df = min(self.dflash_drafter.max_draft_tokens, k_budget)
+                            dflash_k_req = k_df
                             cand_pld, matched_n = self.pld_drafter.draft(
-                                seq_ids, k_df, eos_ids=eos_ids, min_order_override=5
+                                seq_ids, k_df, eos_ids=eos_ids, min_order_override=3
                             )
                             if cand_pld and matched_n >= 5 and len(cand_pld) >= k_df:
-                                draft_toks = cand_pld
+                                draft_toks = cand_pld[:k_df]
                                 draft_source = "pld"
                             else:
-                                dflash_k_req = k_df
+                                pld_bonus = (
+                                    5.5 if matched_n >= 5 else (4.25 if matched_n == 4 else (3.25 if matched_n >= 3 else 0.0))
+                                ) if cand_pld else 0.0
                                 draft_toks = self.dflash_drafter.draft_block(
                                     anchor_tok_id=last_tok,
                                     max_draft_tokens=k_df,
                                     step0_bitmask_gpu=step0_bm_gpu,
+                                    pld_hint_ids=cand_pld if pld_bonus > 0.0 else None,
+                                    pld_logit_bonus=pld_bonus,
                                 )
                                 if draft_toks:
                                     draft_source = "dflash"
@@ -2434,14 +2267,14 @@ class TensorMMUEngine:
                     eagle_accepted += n_acc
                 elif draft_source == "dflash":
                     dflash_accepted += n_acc
-                    if dflash_ctrl is not None and dflash_k_req > 0:
-                        dflash_ctrl.record_step(
-                            k_requested=dflash_k_req,
-                            k_verified=K,
-                            n_accepted=n_acc,
-                            rem_clipped=dflash_rem_clipped,
-                            allow_b6=bool(still_thinking or temperature <= 1e-5),
-                        )
+                if draft_source in ("dflash", "pld") and dflash_ctrl is not None and dflash_k_req > 0:
+                    dflash_ctrl.record_step(
+                        k_requested=dflash_k_req,
+                        k_verified=K,
+                        n_accepted=n_acc,
+                        rem_clipped=dflash_rem_clipped,
+                        allow_b6=bool(still_thinking or temperature <= 1e-5),
+                    )
 
                 eff_kv_add = max(1, valid_kv_added)
                 if use_graph_step:
@@ -2514,6 +2347,62 @@ class TensorMMUEngine:
                 torch.cuda.synchronize(dev)
             decode_elapsed_s = time.perf_counter() - t_decode_start
             elapsed_s = time.perf_counter() - t_start
+
+            # Snapshot completed assistant turn (`prompt_ids + generated_ids`) into the CPU Radix Trie (`0` added TTFT/decode latency!)
+            if (
+                admit_prefix_cache
+                and finish_reason != "cancelled"
+                and base_trunk is not None
+                and len(gen_ids) >= 4
+            ):
+                cpu_dev_end = torch.device("cpu")
+                if runner_bound and runner is not None and runner.can_export_cache_to_cpu():
+                    turn_len = int(runner.cur_seq_len)
+                    if turn_len >= self.radix_cache.min_tokens and turn_len <= len(seq_ids):
+                        turn_pkv_cpu = runner.export_cache_to_cpu()
+                        if turn_pkv_cpu is not None:
+                            turn_h_tail_cpu = h_verified.detach().to(device=cpu_dev_end, copy=True)
+                            turn_mtp_cpu = (
+                                self.native_mtp.snapshot_kv_cpu(turn_len - 1)
+                                if (mtp_active and self.native_mtp is not None)
+                                else None
+                            )
+                            turn_df_cpu = (
+                                self.dflash_drafter.snapshot_kv_cpu(turn_len)
+                                if (dflash_active and self.dflash_drafter is not None)
+                                else None
+                            )
+                            self._store_prefix_entry(
+                                seq_ids[:turn_len],
+                                turn_pkv_cpu,
+                                turn_h_tail_cpu,
+                                turn_mtp_cpu,
+                                pinned_system=False,
+                                dflash_kv_cpu=turn_df_cpu,
+                            )
+                elif pkv is not None:
+                    turn_len_e = len(seq_ids) - (0 if finish_reason == "stop" and hit_eos else 1)
+                    if turn_len_e >= self.radix_cache.min_tokens and turn_len_e <= len(seq_ids):
+                        turn_pkv_e = _clone_cache_tree_to_device(pkv, cpu_dev_end)
+                        turn_ht_e = h_verified.detach().to(device=cpu_dev_end, copy=True)
+                        turn_mtp_e = (
+                            self.native_mtp.snapshot_kv_cpu(turn_len_e - 1)
+                            if (mtp_active and self.native_mtp is not None)
+                            else None
+                        )
+                        turn_df_e = (
+                            self.dflash_drafter.snapshot_kv_cpu(turn_len_e)
+                            if (dflash_active and self.dflash_drafter is not None)
+                            else None
+                        )
+                        self._store_prefix_entry(
+                            seq_ids[:turn_len_e],
+                            turn_pkv_e,
+                            turn_ht_e,
+                            turn_mtp_e,
+                            pinned_system=False,
+                            dflash_kv_cpu=turn_df_e,
+                        )
             del pkv
         except torch.cuda.OutOfMemoryError:
             gc.collect()
@@ -2967,6 +2856,8 @@ def create_openai_web_app(
     fail_livez_on_error: bool = False,
 ) -> web.Application:
     gpu_lock = _PriorityAsyncLock()
+    batch_scheduler = MultiAgentBatchScheduler(engine=engine, gpu_lock=gpu_lock)
+    engine.batch_scheduler = batch_scheduler
     auth_protected_prefixes = ("/v1/", "/chat/", "/completions", "/messages", "/models")
 
     @web.middleware
@@ -3149,6 +3040,8 @@ def create_openai_web_app(
         async with gpu_lock.acquire(priority=0):
             loop = asyncio.get_running_loop()
             if "nvm_dir" in body and body["nvm_dir"]:
+                if body.get("max_batch_size") is not None:
+                    batch_scheduler.set_max_batch_size(int(body["max_batch_size"]))
                 st = await loop.run_in_executor(
                     None,
                     lambda: engine.load_cartridge(
@@ -3164,6 +3057,8 @@ def create_openai_web_app(
             else:
                 if not engine.is_ready:
                     return _not_ready_response(anthropic_format=False)
+                if body.get("max_batch_size") is not None:
+                    batch_scheduler.set_max_batch_size(int(body["max_batch_size"]))
                 st = await loop.run_in_executor(
                     None,
                     lambda: engine.update_runtime_config(
@@ -3178,6 +3073,17 @@ def create_openai_web_app(
                     ),
                 )
         return web.json_response(st)
+
+    async def _resolve_or_swap_model(requested_model: Optional[str], priority: int = 0) -> str:
+        if not requested_model or requested_model in (
+            "default",
+            engine.active_model_id,
+            f"{engine.active_model_id}.nvm",
+            f"{engine.active_model_id}.tmmu",
+        ) or not engine.auto_swap_model:
+            return engine.active_model_id
+        async with gpu_lock.acquire(priority=priority):
+            return await _maybe_swap_model_locked(requested_model)
 
     async def _maybe_swap_model_locked(requested_model: Optional[str]) -> str:
         if not requested_model or requested_model in (
@@ -3234,11 +3140,10 @@ def create_openai_web_app(
         created = int(time.time())
         req_priority = 1 if (not allowed_tool_names and not stream and len(messages) <= 2) else 0
 
-        if not stream:
-            async with gpu_lock.acquire(priority=req_priority):
-                if not engine.is_ready:
-                    return _not_ready_response(anthropic_format=False)
-                model_id = await _maybe_swap_model_locked(req_model)
+        batch_scheduler.in_flight_http_requests += 1
+        try:
+            if not stream:
+                model_id = await _resolve_or_swap_model(req_model, priority=req_priority)
                 enable_thinking, thinking_budget, eff_effort = _resolve_thinking_and_effort(
                     body,
                     engine.default_thinking_budget,
@@ -3253,12 +3158,11 @@ def create_openai_web_app(
                     enable_thinking=enable_thinking,
                     reasoning_effort=eff_effort,
                 )
+                req_shared_len = engine._last_shared_prefix_len
                 prompt_tok_cnt = int(prompt_ids.shape[-1])
-                is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (prompt_tok_cnt < 4096)
-                loop = asyncio.get_running_loop()
-                stats, finish_reason = await loop.run_in_executor(
-                    None,
-                    lambda: engine.generate_streaming_sync(
+                is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (max_tokens <= 64) and (prompt_tok_cnt < 1024)
+                stats, finish_reason = await batch_scheduler.submit(
+                    BatchGenTicket(
                         prompt_ids=prompt_ids,
                         max_new_tokens=max_tokens,
                         temperature=temperature,
@@ -3270,80 +3174,83 @@ def create_openai_web_app(
                         enable_thinking=enable_thinking,
                         thinking_token_budget=thinking_budget,
                         tools_active=tools_active,
+                        shared_prefix_len=req_shared_len,
                         admit_prefix_cache=not is_oneshot_aux,
                         freeze_l1_promotion=is_oneshot_aux,
                         mtp_draft_k=req_mtp_k,
                         mtp_min_conf=req_mtp_conf,
                         response_format=req_response_format,
-                    ),
+                        priority=req_priority,
+                    )
                 )
 
-            prompt_opened = bool(enable_thinking and engine._prompt_opens_thought_block(prompt_ids))
-            reasoning_txt, answer_txt, raw_ans_spec = _split_thinking_and_answer(
-                stats.generated_ids, engine.tokenizer, prompt_opened_thought=prompt_opened
-            )
-            answer_txt, _ = _trim_at_stop_strings(answer_txt, stop_strings)
-            parsed_tools: List[ParsedToolCall] = []
-            if tools_active:
-                answer_txt, parsed_tools = parse_tool_calls_from_output(
-                    answer_txt,
-                    raw_with_special=raw_ans_spec,
-                    allowed_tool_names=allowed_tool_names,
-                    tools=raw_tools,
+                prompt_opened = bool(enable_thinking and engine._prompt_opens_thought_block(prompt_ids))
+                reasoning_txt, answer_txt, raw_ans_spec = _split_thinking_and_answer(
+                    stats.generated_ids, engine.tokenizer, prompt_opened_thought=prompt_opened
                 )
+                answer_txt, _ = _trim_at_stop_strings(answer_txt, stop_strings)
+                parsed_tools: List[ParsedToolCall] = []
+                if tools_active:
+                    answer_txt, parsed_tools = parse_tool_calls_from_output(
+                        answer_txt,
+                        raw_with_special=raw_ans_spec,
+                        allowed_tool_names=allowed_tool_names,
+                        tools=raw_tools,
+                    )
 
-            msg_obj: Dict[str, Any] = {
-                "role": "assistant",
-                "content": (answer_txt if (answer_txt or not parsed_tools) else None),
-            }
-            if reasoning_txt:
-                msg_obj["reasoning_content"] = reasoning_txt
-            if parsed_tools:
-                msg_obj["tool_calls"] = [tc.to_openai_dict() for tc in parsed_tools]
-                eff_finish = "tool_calls"
-            else:
-                eff_finish = finish_reason if finish_reason in ("stop", "length") else "stop"
-
-            comp_toks = stats.emitted_tokens
-            tel_obj = engine.last_request_telemetry or engine._format_telemetry(stats)
-            return web.json_response(
-                {
-                    "id": req_id,
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": msg_obj,
-                            "finish_reason": eff_finish,
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": prompt_tok_cnt,
-                        "completion_tokens": comp_toks,
-                        "total_tokens": prompt_tok_cnt + comp_toks,
-                    },
-                    "tensormmu_telemetry": tel_obj,
-                    "neuralvm_telemetry": tel_obj,
+                msg_obj: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": (answer_txt if (answer_txt or not parsed_tools) else None),
                 }
+                if reasoning_txt:
+                    msg_obj["reasoning_content"] = reasoning_txt
+                if parsed_tools:
+                    msg_obj["tool_calls"] = [tc.to_openai_dict() for tc in parsed_tools]
+                    eff_finish = "tool_calls"
+                else:
+                    eff_finish = finish_reason if finish_reason in ("stop", "length") else "stop"
+
+                comp_toks = stats.emitted_tokens
+                tel_obj = engine._format_telemetry(stats)
+                if engine.last_request_telemetry and engine.last_request_telemetry.get("emitted_tokens") == comp_toks:
+                    tel_obj = engine.last_request_telemetry
+                return web.json_response(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": msg_obj,
+                                "finish_reason": eff_finish,
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": prompt_tok_cnt,
+                            "completion_tokens": comp_toks,
+                            "total_tokens": prompt_tok_cnt + comp_toks,
+                        },
+                        "tensormmu_telemetry": tel_obj,
+                        "neuralvm_telemetry": tel_obj,
+                    }
+                )
+
+            # Streaming SSE (`text/event-stream`)
+            resp = web.StreamResponse(
+                status=200,
+                reason="OK",
+                headers={
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
             )
+            await resp.prepare(request)
 
-        # Streaming SSE (`text/event-stream`)
-        resp = web.StreamResponse(
-            status=200,
-            reason="OK",
-            headers={
-                "Content-Type": "text/event-stream; charset=utf-8",
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-        await resp.prepare(request)
-
-        async with gpu_lock.acquire(priority=req_priority):
-            model_id = await _maybe_swap_model_locked(req_model)
+            model_id = await _resolve_or_swap_model(req_model, priority=req_priority)
             enable_thinking, thinking_budget, eff_effort = _resolve_thinking_and_effort(
                 body,
                 engine.default_thinking_budget,
@@ -3358,8 +3265,9 @@ def create_openai_web_app(
                 enable_thinking=enable_thinking,
                 reasoning_effort=eff_effort,
             )
+            req_shared_len = engine._last_shared_prefix_len
             prompt_tok_cnt = int(prompt_ids.shape[-1])
-            is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (prompt_tok_cnt < 4096)
+            is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (max_tokens <= 64) and (prompt_tok_cnt < 1024)
 
             init_chunk = {
                 "id": req_id,
@@ -3391,32 +3299,36 @@ def create_openai_web_app(
             def _push_cb(step_toks: List[int]) -> None:
                 loop.call_soon_threadsafe(tok_queue.put_nowait, list(step_toks))
 
-            def _worker() -> Tuple[SpeculativeDecodeStats, str]:
+            async def _submit_and_close() -> Tuple[SpeculativeDecodeStats, str]:
                 try:
-                    return engine.generate_streaming_sync(
-                        prompt_ids=prompt_ids,
-                        max_new_tokens=max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        repetition_penalty=repetition_penalty,
-                        stop_strings=stop_strings,
-                        seed=seed,
-                        enable_thinking=enable_thinking,
-                        thinking_token_budget=thinking_budget,
-                        tools_active=tools_active,
-                        admit_prefix_cache=not is_oneshot_aux,
-                        freeze_l1_promotion=is_oneshot_aux,
-                        mtp_draft_k=req_mtp_k,
-                        mtp_min_conf=req_mtp_conf,
-                        response_format=req_response_format,
-                        on_step_tokens=_push_cb,
-                        cancel_event=cancel_ev,
+                    return await batch_scheduler.submit(
+                        BatchGenTicket(
+                            prompt_ids=prompt_ids,
+                            max_new_tokens=max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            repetition_penalty=repetition_penalty,
+                            stop_strings=stop_strings,
+                            seed=seed,
+                            enable_thinking=enable_thinking,
+                            thinking_token_budget=thinking_budget,
+                            tools_active=tools_active,
+                            shared_prefix_len=req_shared_len,
+                            admit_prefix_cache=not is_oneshot_aux,
+                            freeze_l1_promotion=is_oneshot_aux,
+                            mtp_draft_k=req_mtp_k,
+                            mtp_min_conf=req_mtp_conf,
+                            response_format=req_response_format,
+                            on_step_tokens=_push_cb,
+                            cancel_event=cancel_ev,
+                            priority=req_priority,
+                        )
                     )
                 finally:
-                    loop.call_soon_threadsafe(tok_queue.put_nowait, None)
+                    tok_queue.put_nowait(None)
 
-            gen_fut = loop.run_in_executor(None, _worker)
+            gen_fut = asyncio.create_task(_submit_and_close())
 
             try:
                 while True:
@@ -3568,11 +3480,13 @@ def create_openai_web_app(
                 await gen_fut
                 return resp
 
-        try:
-            await resp.write_eof()
-        except (ConnectionError, OSError, asyncio.CancelledError):
-            pass
-        return resp
+            try:
+                await resp.write_eof()
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                pass
+            return resp
+        finally:
+            batch_scheduler.in_flight_http_requests = max(0, batch_scheduler.in_flight_http_requests - 1)
 
     # -----------------------------------------------------------------------
     # Anthropic `/v1/messages` & `/v1/messages/count_tokens` (Claude Code / SDK)
@@ -3652,7 +3566,7 @@ def create_openai_web_app(
                     reasoning_effort=eff_effort,
                 )
                 in_toks = int(prompt_ids.shape[-1])
-                is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (in_toks < 4096)
+                is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (max_tokens <= 64) and (in_toks < 1024)
                 loop = asyncio.get_running_loop()
                 stats, finish_reason = await loop.run_in_executor(
                     None,
@@ -3751,7 +3665,7 @@ def create_openai_web_app(
                 reasoning_effort=eff_effort,
             )
             in_toks = int(prompt_ids.shape[-1])
-            is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (in_toks < 4096)
+            is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (max_tokens <= 64) and (in_toks < 1024)
             eff_model_name = req_model or model_id
 
             await resp.write(
@@ -4133,17 +4047,14 @@ def create_openai_web_app(
         req_id = f"cmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
 
-        if not stream:
-            async with gpu_lock.acquire(priority=1):
-                if not engine.is_ready:
-                    return _not_ready_response(anthropic_format=False)
-                model_id = await _maybe_swap_model_locked(req_model)
+        batch_scheduler.in_flight_http_requests += 1
+        try:
+            if not stream:
+                model_id = await _resolve_or_swap_model(req_model, priority=1)
                 prompt_ids = engine.tokenizer(prompt_str, return_tensors="pt").input_ids.to(engine.device)
                 prompt_tok_cnt = int(prompt_ids.shape[-1])
-                loop = asyncio.get_running_loop()
-                stats, finish_reason = await loop.run_in_executor(
-                    None,
-                    lambda: engine.generate_streaming_sync(
+                stats, finish_reason = await batch_scheduler.submit(
+                    BatchGenTicket(
                         prompt_ids=prompt_ids,
                         max_new_tokens=max_tokens,
                         temperature=temperature,
@@ -4153,52 +4064,52 @@ def create_openai_web_app(
                         stop_strings=stop_strings,
                         seed=seed,
                         shared_prefix_len=0,
-                        admit_prefix_cache=False,
-                        freeze_l1_promotion=(prompt_tok_cnt < 4096),
-                    ),
+                        admit_prefix_cache=(prompt_tok_cnt >= engine.radix_cache.min_tokens and max_tokens > 64),
+                        freeze_l1_promotion=(prompt_tok_cnt < 1024 and max_tokens <= 64),
+                        priority=1,
+                    )
                 )
-            text_out, _ = _trim_at_stop_strings(
-                engine.tokenizer.decode(stats.generated_ids, skip_special_tokens=True),
-                stop_strings,
-            )
-            tel_obj = engine.last_request_telemetry or engine._format_telemetry(stats)
-            return web.json_response(
-                {
-                    "id": req_id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [
-                        {
-                            "text": text_out,
-                            "index": 0,
-                            "logprobs": None,
-                            "finish_reason": finish_reason if finish_reason in ("stop", "length") else "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": prompt_tok_cnt,
-                        "completion_tokens": stats.emitted_tokens,
-                        "total_tokens": prompt_tok_cnt + stats.emitted_tokens,
-                    },
-                    "tensormmu_telemetry": tel_obj,
-                    "neuralvm_telemetry": tel_obj,
-                }
-            )
+                text_out, _ = _trim_at_stop_strings(
+                    engine.tokenizer.decode(stats.generated_ids, skip_special_tokens=True),
+                    stop_strings,
+                )
+                tel_obj = engine._format_telemetry(stats)
+                return web.json_response(
+                    {
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [
+                            {
+                                "text": text_out,
+                                "index": 0,
+                                "logprobs": None,
+                                "finish_reason": finish_reason if finish_reason in ("stop", "length") else "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": prompt_tok_cnt,
+                            "completion_tokens": stats.emitted_tokens,
+                            "total_tokens": prompt_tok_cnt + stats.emitted_tokens,
+                        },
+                        "tensormmu_telemetry": tel_obj,
+                        "neuralvm_telemetry": tel_obj,
+                    }
+                )
 
-        resp = web.StreamResponse(
-            status=200,
-            reason="OK",
-            headers={
-                "Content-Type": "text/event-stream; charset=utf-8",
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-            },
-        )
-        await resp.prepare(request)
+            resp = web.StreamResponse(
+                status=200,
+                reason="OK",
+                headers={
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                },
+            )
+            await resp.prepare(request)
 
-        async with gpu_lock.acquire(priority=0):
-            model_id = await _maybe_swap_model_locked(req_model)
+            model_id = await _resolve_or_swap_model(req_model, priority=0)
             prompt_ids = engine.tokenizer(prompt_str, return_tensors="pt").input_ids.to(engine.device)
             loop = asyncio.get_running_loop()
             tok_queue: asyncio.Queue[Optional[List[int]]] = asyncio.Queue()
@@ -4208,25 +4119,28 @@ def create_openai_web_app(
             def _push_cb(step_toks: List[int]) -> None:
                 loop.call_soon_threadsafe(tok_queue.put_nowait, list(step_toks))
 
-            def _worker() -> Tuple[SpeculativeDecodeStats, str]:
+            async def _submit_cmpl_and_close() -> Tuple[SpeculativeDecodeStats, str]:
                 try:
-                    return engine.generate_streaming_sync(
-                        prompt_ids=prompt_ids,
-                        max_new_tokens=max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        repetition_penalty=repetition_penalty,
-                        stop_strings=stop_strings,
-                        seed=seed,
-                        shared_prefix_len=0,
-                        on_step_tokens=_push_cb,
-                        cancel_event=cancel_ev,
+                    return await batch_scheduler.submit(
+                        BatchGenTicket(
+                            prompt_ids=prompt_ids,
+                            max_new_tokens=max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            repetition_penalty=repetition_penalty,
+                            stop_strings=stop_strings,
+                            seed=seed,
+                            shared_prefix_len=0,
+                            on_step_tokens=_push_cb,
+                            cancel_event=cancel_ev,
+                            priority=0,
+                        )
                     )
                 finally:
-                    loop.call_soon_threadsafe(tok_queue.put_nowait, None)
+                    tok_queue.put_nowait(None)
 
-            gen_fut = loop.run_in_executor(None, _worker)
+            gen_fut = asyncio.create_task(_submit_cmpl_and_close())
             try:
                 while True:
                     try:
@@ -4261,11 +4175,13 @@ def create_openai_web_app(
                 await gen_fut
                 return resp
 
-        try:
-            await resp.write_eof()
-        except (ConnectionError, OSError, asyncio.CancelledError):
-            pass
-        return resp
+            try:
+                await resp.write_eof()
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                pass
+            return resp
+        finally:
+            batch_scheduler.in_flight_http_requests = max(0, batch_scheduler.in_flight_http_requests - 1)
 
     # UI & Docs
     app.router.add_get("/", handle_playground)
