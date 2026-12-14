@@ -1252,7 +1252,8 @@ class PhaseCLayerLauncher:
         stream_h = torch.cuda.current_stream(self.device)._as_parameter_
         launch = self.libcuda.cuLaunchKernel
 
-        vm_paged = 1 if (mlp.mode == "vm_paged" and mlp.tlb_cache.tlb_slots > 0) else 0
+        is_all_res = mlp.mode == "all_resident" and mlp.tlb_cache.tlb_slots > 0
+        vm_paged = 1 if (is_all_res or (mlp.mode == "vm_paged" and mlp.tlb_cache.tlb_slots > 0)) else 0
         # Re-bind bridge pointers dynamically in case U_bridge / V_bridge tensors were updated after init
         self._x_ptr.value = flat_x_bf16.data_ptr()
         self._out_ptr.value = out_bf16.data_ptr()
@@ -1265,7 +1266,23 @@ class PhaseCLayerLauncher:
             raise RuntimeError(f"phase_c_stage1_kernel launch failed with CUDA error {res}")
 
         n_act = 0
-        if vm_paged:
+        if is_all_res:
+            tlb = mlp.tlb_cache
+            n_act = tlb._num_valid
+            if n_act > 0:
+                c_act = n_act * mlp.page_size
+                self._tlb_q4_ptr.value = tlb.tlb_packed_q4.data_ptr()
+                self._tlb_sc_ptr.value = tlb.tlb_scales.data_ptr()
+                self._tlb_col_ptr.value = tlb.tlb_col_indices.data_ptr()
+                self._req_ptr.value = 0
+                self._n_act.value = n_act
+                self._k_req.value = 0
+                self._do_router.value = 0
+                grid_tlb_x = (c_act + 3) // 4
+                res = launch(self.ktlb.func, grid_tlb_x, 1, 1, 128, 1, 1, M * 1280 * 4, stream_h, self._ktlb_args, None)
+                if res != 0:
+                    raise RuntimeError(f"phase_c_tlb_gu_upgrade_kernel (all_resident) failed with CUDA error {res}")
+        elif vm_paged:
             is_prefill_step = (orig_shape[1] > 1) if len(orig_shape) == 3 else (M > 1)
             tlb = mlp.tlb_cache
             use_spec_batch = (

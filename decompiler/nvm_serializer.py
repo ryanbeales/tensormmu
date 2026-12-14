@@ -2835,6 +2835,20 @@ def load_nvm_cartridge(
         for m in phase_b_mlps.values():
             m.set_phase_c_enabled(True)
 
+    if (
+        torch.cuda.is_available()
+        and dev.type == "cuda"
+        and dtype == torch.bfloat16
+        and (not phase_b_mlps or all(m.mode == "all_resident" for m in phase_b_mlps.values()))
+    ):
+        from runtime.qwen3_next_kernels import install_fast_moe_core_kernels
+        from runtime.cuda_graph_decode import CUDAGraphDecodeRunner
+
+        install_fast_moe_core_kernels(model)
+        graph_runner = CUDAGraphDecodeRunner(model)
+        if graph_runner.is_supported:
+            model._nvm_graph_runner = graph_runner  # type: ignore[attr-defined]
+
     model.eval()
     if torch.cuda.is_available() and dev.type == "cuda":
         torch.cuda.synchronize(dev)
