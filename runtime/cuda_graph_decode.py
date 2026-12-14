@@ -1992,8 +1992,8 @@ def dequantize_kv_int4_wht_cuda(
 
 def static_kv_write_and_gqa_decode_cuda(
     query_states: torch.Tensor,
-    key_states: torch.Tensor,
-    value_states: torch.Tensor,
+    key_states: Optional[torch.Tensor],
+    value_states: Optional[torch.Tensor],
     k_buf: torch.Tensor,
     v_buf: torch.Tensor,
     past_len_gpu_i32: torch.Tensor,
@@ -2001,19 +2001,18 @@ def static_kv_write_and_gqa_decode_cuda(
     sliding_window: int = 0,
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
+    skip_kv_write: bool = False,
 ) -> torch.Tensor:
-    """Writes `(key_states, value_states)` into `(k_buf, v_buf)` and computes GQA `[1, M, H_q, D]`.
+    """Writes `(key_states, value_states)` into `(k_buf, v_buf)` (unless `skip_kv_write=True`) and computes GQA `[1, M, H_q, D]`.
 
     When `k_buf.dtype == torch.int8` (and `k_scale`/`v_scale` FP32 buffers are provided), quantizes
     new KV vectors symmetrically per `(head, token)` into INT8 and dequantizes on-the-fly during Split-K GQA.
     """
     dev = query_states.device
     q_c = query_states if query_states.is_contiguous() else query_states.contiguous()
-    k_c = key_states if key_states.is_contiguous() else key_states.contiguous()
-    v_c = value_states if value_states.is_contiguous() else value_states.contiguous()
 
     _, H_q, M, D = q_c.shape
-    H_kv = int(k_c.shape[1])
+    H_kv = int(k_buf.shape[1])
     max_seq = int(k_buf.shape[2])
     total_qm = M * H_q
     use_int8 = (k_buf.dtype == torch.int8)
@@ -2024,9 +2023,6 @@ def static_kv_write_and_gqa_decode_cuda(
     libcuda = kd["libcuda"]
     stream_h = torch.cuda.current_stream(dev)._as_parameter_
 
-    # 1. Write new KV positions `[past_len .. past_len + M - 1]`
-    p_kn = ctypes.c_void_p(k_c.data_ptr())
-    p_vn = ctypes.c_void_p(v_c.data_ptr())
     p_kb = ctypes.c_void_p(k_buf.data_ptr())
     p_vb = ctypes.c_void_p(v_buf.data_ptr())
     p_pl = ctypes.c_void_p(past_len_gpu_i32.data_ptr())
@@ -2034,60 +2030,68 @@ def static_kv_write_and_gqa_decode_cuda(
     c_M = ctypes.c_int(M)
     c_D = ctypes.c_int(D)
     c_mseq = ctypes.c_int(max_seq)
-
     if use_int8 or use_int4:
         assert k_scale is not None and v_scale is not None
         p_ks = ctypes.c_void_p(k_scale.data_ptr())
         p_vs = ctypes.c_void_p(v_scale.data_ptr())
-        w_args = (ctypes.c_void_p * 11)(
-            ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_ks), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_vs), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
-        )
-        wk_name = "static_kv_write_int4_wht_kernel" if use_int4 else "static_kv_write_int8_kernel"
-        res = libcuda.cuLaunchKernel(
-            kd[wk_name].func,
-            H_kv * M, 1, 1,
-            32, 1, 1,
-            0,
-            stream_h,
-            w_args,
-            None,
-        )
-        if res != 0:
-            raise RuntimeError(f"{wk_name} failed with CUDA error {res}")
-    else:
-        w_args = (ctypes.c_void_p * 9)(
-            ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
-            ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
-        )
-        tot_kv = H_kv * M * D
-        res = libcuda.cuLaunchKernel(
-            kd["static_kv_write_bf16_kernel"].func,
-            (tot_kv + 255) // 256, 1, 1,
-            256, 1, 1,
-            0,
-            stream_h,
-            w_args,
-            None,
-        )
-        if res != 0:
-            raise RuntimeError(f"static_kv_write_bf16_kernel failed with CUDA error {res}")
+
+    # 1. Write new KV positions `[past_len .. past_len + M - 1]` (skipped for Gemma 4 shared-KV layers)
+    if not skip_kv_write:
+        assert key_states is not None and value_states is not None
+        k_c = key_states if key_states.is_contiguous() else key_states.contiguous()
+        v_c = value_states if value_states.is_contiguous() else value_states.contiguous()
+        p_kn = ctypes.c_void_p(k_c.data_ptr())
+        p_vn = ctypes.c_void_p(v_c.data_ptr())
+        if use_int8 or use_int4:
+            w_args = (ctypes.c_void_p * 11)(
+                ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_ks), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_vs), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+            )
+            wk_name = "static_kv_write_int4_wht_kernel" if use_int4 else "static_kv_write_int8_kernel"
+            res = libcuda.cuLaunchKernel(
+                kd[wk_name].func,
+                H_kv * M, 1, 1,
+                32, 1, 1,
+                0,
+                stream_h,
+                w_args,
+                None,
+            )
+            if res != 0:
+                raise RuntimeError(f"{wk_name} failed with CUDA error {res}")
+        else:
+            w_args = (ctypes.c_void_p * 9)(
+                ctypes.cast(ctypes.byref(p_kn), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_vn), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_Hkv), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_M), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_D), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_mseq), ctypes.c_void_p),
+            )
+            tot_kv = H_kv * M * D
+            res = libcuda.cuLaunchKernel(
+                kd["static_kv_write_bf16_kernel"].func,
+                (tot_kv + 255) // 256, 1, 1,
+                256, 1, 1,
+                0,
+                stream_h,
+                w_args,
+                None,
+            )
+            if res != 0:
+                raise RuntimeError(f"static_kv_write_bf16_kernel failed with CUDA error {res}")
 
     # 2. Split-K Online-Softmax GQA
     p_q = ctypes.c_void_p(q_c.data_ptr())
@@ -2603,6 +2607,7 @@ class _CapturedGraphPlan:
         self.tok_embed_gpu: Optional[torch.Tensor] = None
         self.pos_ids_gpu: Optional[torch.Tensor] = None
         self.ple_embed_gpu: Optional[torch.Tensor] = None
+        self.gemma4_ple_tok_gpu: Optional[torch.Tensor] = None
         self.last_hidden_gpu: Optional[torch.Tensor] = None
         self.last_pre_mixer_gpu: Optional[torch.Tensor] = None
         self.aux_hidden_gpu: Optional[torch.Tensor] = None
@@ -2647,6 +2652,26 @@ class CUDAGraphDecodeRunner:
         self.device = ref_t.device if (ref_t is not None and ref_t.device.type == "cuda") else torch.device("cpu")
 
         self.arch_kind = self._detect_arch_kind()
+        self.gemma4_ple_dim: int = (
+            int(getattr(self.text_model, "hidden_size_per_layer_input", 0) or 0)
+            if (self.arch_kind == "gemma4" and self.text_model is not None)
+            else 0
+        )
+        # Map Gemma 4 KV-shared layers (`is_kv_shared_layer=True`) to their last non-shared source layer of the same type
+        self.kv_shared_src_layer: Dict[int, int] = {}
+        if self.arch_kind == "gemma4" and self.text_model is not None:
+            last_kv_src_by_type: Dict[str, int] = {}
+            l_types = getattr(getattr(self.text_model, "config", None), "layer_types", None) or []
+            for i in range(self.num_layers):
+                sa = getattr(self.layers[i], "self_attn", None)
+                if sa is None:
+                    continue
+                lt = str(getattr(sa, "layer_type", l_types[i] if i < len(l_types) else "sliding_attention"))
+                if getattr(sa, "is_kv_shared_layer", False):
+                    if lt in last_kv_src_by_type:
+                        self.kv_shared_src_layer[i] = last_kv_src_by_type[lt]
+                else:
+                    last_kv_src_by_type[lt] = i
         self.is_supported = self._check_supported()
 
         text_cfg = (
@@ -2746,12 +2771,12 @@ class CUDAGraphDecodeRunner:
             return False
         if self.arch_kind not in ("qwen3_next", "qwen4_exp", "gemma4") or self.text_model is None:
             return False
-        if int(getattr(self.text_model, "hidden_size_per_layer_input", 0) or 0) != 0:
+        if self.arch_kind != "gemma4" and int(getattr(self.text_model, "hidden_size_per_layer_input", 0) or 0) != 0:
             return False
         for i in range(self.num_layers):
             lyr = self.layers[i]
             if hasattr(lyr, "self_attn") and lyr.self_attn is not None:
-                if getattr(lyr.self_attn, "is_kv_shared_layer", False):
+                if getattr(lyr.self_attn, "is_kv_shared_layer", False) and i not in self.kv_shared_src_layer:
                     return False
                 if int(lyr.self_attn.head_dim) > 512 or int(lyr.self_attn.head_dim) % 32 != 0:
                     return False
@@ -2969,6 +2994,8 @@ class CUDAGraphDecodeRunner:
 
         total = 0
         for idx in range(self.num_layers):
+            if idx in self.kv_shared_src_layer:
+                continue
             lyr = self.layers[idx]
             sa = getattr(lyr, "self_attn", None)
             if sa is not None:
@@ -3187,9 +3214,12 @@ class CUDAGraphDecodeRunner:
             return False
 
         pkv_layers = getattr(past_key_values, "layers", None)
-        if pkv_layers is None or len(pkv_layers) < self.num_layers:
+        req_pkv_layers = max((i for i in range(self.num_layers) if i not in self.kv_shared_src_layer), default=-1) + 1
+        if pkv_layers is None or len(pkv_layers) < req_pkv_layers:
             return False
         for idx in range(self.num_layers):
+            if idx in self.kv_shared_src_layer:
+                continue
             lyr = self.layers[idx]
             if hasattr(lyr, "self_attn") and lyr.self_attn is not None:
                 k_chk = getattr(pkv_layers[idx], "keys", None)
@@ -3231,6 +3261,8 @@ class CUDAGraphDecodeRunner:
         mapped_caps: List[int] = []
         gdn_indices: List[int] = []
         for idx in range(self.num_layers):
+            if idx in self.kv_shared_src_layer:
+                continue
             lyr = self.layers[idx]
             c_layer = pkv_layers[idx]
             if hasattr(lyr, "self_attn") and lyr.self_attn is not None:
@@ -3867,7 +3899,7 @@ class CUDAGraphDecodeRunner:
                 attn_out = sa.o_proj(attn_raw * torch.sigmoid(gate))
             return residual + attn_out
 
-        # Gemma-4 Attention
+        # Gemma-4 Attention (supports both standard and `is_kv_shared_layer` layers!)
         from transformers.models.gemma4.modeling_gemma4 import apply_rotary_pos_emb as gemma4_rope
 
         sa = lyr.self_attn
@@ -3880,29 +3912,50 @@ class CUDAGraphDecodeRunner:
         q_states = sa.q_norm(q_states)
         q_states = gemma4_rope(q_states, cos, sin, unsqueeze_dim=2).transpose(1, 2)
 
-        k_raw = sa.k_proj(normed).view(h_shape)
-        v_raw = sa.v_proj(normed).view(h_shape) if sa.v_proj is not None else k_raw
-        k_states = gemma4_rope(sa.k_norm(k_raw), cos, sin, unsqueeze_dim=2).transpose(1, 2)
-        v_states = sa.v_norm(v_raw).transpose(1, 2)
-
         sw = int(sa.sliding_window) if sa.sliding_window is not None else 0
-        attn_raw = static_kv_write_and_gqa_decode_cuda(
-            query_states=q_states,
-            key_states=k_states,
-            value_states=v_states,
-            k_buf=self.k_bufs[layer_idx],
-            v_buf=self.v_bufs[layer_idx],
-            past_len_gpu_i32=self._past_len_gpu,
-            scaling=float(sa.scaling),
-            sliding_window=sw,
-            k_scale=self.k_scales.get(layer_idx),
-            v_scale=self.v_scales.get(layer_idx),
-        )
+        if layer_idx in self.kv_shared_src_layer:
+            kv_src = self.kv_shared_src_layer[layer_idx]
+            attn_raw = static_kv_write_and_gqa_decode_cuda(
+                query_states=q_states,
+                key_states=None,
+                value_states=None,
+                k_buf=self.k_bufs[kv_src],
+                v_buf=self.v_bufs[kv_src],
+                past_len_gpu_i32=self._past_len_gpu,
+                scaling=float(sa.scaling),
+                sliding_window=sw,
+                k_scale=self.k_scales.get(kv_src),
+                v_scale=self.v_scales.get(kv_src),
+                skip_kv_write=True,
+            )
+        else:
+            k_raw = sa.k_proj(normed).view(h_shape)
+            v_raw = sa.v_proj(normed).view(h_shape) if sa.v_proj is not None else k_raw
+            k_states = gemma4_rope(sa.k_norm(k_raw), cos, sin, unsqueeze_dim=2).transpose(1, 2)
+            v_states = sa.v_norm(v_raw).transpose(1, 2)
+
+            attn_raw = static_kv_write_and_gqa_decode_cuda(
+                query_states=q_states,
+                key_states=k_states,
+                value_states=v_states,
+                k_buf=self.k_bufs[layer_idx],
+                v_buf=self.v_bufs[layer_idx],
+                past_len_gpu_i32=self._past_len_gpu,
+                scaling=float(sa.scaling),
+                sliding_window=sw,
+                k_scale=self.k_scales.get(layer_idx),
+                v_scale=self.v_scales.get(layer_idx),
+            )
         attn_out = sa.o_proj(attn_raw.reshape(*in_shape, -1))
         attn_out = lyr.post_attention_layernorm(attn_out)
         return residual + attn_out
 
-    def _forward_ffn_full_graph(self, layer_idx: int, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _forward_ffn_full_graph(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        per_layer_input: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Executes Layer `layer_idx`'s FFN/MoE block inside a zero-sync `full_graph`."""
         lyr = self.layers[layer_idx]
         if self.arch_kind == "qwen4_exp":
@@ -3963,6 +4016,13 @@ class CUDAGraphDecodeRunner:
         else:
             h_comb = h_mlp
         hidden_out = residual + lyr.post_feedforward_layernorm(h_comb)
+        if self.gemma4_ple_dim > 0 and per_layer_input is not None:
+            res_p = hidden_out
+            hp = lyr.per_layer_input_gate(hidden_out)
+            hp = lyr.act_fn(hp) * per_layer_input
+            hp = lyr.per_layer_projection(hp)
+            hp = lyr.post_per_layer_input_norm(hp)
+            hidden_out = res_p + hp
         return hidden_out * lyr.layer_scalar
 
     @staticmethod
@@ -4043,6 +4103,14 @@ class CUDAGraphDecodeRunner:
             embed_mod = self.model.get_input_embeddings()
             embed_mod.lookup_into_gpu(self._last_step_tokens, plan.tok_embed_gpu)
 
+        # Precompute Gemma-4 E4B/E2B offloaded Per-Layer Embeddings (`embed_tokens_per_layer`) before CUDA Graph replay!
+        if self.arch_kind == "gemma4" and self.gemma4_ple_dim > 0 and plan.gemma4_ple_tok_gpu is not None:
+            ple_mod = getattr(self.text_model, "embed_tokens_per_layer", None)
+            if ple_mod is not None:
+                ids_cpu = torch.tensor([self._last_step_tokens], dtype=torch.long, device=self.device)
+                ple_raw = ple_mod(ids_cpu).reshape(1, M, self.num_layers, self.gemma4_ple_dim)
+                plan.gemma4_ple_tok_gpu.copy_(ple_raw.to(device=self.device, dtype=torch.bfloat16), non_blocking=True)
+
         # Precompute Layer-1 NVMe-mmap N-gram PLE lookup on CPU (`~0.03 ms`) before CUDA Graph replay!
         if self.arch_kind == "qwen4_exp" and self.ple_layer_idx is not None and plan.ple_embed_gpu is not None:
             ple_emb_mod = self.layers[self.ple_layer_idx].ple.ple_embedding
@@ -4102,6 +4170,12 @@ class CUDAGraphDecodeRunner:
             ple_dim = int(self.layers[self.ple_layer_idx].ple.key_proj.in_features)
             plan.ple_embed_gpu = torch.zeros((1, M, ple_dim), dtype=torch.bfloat16, device=self.device)
             self._active_ple_embed_gpu = plan.ple_embed_gpu
+        if self.arch_kind == "gemma4" and self.gemma4_ple_dim > 0:
+            ple_mod_chk = getattr(self.text_model, "embed_tokens_per_layer", None)
+            if ple_mod_chk is not None and not isinstance(ple_mod_chk, nn.Embedding):
+                plan.gemma4_ple_tok_gpu = torch.zeros(
+                    (1, M, self.num_layers, self.gemma4_ple_dim), dtype=torch.bfloat16, device=self.device
+                )
         plan.last_hidden_gpu = torch.zeros((1, M, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         if self.arch_kind == "qwen4_exp":
             plan.last_pre_mixer_gpu = torch.zeros((1, M, self.stream_hidden_size), dtype=torch.bfloat16, device=self.device)
@@ -4168,12 +4242,21 @@ class CUDAGraphDecodeRunner:
         if mode == "full_graph":
             def _run_full() -> None:
                 h = plan.tok_embed_gpu if plan.tok_embed_gpu is not None else embed_fn(plan.input_ids_gpu)
+                gemma4_ple_all: Optional[torch.Tensor] = None
+                if self.arch_kind == "gemma4" and self.gemma4_ple_dim > 0:
+                    ple_tok = (
+                        plan.gemma4_ple_tok_gpu
+                        if plan.gemma4_ple_tok_gpu is not None
+                        else self.text_model.get_per_layer_inputs(plan.input_ids_gpu)
+                    )
+                    gemma4_ple_all = self.text_model.project_per_layer_inputs(h, ple_tok)
                 pos_emb = self._compute_rotary(h, plan.pos_ids_gpu)
                 if self.arch_kind == "qwen4_exp" and self.hc_count > 1:
                     h = h.repeat(1, 1, self.hc_count)
                 for l_i in range(self.num_layers):
                     h = self._forward_attention_block(l_i, h, pos_emb, M, plan)
-                    h = self._forward_ffn_full_graph(l_i, h)
+                    pli = gemma4_ple_all[:, :, l_i, :] if gemma4_ple_all is not None else None
+                    h = self._forward_ffn_full_graph(l_i, h, per_layer_input=pli)
                     self._record_aux_layer_output(l_i, h, plan)
                 self._apply_final_head(h, plan)
 
