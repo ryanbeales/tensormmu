@@ -54,3 +54,20 @@ All deployment changes **must** be made via GitOps in **`https://github.com/ryan
 
 - Keep `README.md` concise and scannable (headline benchmarks, quickstart examples for Qwen4 and Gemma 4, agent client snippets, and doc links).
 - Put model-specific tuning and hardware guides in `docs/QWEN4.md` and `docs/GEMMA4.md`, and deep-dive architecture/kernel/comparison details in `docs/ARCHITECTURE.md`.
+
+---
+
+## 4. Container Image Conventions (`Dockerfile` & `docker-compose.yml`)
+
+- Keep `Dockerfile` on **`python:3.11-slim-bookworm`** (with `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility`) rather than `nvidia/cuda:*-devel`, which duplicates the ~6 GB CUDA toolkit already bundled in PyTorch's `cu128` wheels.
+- Keep PyTorch's bundled `nvidia/*/lib` directories registered via `/etc/ld.so.conf.d/nvidia-pip.conf` + `ldconfig`, and retain the build-time `_get_gpu_rtc_library()` check so NVRTC (`libnvrtc.so.12`) resolves cleanly without `/usr/local/cuda`.
+- TensorMMU NVRTC kernels must remain self-contained (zero `#include` directives against CUDA toolkit headers and zero `nvcc` / `torch.utils.cpp_extension` dependencies).
+- Keep `curl`-free healthchecks (Python `urllib.request`) in both `Dockerfile` and `docker-compose.yml`, and preserve `COPY --link` layers so Python-only commits rebuild without touching the PyTorch base layer.
+
+---
+
+## 5. Pre-Compiled `.tmmu` Cartridge Releases (Hugging Face Hub)
+
+- `.tmmu` cartridges are standalone directories of `.safetensors`, `.json`, and `.bin` (N-gram PLE) files — never GGUF.
+- Before uploading an existing local cartridge to Hugging Face Hub, run `tmmu sanitize <cartridge_dir> --source-model <org/repo>` so `manifest.json` contains no local filesystem paths (`source_model` or external `ple_meta.source_file`) and uses standalone `ple_host.safetensors`.
+- Preserve automatic detection of pre-compiled Hugging Face `.tmmu` repos (`manifest.json` with `format_version: "nvm_*"`) across `tmmu check`, `tmmu compile`, and `tmmu serve` so users can pull and serve published cartridges without recompiling.
