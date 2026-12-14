@@ -502,6 +502,17 @@ def _tree_to_device_dedup(
     return obj
 
 
+def _kv_dict_to_device(kv_cpu: Any, dev: torch.device) -> UserDict:
+    """Moves CPU-cached `(k, v)` shared-KV pairs onto `dev` before invoking a Gemma 4 KV-shared layer."""
+    out = UserDict()
+    for k_t, pair in kv_cpu.items():
+        if isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], torch.Tensor):
+            out[k_t] = (pair[0].to(device=dev, non_blocking=True), pair[1].to(device=dev, non_blocking=True))
+        else:
+            out[k_t] = pair
+    return out
+
+
 class _BatchCallEnvelope:
     """Stores initial `H_0`, `attention_mask_2d`, and deduplicated per-layer `(args, kwargs)` on CPU."""
 
@@ -959,7 +970,7 @@ def compile_streaming_to_nvm(
         memo_gpu: Dict[int, torch.Tensor] = {}
         args_gpu = _tree_to_device_dedup(env.layer_args_cpu[idx], dev, memo_gpu)
         kwargs_gpu = _tree_to_device_dedup(env.layer_kwargs_cpu[idx], dev, memo_gpu)
-        kv_work = UserDict(kv_cpu)
+        kv_work = _kv_dict_to_device(kv_cpu, dev)
         h_gpu = h_in_cpu.to(device=dev, dtype=dtype, non_blocking=True)
         out_gpu = _unwrap_layer_output(
             layer_mod(h_gpu, *args_gpu, shared_kv_states=kv_work, **kwargs_gpu)
@@ -1121,7 +1132,7 @@ def compile_streaming_to_nvm(
                         memo_gpu: Dict[int, torch.Tensor] = {}
                         args_gpu = _tree_to_device_dedup(env.layer_args_cpu[idx], dev, memo_gpu)
                         kwargs_gpu = _tree_to_device_dedup(env.layer_kwargs_cpu[idx], dev, memo_gpu)
-                        kv_tmp = UserDict(kv_student_cpu[b_i])
+                        kv_tmp = _kv_dict_to_device(kv_student_cpu[b_i], dev)
                         h_gpu = H_student_cpu[b_i].to(device=dev, dtype=dtype, non_blocking=True)
                         try:
                             _ = layer_mod(h_gpu, *args_gpu, shared_kv_states=kv_tmp, **kwargs_gpu)
@@ -1847,7 +1858,7 @@ def compile_streaming_moe_to_nvm(
         memo_gpu: Dict[Tuple[Any, ...], torch.Tensor] = {}
         args_gpu = _tree_to_device_dedup(env.layer_args_cpu[idx], dev, memo_gpu)
         kwargs_gpu = _tree_to_device_dedup(env.layer_kwargs_cpu[idx], dev, memo_gpu)
-        kv_work = UserDict(kv_cpu)
+        kv_work = _kv_dict_to_device(kv_cpu, dev)
         h_gpu = h_in_cpu.to(device=dev, dtype=dtype, non_blocking=True)
         if _accepts_shared_kv_kwarg(layer_mod):
             out_gpu = _unwrap_layer_output(
@@ -1998,7 +2009,7 @@ def compile_streaming_moe_to_nvm(
                     memo_gpu: Dict[Tuple[Any, ...], torch.Tensor] = {}
                     args_gpu = _tree_to_device_dedup(env.layer_args_cpu[idx], dev, memo_gpu)
                     kwargs_gpu = _tree_to_device_dedup(env.layer_kwargs_cpu[idx], dev, memo_gpu)
-                    kv_tmp = UserDict(kv_student_cpu[b_i])
+                    kv_tmp = _kv_dict_to_device(kv_student_cpu[b_i], dev)
                     h_gpu = H_student_cpu[b_i].to(device=dev, dtype=dtype, non_blocking=True)
                     try:
                         if accepts_skv:
@@ -2997,7 +3008,7 @@ def evaluate_streaming_dense_bf16_ppl(
             memo_gpu: Dict[Tuple[Any, ...], torch.Tensor] = {}
             args_gpu = _tree_to_device_dedup(env.layer_args_cpu[idx], dev, memo_gpu)
             kwargs_gpu = _tree_to_device_dedup(env.layer_kwargs_cpu[idx], dev, memo_gpu)
-            kv_work = UserDict(kv_cur_cpu[b_i])
+            kv_work = _kv_dict_to_device(kv_cur_cpu[b_i], dev)
             out_gpu = _unwrap_layer_output(
                 layer_mod(H_cur_cpu[b_i].to(device=dev, dtype=dtype, non_blocking=True), *args_gpu, shared_kv_states=kv_work, **kwargs_gpu)
             )
