@@ -231,8 +231,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 flush=True,
             )
         except Exception as exc:
+            import traceback
+
             err_str = str(exc)
             engine.set_bootstrap_state("failed", detail=err_str, error=err_str)
+            traceback.print_exc(file=sys.stderr)
             print(f"\n[TensorMMU BOOTSTRAP FAILED] {err_str}", file=sys.stderr, flush=True)
             if args.fail_fast:
                 os._exit(1)

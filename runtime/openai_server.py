@@ -1026,7 +1026,8 @@ class TensorMMUEngine:
                         runner_warm.ensure_captured(warm_m_list)
                 if self.dflash_drafter is not None and torch.cuda.is_available() and str(self.device).startswith("cuda"):
                     self.dflash_drafter.ensure_kv_capacity(4096)
-                    self.dflash_drafter._capture_draft_graph()
+                    if dflash_is_causal:
+                        self.dflash_drafter._capture_draft_graph()
                     if dflash_is_causal and self.dflash_drafter.dtype == torch.bfloat16:
                         for t_c in range(1, self.dflash_drafter.block_size + 1):
                             if t_c not in self.dflash_drafter._commit_plans:
