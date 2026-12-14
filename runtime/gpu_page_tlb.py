@@ -22,7 +22,7 @@ from runtime.phase_c_kernels import (
     detect_act_kind,
 )
 
-VALID_PHASE_B_MODES = ("core_only", "vm_paged")
+VALID_PHASE_B_MODES = ("core_only", "vm_paged", "all_resident")
 VALID_TLB_STRATEGIES = ("sync_tlb", "speculative_tlb", "amortized_spec_tlb", "stateless_dma")
 
 
@@ -342,6 +342,26 @@ class GPUPageTLBCache(nn.Module):
         self._access_clock: int = 0
         self._num_valid: int = 0
         self.gpu_page_in_tlb.zero_()
+
+    def preload_all_pages(self) -> None:
+        """Populates all TLB slots with pages `0..tlb_slots-1` for zero-fault `all_resident` mode."""
+        if not self._is_allocated:
+            self.allocate_gpu_slots()
+        n = int(min(self.tlb_slots, self.num_pages))
+        if n <= 0:
+            return
+        self.tlb_packed_q4[:n].copy_(self.q4_pages_cpu_pinned[:n], non_blocking=True)
+        self.tlb_scales[:n].copy_(self.page_scales_gpu[:n], non_blocking=True)
+        self.tlb_col_indices[: n * self.page_size].copy_(
+            self._all_page_col_indices[:n].reshape(-1), non_blocking=True
+        )
+        self._slot_to_page = list(range(n)) + [-1] * (self.tlb_slots - n)
+        self._page_to_slot = {i: i for i in range(n)}
+        self._slot_last_used = [1] * n + [0] * (self.tlb_slots - n)
+        self._access_clock = 1
+        self._num_valid = n
+        self.gpu_page_in_tlb.zero_()
+        self.gpu_page_in_tlb[:n] = True
 
     def reset_telemetry(self) -> None:
         self._pcie_bytes: int = 0
@@ -835,7 +855,11 @@ class BitTieredTLBMLP(nn.Module):
         use_phase_c_kernels: bool = True,
     ) -> "BitTieredTLBMLP":
         """Reconstructs `BitTieredTLBMLP` directly from `.nvm` core & page buffers with zero dense overhead."""
-        eff_slots = int(tlb_slots_override) if tlb_slots_override is not None else int(meta["tlb_slots"])
+        eff_slots = (
+            int(meta["num_pages"])
+            if mode == "all_resident"
+            else (int(tlb_slots_override) if tlb_slots_override is not None else int(meta["tlb_slots"]))
+        )
         eff_req = (
             int(decode_req_pages_override)
             if decode_req_pages_override is not None
@@ -855,6 +879,8 @@ class BitTieredTLBMLP(nn.Module):
         )
         if mode == "core_only":
             tlb_cache.release_gpu_slots()
+        elif mode == "all_resident":
+            tlb_cache.preload_all_pages()
         if batch_controller is not None:
             batch_controller.register_layer_cache(controller_slot_idx, tlb_cache)
 
@@ -909,6 +935,8 @@ class BitTieredTLBMLP(nn.Module):
         self.mode = mode
         if mode == "core_only":
             self.tlb_cache.release_gpu_slots()
+        elif mode == "all_resident":
+            self.tlb_cache.preload_all_pages()
         else:
             self.tlb_cache.allocate_gpu_slots()
 
@@ -962,7 +990,7 @@ class BitTieredTLBMLP(nn.Module):
             + self.V_bridge.numel() * self.V_bridge.element_size()
         )
         core_bytes = hot_bytes + cold_base_bytes + bridge_bytes
-        tlb_bytes = self.tlb_cache.total_gpu_vram_bytes if self.mode == "vm_paged" else 0
+        tlb_bytes = self.tlb_cache.total_gpu_vram_bytes if self.mode in ("vm_paged", "all_resident") else 0
         host_pinned_bytes = int(
             self.tlb_cache.q4_pages_cpu_pinned.numel()
             * self.tlb_cache.q4_pages_cpu_pinned.element_size()
@@ -1016,7 +1044,12 @@ class BitTieredTLBMLP(nn.Module):
         if tlb_cap <= 0:
             return h_cold_win, None
 
-        if self.tlb_strategy == "stateless_dma":
+        if self.mode == "all_resident":
+            n_act = self.tlb_cache._num_valid
+            q4_pack = self.tlb_cache.tlb_packed_q4[:n_act]
+            q4_sc = self.tlb_cache.tlb_scales[:n_act]
+            cols = self.tlb_cache.tlb_col_indices[: n_act * self.page_size]
+        elif self.tlb_strategy == "stateless_dma":
             req = self._select_top_pages_from_h(h_cold_win, self.decode_req_pages)
             q4_pack, q4_sc, cols, n_act = self.tlb_cache.request_pages_stateless_dma(req)
         elif (
@@ -1123,7 +1156,7 @@ class BitTieredTLBMLP(nn.Module):
 
         # 3. Tier 2: Persistent GPU LRU Page Cache (TLB) Precision Upgrade
         y_dw_down_extra: Optional[torch.Tensor] = None
-        if self.mode == "vm_paged" and self.tlb_cache.tlb_slots > 0:
+        if self.mode in ("vm_paged", "all_resident") and self.tlb_cache.tlb_slots > 0:
             is_3d_multi_seq = len(orig_shape) == 3 and orig_shape[0] > 1 and orig_shape[1] > 1
             is_prefill_step = (orig_shape[1] > 1) if len(orig_shape) == 3 else (n_tokens > 1)
 

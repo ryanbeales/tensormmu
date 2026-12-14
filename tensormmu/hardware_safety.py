@@ -453,8 +453,20 @@ def _assess_manifest_fit(
         min_slots = min(num_experts, int(manifest.get("decode_req_pages", 8)) * 2)
         min_viable_gb = core_vram_gb + min_slots * gb_per_slot
         all_res_gb = core_vram_gb + num_experts * gb_per_slot
-        rec_slots = int(requested_tlb_slots or manifest.get("tlb_slots", 24))
-        rec_mode = requested_vm_mode
+        if requested_vm_mode == "all_resident":
+            if hw.cuda_available and all_res_gb + 1.5 > hw.free_vram_gb:
+                warnings.append(
+                    f"`vm_mode=all_resident` requires ~{all_res_gb:.1f} GiB VRAM, which exceeds safe free VRAM "
+                    f"({hw.free_vram_gb:.1f} GiB). Automatically falling back to `vm_paged`."
+                )
+                rec_mode = "vm_paged"
+                rec_slots = int(requested_tlb_slots or manifest.get("tlb_slots", 24))
+            else:
+                rec_mode = "all_resident"
+                rec_slots = num_experts
+        else:
+            rec_mode = requested_vm_mode
+            rec_slots = int(requested_tlb_slots or manifest.get("tlb_slots", 24))
         rec_vram_gb = core_vram_gb + rec_slots * gb_per_slot
         if hw.cuda_available and hw.free_vram_gb < min_viable_gb:
             errors.append(

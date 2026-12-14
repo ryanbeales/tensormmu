@@ -2782,8 +2782,8 @@ def load_nvm_cartridge(
                 )
                 _set_tensor_by_qualname(layer_mod, k, t_gpu)
 
-            # Cold Specialist Pages: either `pinned_ram` or zero-RAM `nvme_mmap`!
-            if page_storage == "nvme_mmap":
+            # Cold Specialist Pages: either `pinned_ram` or zero-RAM `nvme_mmap` (also used for `all_resident` preload)!
+            if page_storage == "nvme_mmap" or mode == "all_resident":
                 q4_pages_host = mmap_safetensor_tensor(pages_path, "q4_pages")
             else:
                 with safe_open(pages_path, framework="pt", device="cpu") as pf:
