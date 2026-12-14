@@ -289,6 +289,78 @@ def _extract_or_load_vision_state_dict(
     return extracted
 
 
+class _DirectQwenVLProcessor:
+    """Zero-dependency pure-PIL processor (`Qwen2VLImageProcessorPil` + `AutoTokenizer`) without `xgrammar`/`torchvision`."""
+
+    def __init__(self, image_processor: Any, tokenizer: Any, image_token_id: int) -> None:
+        self.image_processor = image_processor
+        self.tokenizer = tokenizer
+        self.image_token_id = int(image_token_id)
+        self.image_token = tokenizer.decode([self.image_token_id], skip_special_tokens=False) or "<|image_pad|>"
+        self.merge_size = int(getattr(image_processor, "merge_size", 2) or 2)
+
+    def apply_chat_template(self, messages: Sequence[Dict[str, Any]], **kwargs: Any) -> str:
+        return self.tokenizer.apply_chat_template(messages, **kwargs)
+
+    def __call__(
+        self,
+        text: Sequence[str],
+        images: Sequence[Any],
+        return_tensors: str = "pt",
+        padding: bool = False,
+    ) -> Dict[str, Any]:
+        vis_out = self.image_processor(images=list(images), return_tensors=return_tensors)
+        grid_thw = vis_out["image_grid_thw"]
+        merge_len = self.merge_size * self.merge_size
+        prompt = text[0] if isinstance(text, (list, tuple)) else str(text)
+        placeholder = "<|tmmu_img_slot|>"
+        for thw in grid_thw:
+            n_tok = int(thw.prod().item()) // merge_len
+            prompt = prompt.replace(self.image_token, placeholder * n_tok, 1)
+        prompt = prompt.replace(placeholder, self.image_token)
+        tok_out = self.tokenizer(prompt, return_tensors=return_tensors, add_special_tokens=False)
+        input_ids = tok_out["input_ids"]
+        out: Dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": tok_out.get("attention_mask", torch.ones_like(input_ids)),
+            "pixel_values": vis_out["pixel_values"],
+            "image_grid_thw": grid_thw,
+            "mm_token_type_ids": (input_ids == self.image_token_id).to(dtype=torch.int64),
+        }
+        return out
+
+
+def _load_vision_processor(
+    cartridge_dir: str,
+    source_model: str,
+    image_token_id: int,
+) -> Optional[Any]:
+    """Loads `AutoProcessor` or falls back to pure-PIL `_DirectQwenVLProcessor` (zero `xgrammar`/`torchvision` deps)."""
+    # 1. Pure-PIL `Qwen2VLImageProcessorPil` + `AutoTokenizer` (zero remote code, works without `torchvision`/`xgrammar`!)
+    try:
+        from transformers import AutoTokenizer, Qwen2VLImageProcessorPil
+
+        ip = Qwen2VLImageProcessorPil.from_pretrained(cartridge_dir)
+        tok = AutoTokenizer.from_pretrained(cartridge_dir)
+        return _DirectQwenVLProcessor(ip, tok, image_token_id=image_token_id)
+    except Exception:
+        pass
+
+    # 2. Standard `AutoProcessor` fallback for other VLM families
+    from transformers import AutoProcessor
+
+    proc_errs: List[str] = []
+    for cand_src in (cartridge_dir, _resolve_hf_repo_id(source_model)):
+        if not cand_src:
+            continue
+        try:
+            return AutoProcessor.from_pretrained(cand_src, trust_remote_code=True)
+        except Exception as exc:
+            proc_errs.append(f"{cand_src}: {exc}")
+    print(f"[VisionSidecar] Could not load AutoProcessor ({'; '.join(proc_errs)})", flush=True)
+    return None
+
+
 class VisionSidecar:
     """Zero-recompile Vision Encoder sidecar supporting resident GPU (`24 GB+`) or CPU-offloaded (`16 GB`) mode."""
 
@@ -385,20 +457,9 @@ class VisionSidecar:
         if not state:
             return None
 
-        from transformers import AutoProcessor
-
-        processor = None
-        proc_errs: List[str] = []
-        for cand_src in (cartridge_dir, _resolve_hf_repo_id(source_model)):
-            if not cand_src:
-                continue
-            try:
-                processor = AutoProcessor.from_pretrained(cand_src, trust_remote_code=True)
-                break
-            except Exception as exc:
-                proc_errs.append(f"{cand_src}: {exc}")
+        image_tok_id = int(getattr(cfg, "image_token_id", -1))
+        processor = _load_vision_processor(cartridge_dir, source_model, image_token_id=image_tok_id)
         if processor is None:
-            print(f"[VisionSidecar] Could not load AutoProcessor ({'; '.join(proc_errs)})", flush=True)
             return None
 
         visual = vision_cls._from_config(v_cfg)
