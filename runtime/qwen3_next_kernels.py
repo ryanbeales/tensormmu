@@ -1672,20 +1672,22 @@ def install_fast_moe_core_kernels(model: nn.Module) -> Dict[str, int]:
     counts = {"rmsnorm": 0, "rmsnorm_gated": 0, "router": 0}
 
     def _qwen_rmsnorm_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        eps_val = float(getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6)))
         if x.is_cuda and x.dtype == torch.bfloat16 and self.weight.dtype == torch.bfloat16:
-            return nvm_rmsnorm_bf16_cuda(x, self.weight, eps=self.eps, w_offset=1.0, use_rsqrt=True)
-        out = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
+            return nvm_rmsnorm_bf16_cuda(x, self.weight, eps=eps_val, w_offset=1.0, use_rsqrt=True)
+        out = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps_val)
         return (out * (1.0 + self.weight.float())).type_as(x)
 
     def _gemma4_rmsnorm_forward(self: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+        eps_val = float(getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6)))
         if hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
             w = self.weight if getattr(self, "with_scale", True) else None
             if w is None or w.dtype == torch.bfloat16:
                 return nvm_rmsnorm_bf16_cuda(
-                    hidden_states, w, eps=self.eps, w_offset=0.0, use_rsqrt=False
+                    hidden_states, w, eps=eps_val, w_offset=0.0, use_rsqrt=False
                 )
         xf = hidden_states.float()
-        normed = xf * torch.pow(xf.pow(2).mean(-1, keepdim=True) + self.eps, -0.5)
+        normed = xf * torch.pow(xf.pow(2).mean(-1, keepdim=True) + eps_val, -0.5)
         if getattr(self, "with_scale", True):
             normed = normed * self.weight.float()
         return normed.type_as(hidden_states)

@@ -549,23 +549,33 @@ class VisionSidecar:
         if mm_token_type_ids is not None:
             mm_token_type_ids = mm_token_type_ids.to(device=self.device)
 
-        # Stage visual encoder onto GPU on demand if running in 16 GB CPU-offload mode
+        # Stage visual encoder onto GPU on demand if running in 16 GB CPU-offload mode (fallback to CPU if VRAM is tight)
+        vis_run_dev = self.device
+        staged_on_gpu = False
         if self.offload_to_cpu and self.device.type == "cuda":
-            self.visual.to(device=self.device, dtype=self.dtype)
+            torch.cuda.empty_cache()
+            free_now_b = int(torch.cuda.mem_get_info(self.device)[0])
+            need_b = int(self.param_bytes) + 384 * (1024 ** 2)
+            if free_now_b >= need_b:
+                self.visual.to(device=self.device, dtype=self.dtype)
+                staged_on_gpu = True
+            else:
+                vis_run_dev = torch.device("cpu")
 
         try:
-            pv_gpu = pixel_values.to(device=self.device, dtype=self.dtype, non_blocking=True)
-            thw_gpu = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
-            vis_out = self.visual(pv_gpu, grid_thw=thw_gpu)
+            pv_run = pixel_values.to(device=vis_run_dev, dtype=self.dtype, non_blocking=(vis_run_dev.type == "cuda"))
+            thw_run = image_grid_thw.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
+            vis_out = self.visual(pv_run, grid_thw=thw_run)
             pooler_out = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
             if isinstance(pooler_out, (list, tuple)):
                 image_embeds = torch.cat(list(pooler_out), dim=0)
             else:
                 image_embeds = pooler_out
             image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
-            del pv_gpu, vis_out, pooler_out
+            thw_gpu = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
+            del pv_run, thw_run, vis_out, pooler_out
         finally:
-            if self.offload_to_cpu and self.device.type == "cuda":
+            if staged_on_gpu:
                 self.visual.to("cpu")
                 torch.cuda.empty_cache()
 
