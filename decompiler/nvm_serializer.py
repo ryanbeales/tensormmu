@@ -83,6 +83,28 @@ def _is_complete_hf_snapshot(cand: str) -> bool:
     return any(fn.endswith(".safetensors") for fn in os.listdir(cand))
 
 
+def sanitize_source_model_label(
+    model_id_or_path: str,
+    source_model_label: Optional[str] = None,
+) -> str:
+    """Returns a portable Hugging Face repo ID or basename instead of leaking local filesystem paths."""
+    raw = (source_model_label or model_id_or_path or "").strip()
+    if not raw:
+        return ""
+    norm = raw.replace("\\", "/").rstrip("/")
+    # Extract `org/repo` from local HF cache paths like `.../models--Qwen--Qwen4-35B-A3B/snapshots/<rev>`
+    marker = "/models--"
+    if marker in norm:
+        after = norm.split(marker, 1)[1]
+        repo_part = after.split("/", 1)[0]
+        if "--" in repo_part:
+            return repo_part.replace("--", "/", 1)
+    # If it is a local directory path or contains a Windows drive / leading slash, reduce to basename
+    if os.path.isdir(raw) or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        return os.path.basename(norm)
+    return norm
+
+
 def resolve_hf_snapshot_dir(model_id_or_path: str) -> str:
     """Resolves a local directory or cached HuggingFace Hub repo ID to its local snapshot path."""
     if os.path.isdir(model_id_or_path):
@@ -727,6 +749,7 @@ def compile_streaming_to_nvm(
     offload_ple: bool = True,
     save_standalone_ple: bool = True,
     skip_multimodal: bool = True,
+    source_model_label: Optional[str] = None,
     device: str = "cuda:0",
     dtype: torch.dtype = torch.bfloat16,
 ) -> Dict[str, Any]:
@@ -1232,7 +1255,7 @@ def compile_streaming_to_nvm(
     compile_wall_s = time.perf_counter() - t_start
     manifest = {
         "format_version": "nvm_v1",
-        "source_model": model_id_or_path,
+        "source_model": sanitize_source_model_label(model_id_or_path, source_model_label),
         "num_total_layers": num_total_layers,
         "compiled_layer_indices": compiled_indices,
         "layers_qualname": layers_qualname,
@@ -1595,6 +1618,7 @@ def compile_streaming_moe_to_nvm(
     offload_ple: bool = True,
     save_standalone_ple: bool = True,
     skip_multimodal: bool = True,
+    source_model_label: Optional[str] = None,
     device: str = "cuda:0",
     dtype: torch.dtype = torch.bfloat16,
 ) -> Dict[str, Any]:
@@ -2153,7 +2177,7 @@ def compile_streaming_moe_to_nvm(
     compile_wall_s = time.perf_counter() - t_start
     manifest = {
         "format_version": "nvm_moe_v1",
-        "source_model": model_id_or_path,
+        "source_model": sanitize_source_model_label(model_id_or_path, source_model_label),
         "num_total_layers": num_total_layers,
         "compiled_layer_indices": moe_layer_indices,
         "layers_qualname": layers_qualname,

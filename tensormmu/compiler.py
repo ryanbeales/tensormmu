@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import gc
+import json
 import os
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -24,8 +25,16 @@ from decompiler.nvm_serializer import (
     compile_streaming_moe_to_nvm,
     compile_streaming_to_nvm,
     resolve_hf_snapshot_dir,
+    sanitize_source_model_label,
 )
-from tensormmu.hardware_safety import FitAssessment, _extract_text_cfg_dict, assess_compile_fit, fetch_or_load_hf_config
+from tensormmu.hardware_safety import (
+    FitAssessment,
+    _extract_text_cfg_dict,
+    assess_compile_fit,
+    assess_remote_cartridge_fit,
+    fetch_or_load_hf_config,
+    fetch_or_load_hf_manifest,
+)
 
 ProgressCallback = Callable[[str, str, Optional[float]], None]
 
@@ -74,6 +83,80 @@ def _emit_progress(cb: Optional[ProgressCallback], stage: str, detail: str, pct:
     print(f"[TensorMMU:{stage}] {detail}", flush=True)
     if cb is not None:
         cb(stage, detail, pct)
+
+
+def sanitize_cartridge_manifest(
+    cartridge_dir: str,
+    source_model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Sanitizes local filesystem paths in `manifest.json` so a `.tmmu` cartridge is portable for Hugging Face release."""
+    cart_abs = os.path.abspath(cartridge_dir)
+    manifest_path = os.path.join(cart_abs, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        raise FileNotFoundError(f"No `manifest.json` found in `{cart_abs}`.")
+
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    manifest["source_model"] = sanitize_source_model_label(
+        manifest.get("source_model", ""),
+        source_model_label=source_model,
+    )
+
+    ple_meta = manifest.get("ple_meta")
+    if isinstance(ple_meta, dict):
+        src_file = str(ple_meta.get("source_file") or "")
+        if src_file and (os.path.isabs(src_file) or ":" in src_file or "/" in src_file or "\\" in src_file):
+            standalone_ple = os.path.join(cart_abs, "ple_host.safetensors")
+            if os.path.isfile(standalone_ple):
+                ple_meta["storage"] = "standalone"
+                ple_meta["source_file"] = "ple_host.safetensors"
+                ple_meta["source_key"] = "weight"
+            else:
+                raise RuntimeError(
+                    f"Cartridge `{cart_abs}` references external PLE file `{src_file}` instead of standalone "
+                    "`ple_host.safetensors`. Recompile with `save_standalone_ple=True` before publishing."
+                )
+
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    return manifest
+
+
+def download_hf_cartridge(
+    repo_id: str,
+    out_dir: Optional[str] = None,
+    checkpoints_dir: str = "checkpoints",
+    on_progress: Optional[ProgressCallback] = None,
+) -> str:
+    """Downloads a pre-compiled `.tmmu` cartridge directly from Hugging Face Hub into `out_dir`."""
+    target_out = os.path.abspath(out_dir) if out_dir else default_cartridge_dir_for_model(repo_id, checkpoints_dir)
+    os.makedirs(target_out, exist_ok=True)
+
+    from huggingface_hub import snapshot_download
+
+    local_only = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
+    _emit_progress(
+        on_progress,
+        "downloading",
+        f"Downloading pre-compiled `.tmmu` cartridge `{repo_id}` -> `{target_out}`...",
+        5.0,
+    )
+    snapshot_download(
+        repo_id=repo_id,
+        local_dir=target_out,
+        local_files_only=local_only,
+        ignore_patterns=[".eval_results/*"],
+    )
+    if not is_compiled_cartridge(target_out):
+        raise RuntimeError(f"Downloaded repo `{repo_id}` to `{target_out}` is missing `manifest.json`.")
+    _emit_progress(
+        on_progress,
+        "downloading",
+        f"Pre-compiled `.tmmu` cartridge ready at `{target_out}`.",
+        100.0,
+    )
+    return target_out
 
 
 def download_hf_checkpoint_if_needed(
@@ -140,6 +223,26 @@ def download_and_compile_model(
     target_out = os.path.abspath(out_dir) if out_dir else default_cartridge_dir_for_model(model_id_or_path, checkpoints_dir)
 
     _emit_progress(on_progress, "checking", f"Running GPU/RAM/Disk pre-flight check for `{model_id_or_path}`...", 1.0)
+    remote_manifest = fetch_or_load_hf_manifest(model_id_or_path)
+    if remote_manifest is not None:
+        fit = assess_remote_cartridge_fit(
+            repo_id=model_id_or_path,
+            manifest=remote_manifest,
+            out_dir=target_out,
+            device=device,
+            requested_tlb_slots=tlb_slots,
+        )
+        print(fit.format_banner(), flush=True)
+        if not fit.ok_to_proceed and not force:
+            err_msg = "; ".join(fit.errors) or "Hardware pre-flight check failed."
+            raise RuntimeError(f"TensorMMU pre-flight check blocked cartridge download (pass --force to override): {err_msg}")
+        return download_hf_cartridge(
+            repo_id=model_id_or_path,
+            out_dir=target_out,
+            checkpoints_dir=checkpoints_dir,
+            on_progress=on_progress,
+        )
+
     fit: FitAssessment = assess_compile_fit(model_id_or_path=model_id_or_path, out_dir=target_out, device=device)
     print(fit.format_banner(), flush=True)
     if not fit.ok_to_proceed and not force:
@@ -199,6 +302,7 @@ def download_and_compile_model(
             lm_head_quant=eff_lm_quant,
             calib_batch_size=4,
             max_calib_tokens=4096,
+            source_model_label=model_id_or_path,
             device=device,
         )
     else:
@@ -216,6 +320,7 @@ def download_and_compile_model(
             attn_quant=attn_quant,
             calib_batch_size=4,
             max_calib_tokens=4096,
+            source_model_label=model_id_or_path,
             device=device,
         )
 

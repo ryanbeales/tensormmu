@@ -45,6 +45,7 @@ from tensormmu.compiler import (
     download_and_compile_model,
     find_existing_cartridge,
     is_compiled_cartridge,
+    sanitize_cartridge_manifest,
 )
 from tensormmu.hardware_safety import assess_cartridge_fit, assess_compile_fit
 
@@ -101,6 +102,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
             model_id_or_path=target,
             out_dir=args.checkpoints_dir,
             device=args.device,
+            requested_vm_mode=args.vm_mode,
+            requested_tlb_slots=args.tlb_slots,
         )
 
     if args.json:
@@ -128,6 +131,23 @@ def _cmd_compile(args: argparse.Namespace) -> int:
             recompile=args.recompile,
         )
         print(f"\n[TensorMMU] Ready to serve: tmmu serve --model \"{cart_dir}\"", flush=True)
+        return 0
+    except Exception as exc:
+        print(f"[TensorMMU ERROR] {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
+def _cmd_sanitize(args: argparse.Namespace) -> int:
+    try:
+        manifest = sanitize_cartridge_manifest(
+            cartridge_dir=args.cartridge_dir,
+            source_model=args.source_model,
+        )
+        print(
+            f"[TensorMMU] Sanitized `{os.path.abspath(args.cartridge_dir)}/manifest.json` "
+            f"(source_model={manifest.get('source_model')!r}).",
+            flush=True,
+        )
         return 0
     except Exception as exc:
         print(f"[TensorMMU ERROR] {exc}", file=sys.stderr, flush=True)
@@ -288,8 +308,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON fit report.")
 
     # 2. `tmmu compile`
-    p_cmp = sub.add_parser("compile", help="Download (if needed) & stream-compile a Hugging Face model into a `.tmmu` cartridge.")
-    p_cmp.add_argument("model", type=str, help="Hugging Face repo ID or local snapshot directory.")
+    p_cmp = sub.add_parser(
+        "compile",
+        help="Download a pre-compiled `.tmmu` repo or stream-compile a Hugging Face model into a `.tmmu` cartridge.",
+    )
+    p_cmp.add_argument("model", type=str, help="Hugging Face repo ID (raw model or pre-compiled `.tmmu`) or local snapshot directory.")
     p_cmp.add_argument("-o", "--output", type=str, default=None, help="Output `.tmmu` cartridge directory.")
     p_cmp.add_argument("--checkpoints-dir", type=str, default=os.environ.get("TMMU_CHECKPOINTS_DIR", "checkpoints"))
     p_cmp.add_argument("--device", type=str, default=os.environ.get("TMMU_DEVICE", "cuda:0"))
@@ -309,7 +332,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=None,
-        help="Compiled `.tmmu`/`.nvm` path OR Hugging Face repo ID (auto-downloads & compiles in background if missing!).",
+        help="Compiled `.tmmu`/`.nvm` path OR Hugging Face repo ID (pre-compiled `.tmmu` repo or raw model to auto-compile).",
     )
     p_srv.add_argument("--nvm-dir", type=str, default=None, help="Alias for `--model` (backwards compatibility).")
     p_srv.add_argument("--checkpoints-dir", type=str, default=os.environ.get("TMMU_CHECKPOINTS_DIR", "checkpoints"))
@@ -406,6 +429,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--fail-livez-on-error", action="store_true", default=_env_bool("TMMU_FAIL_LIVEZ_ON_ERROR"), help="Return HTTP 500 on `/livez` if bootstrap fails so K8s restarts the pod.")
     p_srv.add_argument("--fail-fast", action="store_true", default=_env_bool("TMMU_FAIL_FAST"), help="Exit process immediately if bootstrap/safety check fails.")
     p_srv.add_argument("--force", action="store_true", default=_env_bool("TMMU_FORCE"), help="Override GPU/disk pre-flight safety block.")
+
+    # 4. `tmmu sanitize`
+    p_san = sub.add_parser(
+        "sanitize",
+        help="Sanitize local filesystem paths in an existing `.tmmu` cartridge's `manifest.json` for Hugging Face upload.",
+    )
+    p_san.add_argument("cartridge_dir", type=str, help="Path to the local `.tmmu`/`.nvm` cartridge directory.")
+    p_san.add_argument(
+        "--source-model",
+        type=str,
+        default=None,
+        help="Optional upstream Hugging Face repo ID to record in `manifest.json` (e.g. Qwen/Qwen4-35B-A3B).",
+    )
     return parser
 
 
@@ -418,6 +454,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_compile(args)
     if args.subcommand == "serve":
         return _cmd_serve(args)
+    if args.subcommand == "sanitize":
+        return _cmd_sanitize(args)
     parser.print_help()
     return 0
 

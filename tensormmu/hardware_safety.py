@@ -83,6 +83,11 @@ class FitAssessment:
                 f"  Compile Est: Peak GPU={self.estimated_compile_peak_vram_gb:.2f} GiB | "
                 f"HF Download~{self.estimated_download_gb:.1f} GiB + Cartridge~{self.estimated_cartridge_gb:.1f} GiB"
             )
+        elif self.estimated_download_gb > 0:
+            lines.append(
+                f"  Cartridge  : Pre-compiled `.tmmu` (no compilation needed) | "
+                f"HF Download~{self.estimated_download_gb:.1f} GiB"
+            )
         for w in self.warnings:
             lines.append(f"  [WARNING]  {w}")
         for e in self.errors:
@@ -255,24 +260,20 @@ def _check_gpu_common(hw: HostHardwareSnapshot, warnings: List[str], errors: Lis
         )
 
 
-def assess_cartridge_fit(
-    cartridge_dir: str,
+def _assess_manifest_fit(
+    manifest: Dict[str, Any],
+    raw_cfg: Dict[str, Any],
+    model_label: str,
+    disk_path: str,
     device: str = "cuda:0",
     requested_vm_mode: str = "vm_paged",
     requested_tlb_slots: Optional[int] = None,
+    cart_dir: Optional[str] = None,
+    estimated_download_gb: float = 0.0,
+    estimated_cartridge_gb: float = 0.0,
 ) -> FitAssessment:
-    """Evaluates whether an existing `.nvm`/`.tmmu` cartridge fits on `device` and auto-tunes `tlb_slots`."""
-    cart_dir = os.path.abspath(cartridge_dir)
-    manifest_path = os.path.join(cart_dir, "manifest.json")
-    cfg_path = os.path.join(cart_dir, "config.json")
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
-    raw_cfg: Dict[str, Any] = {}
-    if os.path.isfile(cfg_path):
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            raw_cfg = json.load(f)
-
-    hw = probe_host_hardware(device=device, disk_path=cart_dir)
+    """Shared VRAM/RAM/disk fit evaluator for both local and remote `.tmmu`/`.nvm` cartridges."""
+    hw = probe_host_hardware(device=device, disk_path=disk_path)
     warnings: List[str] = []
     errors: List[str] = []
     _check_gpu_common(hw, warnings, errors)
@@ -280,7 +281,6 @@ def assess_cartridge_fit(
     tc = _extract_text_cfg_dict(raw_cfg)
     arch_list = raw_cfg.get("architectures") or [tc.get("model_type", "unknown")]
     arch_name = str(arch_list[0]) if arch_list else "unknown"
-    model_label = os.path.basename(cart_dir)
 
     kv_per_1k_mb, gdn_state_gb = _estimate_kv_and_gdn_from_config(raw_cfg)
     base_4k_kv_gb = (kv_per_1k_mb * 4.0) / 1024.0
@@ -288,8 +288,11 @@ def assess_cartridge_fit(
     ct = manifest.get("compile_telemetry", {})
     core_disk_gb = float(ct.get("core_resident_disk_mb", 0.0)) / 1024.0
     if core_disk_gb <= 0.05:
-        base_f = os.path.join(cart_dir, "base_resident.safetensors")
-        core_disk_gb = (os.path.getsize(base_f) / float(1024 ** 3)) if os.path.isfile(base_f) else 2.5
+        if cart_dir is not None:
+            base_f = os.path.join(cart_dir, "base_resident.safetensors")
+            core_disk_gb = (os.path.getsize(base_f) / float(1024 ** 3)) if os.path.isfile(base_f) else 2.5
+        else:
+            core_disk_gb = 2.5
 
     # IncludeEagle/Lookahead heads + NVRTC/CUDA context/workspace (~1.35 GiB) + 4K initial KV + GDN slabs
     runtime_overhead_gb = 1.35 + base_4k_kv_gb + gdn_state_gb
@@ -459,8 +462,22 @@ def assess_cartridge_fit(
                 f"but `{hw.gpu_name}` only has {hw.free_vram_gb:.2f} GiB free."
             )
 
+    if estimated_download_gb > 0.0:
+        needed_disk_gb = estimated_download_gb + 2.0
+        if hw.free_disk_gb > 0 and hw.free_disk_gb < needed_disk_gb:
+            errors.append(
+                f"Insufficient free disk space at `{hw.disk_checked_path}`: pre-compiled `.tmmu` cartridge "
+                f"requires ~{needed_disk_gb:.1f} GiB (~{estimated_download_gb:.1f} GiB download), "
+                f"but only {hw.free_disk_gb:.1f} GiB is free."
+            )
+
     if errors:
-        status = "unsupported_gpu" if not hw.cuda_available or hw.compute_capability < (8, 0) else "insufficient_vram"
+        if any("disk" in e.lower() for e in errors):
+            status = "insufficient_disk"
+        elif not hw.cuda_available or hw.compute_capability < (8, 0):
+            status = "unsupported_gpu"
+        else:
+            status = "insufficient_vram"
     elif warnings:
         status = "warn"
     else:
@@ -480,8 +497,107 @@ def assess_cartridge_fit(
         recommended_vm_mode=rec_mode,
         recommended_tlb_slots=rec_slots,
         max_experts_per_layer=num_experts,
+        estimated_download_gb=round(estimated_download_gb, 1),
+        estimated_cartridge_gb=round(estimated_cartridge_gb, 1),
+        estimated_compile_peak_vram_gb=0.0,
         warnings=warnings,
         errors=errors,
+    )
+
+
+def assess_cartridge_fit(
+    cartridge_dir: str,
+    device: str = "cuda:0",
+    requested_vm_mode: str = "vm_paged",
+    requested_tlb_slots: Optional[int] = None,
+) -> FitAssessment:
+    """Evaluates whether an existing `.nvm`/`.tmmu` cartridge fits on `device` and auto-tunes `tlb_slots`."""
+    cart_dir = os.path.abspath(cartridge_dir)
+    manifest_path = os.path.join(cart_dir, "manifest.json")
+    cfg_path = os.path.join(cart_dir, "config.json")
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+    raw_cfg: Dict[str, Any] = {}
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            raw_cfg = json.load(f)
+    return _assess_manifest_fit(
+        manifest=manifest,
+        raw_cfg=raw_cfg,
+        model_label=os.path.basename(cart_dir),
+        disk_path=cart_dir,
+        device=device,
+        requested_vm_mode=requested_vm_mode,
+        requested_tlb_slots=requested_tlb_slots,
+        cart_dir=cart_dir,
+    )
+
+
+def _is_valid_tmmu_manifest(data: Any) -> bool:
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("format_version"), str)
+        and data["format_version"].startswith("nvm_")
+        and isinstance(data.get("layers"), dict)
+    )
+
+
+def fetch_or_load_hf_manifest(model_id_or_path: str) -> Optional[Dict[str, Any]]:
+    """Returns parsed `manifest.json` if `model_id_or_path` is a local or Hugging Face pre-compiled `.tmmu` cartridge."""
+    if not model_id_or_path:
+        return None
+    if os.path.isdir(model_id_or_path):
+        mf = os.path.join(model_id_or_path, "manifest.json")
+        if not os.path.isfile(mf):
+            return None
+        try:
+            with open(mf, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if _is_valid_tmmu_manifest(data) else None
+        except Exception:
+            return None
+
+    from huggingface_hub import hf_hub_download
+
+    local_only = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
+    try:
+        mf = hf_hub_download(repo_id=model_id_or_path, filename="manifest.json", local_files_only=local_only)
+    except Exception:
+        return None
+    try:
+        with open(mf, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if _is_valid_tmmu_manifest(data) else None
+    except Exception:
+        return None
+
+
+def assess_remote_cartridge_fit(
+    repo_id: str,
+    manifest: Dict[str, Any],
+    out_dir: str,
+    device: str = "cuda:0",
+    requested_vm_mode: str = "vm_paged",
+    requested_tlb_slots: Optional[int] = None,
+) -> FitAssessment:
+    """Pre-checks GPU VRAM and disk space for downloading a pre-compiled `.tmmu` cartridge from Hugging Face Hub."""
+    try:
+        raw_cfg = fetch_or_load_hf_config(repo_id)
+    except Exception:
+        raw_cfg = {}
+    ct = manifest.get("compile_telemetry", {})
+    total_disk_gb = float(ct.get("total_disk_mb", 0.0)) / 1024.0
+    return _assess_manifest_fit(
+        manifest=manifest,
+        raw_cfg=raw_cfg,
+        model_label=str(repo_id),
+        disk_path=out_dir,
+        device=device,
+        requested_vm_mode=requested_vm_mode,
+        requested_tlb_slots=requested_tlb_slots,
+        cart_dir=None,
+        estimated_download_gb=total_disk_gb,
+        estimated_cartridge_gb=total_disk_gb,
     )
 
 
@@ -504,8 +620,25 @@ def assess_compile_fit(
     model_id_or_path: str,
     out_dir: str,
     device: str = "cuda:0",
+    requested_vm_mode: str = "vm_paged",
+    requested_tlb_slots: Optional[int] = None,
 ) -> FitAssessment:
-    """Pre-checks GPU compile VRAM, post-compile serving VRAM, and disk space *before* downloading/compiling."""
+    """Pre-checks GPU compile VRAM, post-compile serving VRAM, and disk space *before* downloading/compiling.
+
+    Automatically detects pre-compiled `.tmmu` cartridge repositories on Hugging Face Hub (containing `manifest.json`)
+    and evaluates them as direct cartridge downloads without compile overhead.
+    """
+    remote_manifest = fetch_or_load_hf_manifest(model_id_or_path)
+    if remote_manifest is not None:
+        return assess_remote_cartridge_fit(
+            repo_id=model_id_or_path,
+            manifest=remote_manifest,
+            out_dir=out_dir,
+            device=device,
+            requested_vm_mode=requested_vm_mode,
+            requested_tlb_slots=requested_tlb_slots,
+        )
+
     raw_cfg = fetch_or_load_hf_config(model_id_or_path)
     hw = probe_host_hardware(device=device, disk_path=out_dir)
     warnings: List[str] = []
