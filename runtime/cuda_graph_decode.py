@@ -3683,8 +3683,20 @@ class CUDAGraphDecodeRunner:
             pos_ids_3d = pos_ids.unsqueeze(0).expand(3, -1, -1)
             return self.text_model.rotary_emb(hidden_states, pos_ids_3d)
         pos_embs: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        rot = self.text_model.rotary_emb
+        pos_f = pos_ids.unsqueeze(-1).float()
         for l_type in self.text_model.unique_layer_types:
-            pos_embs[l_type] = self.text_model.rotary_emb(hidden_states, pos_ids, l_type)
+            inv_freq = getattr(rot, f"{l_type}_inv_freq", None)
+            if inv_freq is not None:
+                attn_sc = float(getattr(rot, f"{l_type}_attention_scaling", 1.0))
+                freqs = pos_f * inv_freq.to(device=hidden_states.device, dtype=torch.float32)
+                emb = torch.cat((freqs, freqs), dim=-1)
+                pos_embs[l_type] = (
+                    (emb.cos() * attn_sc).to(dtype=hidden_states.dtype),
+                    (emb.sin() * attn_sc).to(dtype=hidden_states.dtype),
+                )
+            else:
+                pos_embs[l_type] = rot(hidden_states, pos_ids, l_type)
         return pos_embs
 
     def _forward_attention_block(
