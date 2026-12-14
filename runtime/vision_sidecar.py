@@ -37,7 +37,7 @@ MAX_IMAGE_DOWNLOAD_BYTES = 25 * 1024 * 1024
 class MultimodalPrefillBundle:
     """Prepared multimodal prefill inputs ready for `language_model` + `NVMGraphDecodeRunner`."""
 
-    input_ids: List[int]
+    input_ids: torch.Tensor           # [1, L] int64 on target GPU
     inputs_embeds: torch.Tensor       # [1, L, D] on target GPU in model dtype
     position_ids_3d: torch.Tensor     # [3, 1, L] or [1, L] int64 on target GPU
     rope_delta: int                   # scalar offset for subsequent decode steps (`pos = cur_seq_len + rope_delta`)
@@ -395,6 +395,15 @@ class VisionSidecar:
     def residency(self) -> str:
         return "cpu_on_demand" if self.offload_to_cpu else "gpu_resident"
 
+    def telemetry_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": True,
+            "model_class": self.visual.__class__.__name__,
+            "residency": self.residency,
+            "param_mb": round(self.param_bytes / (1024.0 ** 2), 1),
+            "image_token_id": self.image_token_id,
+        }
+
     def release(self) -> None:
         try:
             self.visual.to("cpu")
@@ -612,7 +621,7 @@ class VisionSidecar:
         radix_key_ids = build_radix_key_ids_with_images(input_ids_list, self.image_token_id, img_hashes)
 
         return MultimodalPrefillBundle(
-            input_ids=input_ids_list,
+            input_ids=input_ids_t,
             inputs_embeds=inputs_embeds,
             position_ids_3d=position_ids_3d,
             rope_delta=rope_delta,

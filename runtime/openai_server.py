@@ -1324,24 +1324,21 @@ class TensorMMUEngine:
 
         self._last_shared_prefix_len = 0
         norm_tools, forced_instr = normalize_openai_tools(tools, tool_choice=tool_choice)
-        clean_msgs, images, image_digests = extract_multimodal_messages(messages)
+        eff_msgs = [dict(m) for m in messages]
         if forced_instr:
-            if clean_msgs and clean_msgs[0].get("role") == "system":
-                sys_c = clean_msgs[0].get("content")
+            if eff_msgs and eff_msgs[0].get("role") == "system":
+                sys_c = eff_msgs[0].get("content")
                 if isinstance(sys_c, str):
-                    clean_msgs[0]["content"] = f"{sys_c}\n\n{forced_instr}".strip()
+                    eff_msgs[0]["content"] = f"{sys_c}\n\n{forced_instr}".strip()
                 elif isinstance(sys_c, list):
-                    clean_msgs[0]["content"] = [*sys_c, {"type": "text", "text": f"\n\n{forced_instr}"}]
+                    eff_msgs[0]["content"] = [*sys_c, {"type": "text", "text": f"\n\n{forced_instr}"}]
             else:
-                clean_msgs.insert(0, {"role": "system", "content": forced_instr})
+                eff_msgs.insert(0, {"role": "system", "content": forced_instr})
 
         bundle = self.vision_sidecar.encode_multimodal_prompt(
-            clean_messages=clean_msgs,
-            images=images,
-            image_digests=image_digests,
-            tools=norm_tools or None,
+            messages=eff_msgs,
             enable_thinking=bool(enable_thinking),
-            reasoning_effort=reasoning_effort,
+            tools=norm_tools or None,
         )
         return bundle.input_ids, bool(norm_tools), bundle
 
