@@ -17,13 +17,13 @@ Modern CPUs do not require an entire binary to fit in L1 cache before executing 
 
 Measured live on single consumer NVIDIA GPUs (`TensorMMU v0.6.8` for `Qwen4-35B-A3B` and `Gemma-4-26B-A4B-it` RTX 5060 Ti; full breakdowns in [`docs/QWEN4.md`](docs/QWEN4.md), [`docs/GEMMA4.md`](docs/GEMMA4.md), and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)):
 
-| Model | GPU / RAM | Allocated VRAM | TTFT | Decode Throughput | Highlights |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** *(35B / 3B active + 38.2 GiB PLE)* | 1× **RTX 4090 24 GB** + 23.5 GB RAM | **19.12 GiB** *(w/ GPU Vision)* / **18.10 GiB** *(text)* | **`0.39–0.41 s`** | **`143.9 – 212.0 tok/s`** *(greedy `DFlash2`)* · **`123.2 tok/s`** *(`temp=0.7`)* | **`157.3 tok/s`** agg. (`batch=4`), **`60.2 tok/s`** @ 55K warm ctx, `BF16` GDN + `VisionSidecar` |
-| **`Gemma-4-26B-A4B-it`** *(26B / 3.8B active, 128E)* | 1× **RTX 5060 Ti 16 GB** (`sm_120`) + 32 GB RAM | **11.63 GiB** | **`0.40 s`** | **`31.3 tok/s`** *(GSM8K CoT, `DFlash`)* | `78/128` L1 `UINT3` + `50` L2 `UINT3-WINA`, `RHT32-INT4` KV, `0` NVMe misses |
-| **`Gemma-4-26B-A4B-it`** *(26B / 3.8B active, 128E)* | 1× **RTX 4090 24 GB** + 32 GB RAM | **8.15 GiB** | **`0.52 s`** | **`49.1 – 55.2 tok/s`** | `48` L1 + `80` L2 Zero-Copy, **100% GSM8K (5/5)** |
-| **`Qwen3-Next-80B-A3B`** *(80B / 3B active, 512E)* | 1× **RTX 4090 24 GB** + 32 GB RAM | **18.80 GiB** | **`2.6 s`** | **`39.7 tok/s`** (**`62.3` peak**) | `99.8%` TLB hit, **100% GSM8K (5/5)** *(vs. `0.38 tok/s` naive BF16 offload)* |
-| **`Qwen3.8-Flash-Next`** *(167B / 6B + 95.4 GiB PLE)* | 1× **RTX 4090 24 GB** + 23.5 GB RAM | **17.82 GiB** | `22.4 s` *(cold)* | **`9.04 tok/s`** (`2.55 tok/step`) | Runs a `335 GiB` BF16 model in `47.5 GiB` total VRAM+RAM (`81.8%` MTP) |
+| Model | GPU / RAM | Allocated VRAM | TTFT | Batch=1 Decode | Batch=4 Aggregate | Highlights |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`Qwen4-35B-A3B`** *(35B / 3B active + 38.2 GiB PLE)* | 1× **RTX 4090 24 GB** + 23.5 GB RAM | **19.12 GiB** *(w/ GPU Vision)* / **18.10 GiB** *(text)* | **`0.39–0.41 s`** | **`143.9 – 212.0 tok/s`** *(greedy `DFlash2`)* · **`123.2 tok/s`** *(`temp=0.7`)* | **`157.3 tok/s`** *(`39.3`/stream)* | **`60.2 tok/s`** @ 55K warm ctx, `BF16` GDN + `VisionSidecar` |
+| **`Gemma-4-26B-A4B-it`** *(26B / 3.8B active, 128E)* | 1× **RTX 5060 Ti 16 GB** (`sm_120`) + 32 GB RAM | **11.63 GiB** | **`0.40 s`** | **`31.3 tok/s`** *(GSM8K CoT, `DFlash`)* | — | `78/128` L1 `UINT3` + `50` L2 `UINT3-WINA`, `RHT32-INT4` KV, `0` NVMe misses |
+| **`Gemma-4-26B-A4B-it`** *(26B / 3.8B active, 128E)* | 1× **RTX 4090 24 GB** + 32 GB RAM | **8.15 GiB** | **`0.52 s`** | **`49.1 – 55.2 tok/s`** | — | `48` L1 + `80` L2 Zero-Copy, **100% GSM8K (5/5)** |
+| **`Qwen3-Next-80B-A3B`** *(80B / 3B active, 512E)* | 1× **RTX 4090 24 GB** + 32 GB RAM | **18.80 GiB** | **`2.6 s`** | **`39.7 tok/s`** (**`62.3` peak**) | — | `99.8%` TLB hit, **100% GSM8K (5/5)** *(vs. `0.38 tok/s` naive BF16 offload)* |
+| **`Qwen3.8-Flash-Next`** *(167B / 6B + 95.4 GiB PLE)* | 1× **RTX 4090 24 GB** + 23.5 GB RAM | **17.82 GiB** | `22.4 s` *(cold)* | **`9.04 tok/s`** (`2.55 tok/step`) | — | Runs a `335 GiB` BF16 model in `47.5 GiB` total VRAM+RAM (`81.8%` MTP) |
 
 ---
 
