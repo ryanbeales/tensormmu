@@ -19,6 +19,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -184,6 +185,22 @@ def _find_visual_shard_files(index_path: str) -> Tuple[List[str], Dict[str, str]
     return shards, vis_map
 
 
+def _resolve_hf_repo_id(source_model: str) -> Optional[str]:
+    """Converts a HuggingFace cache snapshot path (`.../models--org--repo/snapshots/...`) or repo ID to `org/repo`."""
+    override = os.environ.get("TMMU_VISION_REPO_ID", "").strip()
+    if override:
+        return override
+    if not source_model:
+        return None
+    norm = source_model.replace("\\", "/")
+    m = re.search(r"models--([^/]+)--([^/]+)", norm)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}"
+    if not os.path.isabs(source_model) and not norm.startswith(".") and "/" in norm:
+        return norm.strip("/")
+    return None
+
+
 def _extract_or_load_vision_state_dict(
     cartridge_dir: str,
     source_model: str,
@@ -198,19 +215,21 @@ def _extract_or_load_vision_state_dict(
                 state[k] = sf.get_tensor(k).to(dtype=dtype)
         return state
 
+    repo_id = _resolve_hf_repo_id(source_model)
+
     index_path = os.path.join(cartridge_dir, "model.safetensors.index.json")
-    if not os.path.isfile(index_path) and source_model:
+    if not os.path.isfile(index_path) and (source_model or repo_id):
         try:
             from huggingface_hub import hf_hub_download
 
-            if os.path.isdir(source_model):
+            if source_model and os.path.isdir(source_model):
                 cand = os.path.join(source_model, "model.safetensors.index.json")
                 if os.path.isfile(cand):
                     index_path = cand
-            else:
-                index_path = hf_hub_download(repo_id=source_model, filename="model.safetensors.index.json")
+            elif repo_id:
+                index_path = hf_hub_download(repo_id=repo_id, filename="model.safetensors.index.json")
         except Exception as exc:
-            print(f"[VisionSidecar] Could not resolve safetensors index for '{source_model}': {exc}", flush=True)
+            print(f"[VisionSidecar] Could not resolve safetensors index for '{repo_id or source_model}': {exc}", flush=True)
             return None
 
     if not os.path.isfile(index_path):
@@ -221,7 +240,7 @@ def _extract_or_load_vision_state_dict(
         return None
 
     print(
-        f"[VisionSidecar] Extracting {len(vis_map)} visual tensors from {len(shards)} shard(s) of '{source_model}'...",
+        f"[VisionSidecar] Extracting {len(vis_map)} visual tensors from {len(shards)} shard(s) of '{repo_id or source_model}'...",
         flush=True,
     )
     extracted: Dict[str, torch.Tensor] = {}
@@ -231,13 +250,13 @@ def _extract_or_load_vision_state_dict(
             cand = os.path.join(source_model, shard_name)
             if os.path.isfile(cand):
                 shard_path = cand
-        if shard_path is None and source_model:
+        if shard_path is None and repo_id:
             try:
                 from huggingface_hub import hf_hub_download
 
-                shard_path = hf_hub_download(repo_id=source_model, filename=shard_name)
+                shard_path = hf_hub_download(repo_id=repo_id, filename=shard_name)
             except Exception as exc:
-                print(f"[VisionSidecar] Failed downloading vision shard '{shard_name}': {exc}", flush=True)
+                print(f"[VisionSidecar] Failed downloading vision shard '{shard_name}' from '{repo_id}': {exc}", flush=True)
                 return None
         if not shard_path or not os.path.isfile(shard_path):
             return None
