@@ -831,11 +831,77 @@ extern "C" __global__ void phase_c_tlb_down_add_kernel(
     int page_size,
     int n_act
 ) {
-    __shared__ float s_red[4][64 * MAX_M];
+    __shared__ float s_red[16][64];
     const int tx = threadIdx.x & 31;
     const int ty = threadIdx.x >> 5;
     const int byte_col = blockIdx.x * 32 + tx;
     const int c_act = n_act * page_size;
+
+    const size_t slot_stride = (size_t)3 * (size_t)page_size * (size_t)d_even_half;
+    const size_t plane2_offset = (size_t)2 * (size_t)page_size * (size_t)d_even_half;
+
+    if (M == 1) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if (byte_col < d_even_half) {
+            const uint8_t* base_col = tlb_packed_q4 + plane2_offset + (size_t)byte_col;
+            for (int slot = ty; slot < n_act; slot += 16) {
+                const uint8_t* p_ptr = base_col + (size_t)slot * slot_stride;
+                const float* h_ptr = h_tlb_down_ws + (size_t)slot * (size_t)page_size;
+                int p_off = 0;
+                const int p_lim = page_size & ~3;
+                for (; p_off < p_lim; p_off += 4) {
+                    const uint8_t b0 = __ldg(p_ptr);
+                    const uint8_t b1 = __ldg(p_ptr + d_even_half);
+                    const uint8_t b2 = __ldg(p_ptr + (size_t)2 * d_even_half);
+                    const uint8_t b3 = __ldg(p_ptr + (size_t)3 * d_even_half);
+                    p_ptr += (size_t)4 * d_even_half;
+                    const float hs0 = __ldg(h_ptr + p_off + 0);
+                    const float hs1 = __ldg(h_ptr + p_off + 1);
+                    const float hs2 = __ldg(h_ptr + p_off + 2);
+                    const float hs3 = __ldg(h_ptr + p_off + 3);
+                    acc0 += hs0 * (float)((int)(b0 & 0x0FU) - 8)
+                          + hs1 * (float)((int)(b1 & 0x0FU) - 8)
+                          + hs2 * (float)((int)(b2 & 0x0FU) - 8)
+                          + hs3 * (float)((int)(b3 & 0x0FU) - 8);
+                    acc1 += hs0 * (float)((int)((b0 >> 4) & 0x0FU) - 8)
+                          + hs1 * (float)((int)((b1 >> 4) & 0x0FU) - 8)
+                          + hs2 * (float)((int)((b2 >> 4) & 0x0FU) - 8)
+                          + hs3 * (float)((int)((b3 >> 4) & 0x0FU) - 8);
+                }
+                for (; p_off < page_size; ++p_off) {
+                    const uint8_t b = __ldg(p_ptr);
+                    p_ptr += d_even_half;
+                    const float hs = __ldg(h_ptr + p_off);
+                    acc0 += hs * (float)((int)(b & 0x0FU) - 8);
+                    acc1 += hs * (float)((int)((b >> 4) & 0x0FU) - 8);
+                }
+            }
+        }
+        s_red[ty][tx * 2 + 0] = acc0;
+        s_red[ty][tx * 2 + 1] = acc1;
+        __syncthreads();
+        if (ty == 0 && byte_col < d_even_half) {
+            float sum0 = 0.0f;
+            float sum1 = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 16; ++s) {
+                sum0 += s_red[s][tx * 2 + 0];
+                sum1 += s_red[s][tx * 2 + 1];
+            }
+            const int o0 = byte_col * 2 + 0;
+            const int o1 = byte_col * 2 + 1;
+            if (o0 < d_model) {
+                float cur0 = bf16_to_f32(out_bf16[o0]);
+                out_bf16[o0] = f32_to_bf16(cur0 + round_bf16(sum0));
+            }
+            if (o1 < d_model) {
+                float cur1 = bf16_to_f32(out_bf16[o1]);
+                out_bf16[o1] = f32_to_bf16(cur1 + round_bf16(sum1));
+            }
+        }
+        return;
+    }
 
     float acc0[MAX_M];
     float acc1[MAX_M];
@@ -846,46 +912,43 @@ extern "C" __global__ void phase_c_tlb_down_add_kernel(
     }
 
     if (byte_col < d_even_half) {
-        const size_t slot_stride = (size_t)3 * page_size * d_even_half;
-        const size_t plane2_offset = (size_t)2 * page_size * d_even_half;
-        for (int r = ty; r < c_act; r += 4) {
-            const int slot = r / page_size;
-            const int p_off = r % page_size;
-            const uint8_t b = __ldg(&tlb_packed_q4[slot * slot_stride + plane2_offset + (size_t)p_off * d_even_half + byte_col]);
-            const float w0 = (float)((int)(b & 0x0FU) - 8);
-            const float w1 = (float)((int)((b >> 4) & 0x0FU) - 8);
-            #pragma unroll
-            for (int m = 0; m < MAX_M; ++m) {
-                if (m < M) {
-                    const float hs = h_tlb_down_ws[m * c_act + r];
-                    acc0[m] += hs * w0;
-                    acc1[m] += hs * w1;
+        const uint8_t* base_col = tlb_packed_q4 + plane2_offset + (size_t)byte_col;
+        for (int slot = ty; slot < n_act; slot += 16) {
+            const uint8_t* p_ptr = base_col + (size_t)slot * slot_stride;
+            const int r_base = slot * page_size;
+            for (int p_off = 0; p_off < page_size; ++p_off) {
+                const uint8_t b = __ldg(p_ptr);
+                p_ptr += d_even_half;
+                const float w0 = (float)((int)(b & 0x0FU) - 8);
+                const float w1 = (float)((int)((b >> 4) & 0x0FU) - 8);
+                const int r = r_base + p_off;
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < M) {
+                        const float hs = __ldg(&h_tlb_down_ws[m * c_act + r]);
+                        acc0[m] += hs * w0;
+                        acc1[m] += hs * w1;
+                    }
                 }
             }
         }
     }
 
+    const int o0 = byte_col * 2 + 0;
+    const int o1 = byte_col * 2 + 1;
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
         if (m < M) {
-            s_red[ty][(tx * 2 + 0) * MAX_M + m] = acc0[m];
-            s_red[ty][(tx * 2 + 1) * MAX_M + m] = acc1[m];
-        }
-    }
-    __syncthreads();
-
-    if (ty == 0 && byte_col < d_even_half) {
-        const int o0 = byte_col * 2 + 0;
-        const int o1 = byte_col * 2 + 1;
-        #pragma unroll
-        for (int m = 0; m < MAX_M; ++m) {
-            if (m < M) {
+            s_red[ty][tx * 2 + 0] = acc0[m];
+            s_red[ty][tx * 2 + 1] = acc1[m];
+            __syncthreads();
+            if (ty == 0 && byte_col < d_even_half) {
                 float sum0 = 0.0f;
                 float sum1 = 0.0f;
                 #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    sum0 += s_red[s][(tx * 2 + 0) * MAX_M + m];
-                    sum1 += s_red[s][(tx * 2 + 1) * MAX_M + m];
+                for (int s = 0; s < 16; ++s) {
+                    sum0 += s_red[s][tx * 2 + 0];
+                    sum1 += s_red[s][tx * 2 + 1];
                 }
                 if (o0 < d_model) {
                     float cur0 = bf16_to_f32(out_bf16[m * d_model + o0]);
@@ -895,6 +958,9 @@ extern "C" __global__ void phase_c_tlb_down_add_kernel(
                     float cur1 = bf16_to_f32(out_bf16[m * d_model + o1]);
                     out_bf16[m * d_model + o1] = f32_to_bf16(cur1 + round_bf16(sum1));
                 }
+            }
+            if (m + 1 < M) {
+                __syncthreads();
             }
         }
     }
@@ -1355,7 +1421,7 @@ class PhaseCLayerLauncher:
             raise RuntimeError(f"phase_c_stage2_down_kernel launch failed with CUDA error {res}")
 
         if vm_paged and n_act > 0:
-            res = launch(self.ktd.func, self.grid_td_x, 1, 1, 128, 1, 1, 0, stream_h, self._ktd_args, None)
+            res = launch(self.ktd.func, self.grid_td_x, 1, 1, 512, 1, 1, 0, stream_h, self._ktd_args, None)
             if res != 0:
                 raise RuntimeError(f"phase_c_tlb_down_add_kernel launch failed with CUDA error {res}")
 
