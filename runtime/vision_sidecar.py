@@ -307,7 +307,7 @@ class VisionSidecar:
         self.visual = visual
         self.processor = processor
         self._model_ref = model
-        self.device = device
+        self.device = torch.device(device)
         self.dtype = dtype
         self.offload_to_cpu = bool(offload_to_cpu)
         self.image_token_id = int(image_token_id)
@@ -337,10 +337,25 @@ class VisionSidecar:
         model: nn.Module,
         cartridge_dir: str,
         manifest: Dict[str, Any],
-        device: torch.device,
+        device: Any,
         dtype: torch.dtype = torch.bfloat16,
     ) -> Optional["VisionSidecar"]:
         """Auto-attaches a VisionSidecar when the loaded cartridge has `vision_config` and `TMMU_VISION_ENABLED != 0`."""
+        try:
+            return cls._try_load_inner(model, cartridge_dir, manifest, torch.device(device), dtype)
+        except Exception as exc:
+            print(f"[VisionSidecar] Disabled due to load error (text serving unaffected): {exc}", flush=True)
+            return None
+
+    @classmethod
+    def _try_load_inner(
+        cls,
+        model: nn.Module,
+        cartridge_dir: str,
+        manifest: Dict[str, Any],
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> Optional["VisionSidecar"]:
         raw_en = os.environ.get("TMMU_VISION_ENABLED", "auto").strip().lower()
         if raw_en in ("0", "false", "no", "off"):
             return None
@@ -372,12 +387,19 @@ class VisionSidecar:
 
         from transformers import AutoProcessor
 
-        try:
-            processor = AutoProcessor.from_pretrained(cartridge_dir, trust_remote_code=True)
-        except Exception:
-            if not source_model:
-                return None
-            processor = AutoProcessor.from_pretrained(source_model, trust_remote_code=True)
+        processor = None
+        proc_errs: List[str] = []
+        for cand_src in (cartridge_dir, _resolve_hf_repo_id(source_model)):
+            if not cand_src:
+                continue
+            try:
+                processor = AutoProcessor.from_pretrained(cand_src, trust_remote_code=True)
+                break
+            except Exception as exc:
+                proc_errs.append(f"{cand_src}: {exc}")
+        if processor is None:
+            print(f"[VisionSidecar] Could not load AutoProcessor ({'; '.join(proc_errs)})", flush=True)
+            return None
 
         visual = vision_cls._from_config(v_cfg)
         missing, unexpected = visual.load_state_dict(state, strict=False)
