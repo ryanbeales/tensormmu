@@ -57,6 +57,7 @@ class BatchGenTicket:
     response_format: Optional[Dict[str, Any]] = None
     on_step_tokens: Optional[Callable[[List[int]], None]] = None
     cancel_event: Optional[threading.Event] = None
+    multimodal_bundle: Optional[Any] = None
     priority: int = 0
     seq_no: int = 0
     future: Optional[asyncio.Future] = field(default=None, repr=False)
@@ -523,6 +524,7 @@ def run_batched_generation_sync(
             response_format=t0.response_format,
             on_step_tokens=t0.on_step_tokens,
             cancel_event=t0.cancel_event,
+            multimodal_bundle=t0.multimodal_bundle,
         )
         return [res0]
 
@@ -554,6 +556,7 @@ def run_batched_generation_sync(
                 response_format=tk.response_format,
                 on_step_tokens=tk.on_step_tokens,
                 cancel_event=tk.cancel_event,
+                multimodal_bundle=tk.multimodal_bundle,
             )
             for tk in tickets
         ]
@@ -1095,7 +1098,7 @@ class MultiAgentBatchScheduler:
     async def submit(self, ticket: BatchGenTicket) -> Tuple[SpeculativeDecodeStats, str]:
         """Submits `ticket` for execution; runs zero-overhead `B=1` when alone or coalesces `B=2..4` under concurrency."""
         loop = asyncio.get_running_loop()
-        if self.max_batch_size <= 1:
+        if self.max_batch_size <= 1 or ticket.multimodal_bundle is not None:
             async with self.gpu_lock.acquire(priority=ticket.priority):
                 return await loop.run_in_executor(
                     None,

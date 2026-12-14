@@ -70,6 +70,12 @@ from runtime.speculative_vm import (
     _LMHeadInputCaptureHook,
     resolve_eos_token_ids,
 )
+from runtime.vision_sidecar import (
+    MultimodalPrefillBundle,
+    VisionSidecar,
+    extract_multimodal_messages,
+    messages_have_images,
+)
 from tensormmu.hardware_safety import FitAssessment, assess_cartridge_fit
 from tensormmu.tool_parser import (
     ParsedToolCall,
@@ -617,6 +623,7 @@ class TensorMMUEngine:
         self.draft_head: Optional[EagleLiteDraftHead] = None
         self.native_mtp: Optional[NativeMTPModule] = None
         self.dflash_drafter: Optional[DFlash2DraftModule] = None
+        self.vision_sidecar: Optional[VisionSidecar] = None
         self.dflash_model_spec: Optional[str] = dflash_model or (os.environ.get("TMMU_DFLASH_MODEL", "").strip() or None)
         self.dflash_adaptive: bool = _env_dflash_adaptive_default()
         self.lookahead_bank: Optional[LookaheadRouterBank] = None
@@ -804,6 +811,9 @@ class TensorMMUEngine:
             if self.dflash_drafter is not None:
                 self.dflash_drafter.release()
                 self.dflash_drafter = None
+            if self.vision_sidecar is not None:
+                self.vision_sidecar.release()
+                self.vision_sidecar = None
             self.lookahead_bank = None
             self.ple_offloader = None
             self.lut_pool = None
@@ -1027,6 +1037,16 @@ class TensorMMUEngine:
             for mlp in self.paged_layers.values():
                 mlp.reset_telemetry(clear_tlb=False)
 
+            # Optional zero-recompile VisionSidecar (loads AFTER warm KV/graph capture so `auto` sees true steady VRAM!)
+            self.set_bootstrap_state("loading", f"Checking multimodal vision encoder for `{model_id}`...")
+            self.vision_sidecar = VisionSidecar.try_load(
+                model=model,
+                cartridge_dir=cart_dir,
+                manifest=manifest,
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+
             self.set_bootstrap_state("ready", f"Serving `{model_id}`", progress_pct=100.0)
             return self.status_dict()
         except Exception as exc:
@@ -1193,6 +1213,11 @@ class TensorMMUEngine:
             "has_native_mtp": self.native_mtp is not None,
             "has_dflash2": self.dflash_drafter is not None,
             "dflash_model": self.dflash_drafter.source_id if self.dflash_drafter is not None else None,
+            "vision": (
+                self.vision_sidecar.telemetry_dict()
+                if self.vision_sidecar is not None
+                else {"enabled": False}
+            ),
             "dflash_block_size": self.dflash_drafter.block_size if self.dflash_drafter is not None else None,
             "dflash_adaptive": self.dflash_adaptive,
             "max_fused_decode_tokens": MAX_FUSED_DECODE_TOKENS,
@@ -1271,6 +1296,54 @@ class TensorMMUEngine:
         lines = [f"{m['role'].capitalize()}: {m.get('content', '')}" for m in norm_msgs]
         lines.append("Assistant:")
         return self.tokenizer("\n".join(lines), return_tensors="pt").input_ids.to(self.device), False
+
+    def prepare_chat_prompt(
+        self,
+        messages: Sequence[Dict[str, Any]],
+        tools: Optional[Sequence[Dict[str, Any]]] = None,
+        tool_choice: Any = None,
+        enable_thinking: bool = False,
+        reasoning_effort: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, bool, Optional[MultimodalPrefillBundle]]:
+        """Formats text-only or multimodal chat messages; returns `(prompt_ids_gpu, tools_active, multimodal_bundle)`."""
+        if not messages_have_images(messages):
+            prompt_ids, tools_active = self.format_chat_prompt_ids(
+                messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+            )
+            return prompt_ids, tools_active, None
+
+        if self.vision_sidecar is None:
+            raise ValueError(
+                "Received image inputs, but no VisionSidecar is active for this cartridge "
+                "(ensure the cartridge is a VLM and TMMU_ENABLE_VISION!=0)."
+            )
+
+        self._last_shared_prefix_len = 0
+        norm_tools, forced_instr = normalize_openai_tools(tools, tool_choice=tool_choice)
+        clean_msgs, images, image_digests = extract_multimodal_messages(messages)
+        if forced_instr:
+            if clean_msgs and clean_msgs[0].get("role") == "system":
+                sys_c = clean_msgs[0].get("content")
+                if isinstance(sys_c, str):
+                    clean_msgs[0]["content"] = f"{sys_c}\n\n{forced_instr}".strip()
+                elif isinstance(sys_c, list):
+                    clean_msgs[0]["content"] = [*sys_c, {"type": "text", "text": f"\n\n{forced_instr}"}]
+            else:
+                clean_msgs.insert(0, {"role": "system", "content": forced_instr})
+
+        bundle = self.vision_sidecar.encode_multimodal_prompt(
+            clean_messages=clean_msgs,
+            images=images,
+            image_digests=image_digests,
+            tools=norm_tools or None,
+            enable_thinking=bool(enable_thinking),
+            reasoning_effort=reasoning_effort,
+        )
+        return bundle.input_ids, bool(norm_tools), bundle
 
     def _resolve_thought_open_token_ids(self) -> Set[int]:
         """Returns token IDs that explicitly open a thinking block (`<think>`, `<|channel>thought`)."""
@@ -1355,6 +1428,7 @@ class TensorMMUEngine:
         response_format: Optional[Dict[str, Any]] = None,
         on_step_tokens: Optional[Callable[[List[int]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        multimodal_bundle: Optional[MultimodalPrefillBundle] = None,
     ) -> Tuple[SpeculativeDecodeStats, str]:
         """Executes lossless greedy (`temperature == 0`) or stochastic (`temperature > 0`) speculative VM generation."""
         assert self.model is not None and self.tokenizer is not None
@@ -1431,6 +1505,12 @@ class TensorMMUEngine:
         finish_reason = "length"
 
         prompt_list = prompt_ids[0].tolist()
+        radix_prompt_list = (
+            list(multimodal_bundle.radix_key_ids)
+            if (multimodal_bundle is not None and len(multimodal_bundle.radix_key_ids) == len(prompt_list))
+            else prompt_list
+        )
+        rope_delta = int(multimodal_bundle.rope_delta) if multimodal_bundle is not None else 0
         prefix_reused_tokens = 0
         dflash_hooks: Optional[_DFlashTargetTapHooks] = None
 
@@ -1464,7 +1544,7 @@ class TensorMMUEngine:
                 prefill_chunk = 1024 if seq_len_p > 32768 else (2048 if seq_len_p > 20480 else 4096)
                 cpu_dev = torch.device("cpu")
                 hit_entry = self._find_best_prefix_entry(
-                    prompt_list,
+                    radix_prompt_list,
                     require_dflash=dflash_active,
                     require_mtp=mtp_active,
                 )
@@ -1583,12 +1663,32 @@ class TensorMMUEngine:
                             else:
                                 dflash_hooks.disarm()
                         _q4_mixer_cap[0] = None
-                        c_out = base_trunk(
-                            input_ids=prompt_ids[:, p_start:p_end],
-                            attention_mask=None if use_unpadded_causal else p_mask[:, :p_end],
-                            past_key_values=pkv,
-                            use_cache=True,
-                        )
+                        if multimodal_bundle is not None:
+                            lm_trunk = getattr(base_trunk, "language_model", base_trunk)
+                            chunk_embeds = multimodal_bundle.inputs_embeds[:, p_start:p_end, :]
+                            chunk_pos = (
+                                multimodal_bundle.position_ids_3d[:, :, p_start:p_end]
+                                if multimodal_bundle.position_ids_3d.ndim == 3
+                                else multimodal_bundle.position_ids_3d[:, p_start:p_end]
+                            )
+                            mm_fwd_kwargs: Dict[str, Any] = {
+                                "input_ids": None,
+                                "inputs_embeds": chunk_embeds,
+                                "position_ids": chunk_pos,
+                                "attention_mask": None if use_unpadded_causal else p_mask[:, :p_end],
+                                "past_key_values": pkv,
+                                "use_cache": True,
+                            }
+                            if getattr(getattr(lm_trunk, "config", None), "ple_layer_ids", None):
+                                mm_fwd_kwargs["ple_input_ids"] = prompt_ids[:, p_start:p_end]
+                            c_out = lm_trunk(**mm_fwd_kwargs)
+                        else:
+                            c_out = base_trunk(
+                                input_ids=prompt_ids[:, p_start:p_end],
+                                attention_mask=None if use_unpadded_causal else p_mask[:, :p_end],
+                                past_key_values=pkv,
+                                use_cache=True,
+                            )
                         pkv = c_out.past_key_values
                         c_h = c_out.last_hidden_state
                         del c_out
@@ -1754,7 +1854,7 @@ class TensorMMUEngine:
                             else None
                         )
                         self._store_prefix_entry(
-                            prompt_list[:c_pos],
+                            radix_prompt_list[:c_pos],
                             c_pkv_cpu,
                             c_htail_cpu,
                             c_mtp,
@@ -1766,7 +1866,7 @@ class TensorMMUEngine:
                 full_mtp_cpu = self.native_mtp.snapshot_kv_cpu() if mtp_active and self.native_mtp is not None else None
                 full_dflash_cpu = self.dflash_drafter.snapshot_kv_cpu() if dflash_active and self.dflash_drafter is not None else None
                 self._store_prefix_entry(
-                    prompt_list,
+                    radix_prompt_list,
                     full_pkv_cpu,
                     full_h_tail_cpu,
                     full_mtp_cpu,
@@ -1796,6 +1896,7 @@ class TensorMMUEngine:
                 mlp.reset_telemetry(clear_tlb=False)
 
             seq_ids: List[int] = prompt_list + [first_tok]
+            radix_seq_ids: List[int] = radix_prompt_list + [first_tok]
             gen_ids: List[int] = []
             last_tok = first_tok
 
@@ -1880,6 +1981,7 @@ class TensorMMUEngine:
                     seq_len=int(prompt_ids.shape[1]),
                     max_total_len=max_total_len,
                     evict_source=True,
+                    rope_delta=rope_delta,
                 )
                 if runner_bound:
                     pkv = None
@@ -2196,12 +2298,24 @@ class TensorMMUEngine:
 
                     if dflash_active and dflash_hooks is not None:
                         dflash_hooks.arm(0)
-                    out = self.model(
-                        input_ids=step_ids,
-                        attention_mask=cur_mask,
-                        past_key_values=pkv,
-                        use_cache=True,
-                    )
+                    eager_fwd_kwargs: Dict[str, Any] = {
+                        "input_ids": step_ids,
+                        "attention_mask": cur_mask,
+                        "past_key_values": pkv,
+                        "use_cache": True,
+                    }
+                    if rope_delta != 0:
+                        pos_1d = torch.arange(
+                            cache_len + rope_delta,
+                            cache_len + rope_delta + M,
+                            dtype=torch.long,
+                            device=dev,
+                        ).unsqueeze(0)
+                        if multimodal_bundle is not None and multimodal_bundle.position_ids_3d.ndim == 3:
+                            eager_fwd_kwargs["position_ids"] = pos_1d.unsqueeze(0).expand(3, -1, -1)
+                        else:
+                            eager_fwd_kwargs["position_ids"] = pos_1d
+                    out = self.model(**eager_fwd_kwargs)
                     pkv = out.past_key_values
                     forward_steps += 1
                     if dflash_active and dflash_hooks is not None and dflash_hooks.enabled:
@@ -2346,6 +2460,7 @@ class TensorMMUEngine:
                             dflash_ctrl.on_exit_thinking()
                     gen_ids.extend(emitted_visible)
                     seq_ids.extend(emitted_visible)
+                    radix_seq_ids.extend(emitted_visible)
                     last_tok = emitted_visible[-1]
                     if on_step_tokens is not None:
                         on_step_tokens(emitted_visible)
@@ -2389,7 +2504,7 @@ class TensorMMUEngine:
                                 else None
                             )
                             self._store_prefix_entry(
-                                seq_ids[:turn_len],
+                                radix_seq_ids[:turn_len],
                                 turn_pkv_cpu,
                                 turn_h_tail_cpu,
                                 turn_mtp_cpu,
@@ -2412,7 +2527,7 @@ class TensorMMUEngine:
                             else None
                         )
                         self._store_prefix_entry(
-                            seq_ids[:turn_len_e],
+                            radix_seq_ids[:turn_len_e],
                             turn_pkv_e,
                             turn_ht_e,
                             turn_mtp_e,
@@ -3168,38 +3283,83 @@ def create_openai_web_app(
                     max_tokens=max_tokens,
                     has_tools=bool(allowed_tool_names),
                 )
-                prompt_ids, tools_active = engine.format_chat_prompt_ids(
-                    messages,
-                    tools=raw_tools,
-                    tool_choice=tool_choice,
-                    enable_thinking=enable_thinking,
-                    reasoning_effort=eff_effort,
-                )
-                req_shared_len = engine._last_shared_prefix_len
-                prompt_tok_cnt = int(prompt_ids.shape[-1])
-                is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (max_tokens <= 64) and (prompt_tok_cnt < 1024)
-                stats, finish_reason = await batch_scheduler.submit(
-                    BatchGenTicket(
-                        prompt_ids=prompt_ids,
-                        max_new_tokens=max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        repetition_penalty=repetition_penalty,
-                        stop_strings=stop_strings,
-                        seed=seed,
+                if messages_have_images(messages):
+                    async with gpu_lock.acquire(priority=req_priority):
+                        try:
+                            prompt_ids, tools_active, mm_bundle = await asyncio.get_running_loop().run_in_executor(
+                                None,
+                                lambda: engine.prepare_chat_prompt(
+                                    messages,
+                                    tools=raw_tools,
+                                    tool_choice=tool_choice,
+                                    enable_thinking=enable_thinking,
+                                    reasoning_effort=eff_effort,
+                                ),
+                            )
+                        except ValueError as ve:
+                            return web.json_response(
+                                {"error": {"message": str(ve), "type": "invalid_request_error"}},
+                                status=400,
+                            )
+                        req_shared_len = engine._last_shared_prefix_len
+                        prompt_tok_cnt = int(prompt_ids.shape[-1])
+                        is_oneshot_aux = False
+                        stats, finish_reason = await asyncio.get_running_loop().run_in_executor(
+                            None,
+                            lambda: engine.generate_streaming_sync(
+                                prompt_ids=prompt_ids,
+                                max_new_tokens=max_tokens,
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                repetition_penalty=repetition_penalty,
+                                stop_strings=stop_strings,
+                                seed=seed,
+                                enable_thinking=enable_thinking,
+                                thinking_token_budget=thinking_budget,
+                                tools_active=tools_active,
+                                shared_prefix_len=req_shared_len,
+                                admit_prefix_cache=True,
+                                freeze_l1_promotion=False,
+                                mtp_draft_k=req_mtp_k,
+                                mtp_min_conf=req_mtp_conf,
+                                response_format=req_response_format,
+                                multimodal_bundle=mm_bundle,
+                            ),
+                        )
+                else:
+                    prompt_ids, tools_active = engine.format_chat_prompt_ids(
+                        messages,
+                        tools=raw_tools,
+                        tool_choice=tool_choice,
                         enable_thinking=enable_thinking,
-                        thinking_token_budget=thinking_budget,
-                        tools_active=tools_active,
-                        shared_prefix_len=req_shared_len,
-                        admit_prefix_cache=not is_oneshot_aux,
-                        freeze_l1_promotion=is_oneshot_aux,
-                        mtp_draft_k=req_mtp_k,
-                        mtp_min_conf=req_mtp_conf,
-                        response_format=req_response_format,
-                        priority=req_priority,
+                        reasoning_effort=eff_effort,
                     )
-                )
+                    req_shared_len = engine._last_shared_prefix_len
+                    prompt_tok_cnt = int(prompt_ids.shape[-1])
+                    is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (max_tokens <= 64) and (prompt_tok_cnt < 1024)
+                    stats, finish_reason = await batch_scheduler.submit(
+                        BatchGenTicket(
+                            prompt_ids=prompt_ids,
+                            max_new_tokens=max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            repetition_penalty=repetition_penalty,
+                            stop_strings=stop_strings,
+                            seed=seed,
+                            enable_thinking=enable_thinking,
+                            thinking_token_budget=thinking_budget,
+                            tools_active=tools_active,
+                            shared_prefix_len=req_shared_len,
+                            admit_prefix_cache=not is_oneshot_aux,
+                            freeze_l1_promotion=is_oneshot_aux,
+                            mtp_draft_k=req_mtp_k,
+                            mtp_min_conf=req_mtp_conf,
+                            response_format=req_response_format,
+                            priority=req_priority,
+                        )
+                    )
 
                 prompt_opened = bool(enable_thinking and engine._prompt_opens_thought_block(prompt_ids))
                 reasoning_txt, answer_txt, raw_ans_spec = _split_thinking_and_answer(
@@ -3275,16 +3435,36 @@ def create_openai_web_app(
                 max_tokens=max_tokens,
                 has_tools=bool(allowed_tool_names),
             )
-            prompt_ids, tools_active = engine.format_chat_prompt_ids(
-                messages,
-                tools=raw_tools,
-                tool_choice=tool_choice,
-                enable_thinking=enable_thinking,
-                reasoning_effort=eff_effort,
-            )
+            mm_bundle_stream: Optional[MultimodalPrefillBundle] = None
+            if messages_have_images(messages):
+                async with gpu_lock.acquire(priority=req_priority):
+                    prompt_ids, tools_active, mm_bundle_stream = await asyncio.get_running_loop().run_in_executor(
+                        None,
+                        lambda: engine.prepare_chat_prompt(
+                            messages,
+                            tools=raw_tools,
+                            tool_choice=tool_choice,
+                            enable_thinking=enable_thinking,
+                            reasoning_effort=eff_effort,
+                        ),
+                    )
+            else:
+                prompt_ids, tools_active = engine.format_chat_prompt_ids(
+                    messages,
+                    tools=raw_tools,
+                    tool_choice=tool_choice,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=eff_effort,
+                )
             req_shared_len = engine._last_shared_prefix_len
             prompt_tok_cnt = int(prompt_ids.shape[-1])
-            is_oneshot_aux = (not tools_active) and (len(messages) <= 2) and (max_tokens <= 64) and (prompt_tok_cnt < 1024)
+            is_oneshot_aux = (
+                mm_bundle_stream is None
+                and (not tools_active)
+                and (len(messages) <= 2)
+                and (max_tokens <= 64)
+                and (prompt_tok_cnt < 1024)
+            )
 
             init_chunk = {
                 "id": req_id,
@@ -3339,6 +3519,7 @@ def create_openai_web_app(
                             response_format=req_response_format,
                             on_step_tokens=_push_cb,
                             cancel_event=cancel_ev,
+                            multimodal_bundle=mm_bundle_stream,
                             priority=req_priority,
                         )
                     )
@@ -3575,15 +3756,30 @@ def create_openai_web_app(
                     max_tokens=max_tokens,
                     has_tools=bool(allowed_tool_names),
                 )
-                prompt_ids, tools_active = engine.format_chat_prompt_ids(
-                    canon_msgs,
-                    tools=raw_tools,
-                    tool_choice=tool_choice,
-                    enable_thinking=enable_thinking,
-                    reasoning_effort=eff_effort,
-                )
+                try:
+                    prompt_ids, tools_active, mm_bundle_anth = await asyncio.get_running_loop().run_in_executor(
+                        None,
+                        lambda: engine.prepare_chat_prompt(
+                            canon_msgs,
+                            tools=raw_tools,
+                            tool_choice=tool_choice,
+                            enable_thinking=enable_thinking,
+                            reasoning_effort=eff_effort,
+                        ),
+                    )
+                except ValueError as ve:
+                    return web.json_response(
+                        {"type": "error", "error": {"type": "invalid_request_error", "message": str(ve)}},
+                        status=400,
+                    )
                 in_toks = int(prompt_ids.shape[-1])
-                is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (max_tokens <= 64) and (in_toks < 1024)
+                is_oneshot_aux = (
+                    mm_bundle_anth is None
+                    and (not tools_active)
+                    and (len(canon_msgs) <= 2)
+                    and (max_tokens <= 64)
+                    and (in_toks < 1024)
+                )
                 loop = asyncio.get_running_loop()
                 stats, finish_reason = await loop.run_in_executor(
                     None,
@@ -3601,7 +3797,7 @@ def create_openai_web_app(
                         freeze_l1_promotion=is_oneshot_aux,
                         mtp_draft_k=req_mtp_k,
                         mtp_min_conf=req_mtp_conf,
-                        response_format=req_response_format,
+                        multimodal_bundle=mm_bundle_anth,
                     ),
                 )
 
@@ -3674,15 +3870,24 @@ def create_openai_web_app(
                 max_tokens=max_tokens,
                 has_tools=bool(allowed_tool_names),
             )
-            prompt_ids, tools_active = engine.format_chat_prompt_ids(
-                canon_msgs,
-                tools=raw_tools,
-                tool_choice=tool_choice,
-                enable_thinking=enable_thinking,
-                reasoning_effort=eff_effort,
+            prompt_ids, tools_active, mm_bundle_anth_s = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: engine.prepare_chat_prompt(
+                    canon_msgs,
+                    tools=raw_tools,
+                    tool_choice=tool_choice,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=eff_effort,
+                ),
             )
             in_toks = int(prompt_ids.shape[-1])
-            is_oneshot_aux = (not tools_active) and (len(canon_msgs) <= 2) and (max_tokens <= 64) and (in_toks < 1024)
+            is_oneshot_aux = (
+                mm_bundle_anth_s is None
+                and (not tools_active)
+                and (len(canon_msgs) <= 2)
+                and (max_tokens <= 64)
+                and (in_toks < 1024)
+            )
             eff_model_name = req_model or model_id
 
             await resp.write(
@@ -3745,9 +3950,9 @@ def create_openai_web_app(
                         freeze_l1_promotion=is_oneshot_aux,
                         mtp_draft_k=req_mtp_k,
                         mtp_min_conf=req_mtp_conf,
-                        response_format=req_response_format,
                         on_step_tokens=_push_cb,
                         cancel_event=cancel_ev,
+                        multimodal_bundle=mm_bundle_anth_s,
                     )
                 finally:
                     loop.call_soon_threadsafe(tok_queue.put_nowait, None)

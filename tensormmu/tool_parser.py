@@ -535,9 +535,13 @@ def anthropic_messages_to_openai(
             # Anthropic puts `tool_result` blocks inside `role: "user"` messages!
             tool_results: List[Dict[str, Any]] = []
             user_text_parts: List[str] = []
+            user_mm_blocks: List[Dict[str, Any]] = []
+            has_mm_block = False
             for blk in content:
                 if not isinstance(blk, dict):
-                    user_text_parts.append(str(blk))
+                    s_blk = str(blk)
+                    user_text_parts.append(s_blk)
+                    user_mm_blocks.append({"type": "text", "text": s_blk})
                     continue
                 btype = blk.get("type", "text")
                 if btype == "tool_result":
@@ -554,12 +558,20 @@ def anthropic_messages_to_openai(
                         }
                     )
                 elif btype == "text":
-                    user_text_parts.append(str(blk.get("text", "")))
+                    txt_val = str(blk.get("text", ""))
+                    user_text_parts.append(txt_val)
+                    user_mm_blocks.append({"type": "text", "text": txt_val})
+                elif btype in ("image", "image_url", "input_image"):
+                    has_mm_block = True
+                    user_mm_blocks.append(blk)
 
             out.extend(tool_results)
-            joined_user = "".join(user_text_parts).strip()
-            if joined_user or not tool_results:
-                out.append({"role": "user", "content": "".join(user_text_parts)})
+            if has_mm_block:
+                out.append({"role": "user", "content": user_mm_blocks})
+            else:
+                joined_user = "".join(user_text_parts).strip()
+                if joined_user or not tool_results:
+                    out.append({"role": "user", "content": "".join(user_text_parts)})
 
     return out
 

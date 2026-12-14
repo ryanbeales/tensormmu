@@ -7,3 +7,4 @@ aiohttp>=3.9.0
 datasets>=2.18.0
 numpy>=1.26.0
 tiktoken>=0.7.0
+pillow>=10.0.0

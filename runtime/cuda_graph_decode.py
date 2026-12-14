@@ -2694,6 +2694,8 @@ class CUDAGraphDecodeRunner:
         self.ple_token_history: Optional[torch.Tensor] = None
         self._last_step_tokens: List[int] = []
         self._active_ple_embed_gpu: Optional[torch.Tensor] = None
+        # M-RoPE offset for multimodal prompts (`position_id = kv_pos + rope_delta`; `0` for text-only)
+        self.rope_delta: int = 0
 
         # Static QSA (`Qwen4MoeTextQSAIndexer`) compressed block keys & tail slabs
         self.qsa_layer_pos: Dict[int, int] = {}
@@ -3177,8 +3179,10 @@ class CUDAGraphDecodeRunner:
         max_total_len: int,
         min_init_cap: int = 4096,
         evict_source: bool = False,
+        rope_delta: int = 0,
     ) -> bool:
         """Copies prefill `DynamicCache` into static CUDA-Graph buffers (`O(1)` reuse + dynamic growth up to 32K+)."""
+        self.rope_delta = int(rope_delta)
         if not self.is_supported or past_key_values is None:
             return False
 
@@ -4013,7 +4017,8 @@ class CUDAGraphDecodeRunner:
         assert plan.input_ids_gpu is not None and plan.pos_ids_gpu is not None
         M = plan.M
         n_used = 1 + 2 * M
-        pkt = [int(past_len)] + [int(t) for t in step_tokens] + [int(past_len) + j for j in range(M)]
+        pos_base = int(past_len) + int(self.rope_delta)
+        pkt = [int(past_len)] + [int(t) for t in step_tokens] + [pos_base + j for j in range(M)]
         self._ctrl_pinned_i64[:n_used].copy_(torch.tensor(pkt, dtype=torch.int64))
         self._ctrl_gpu_i64[:n_used].copy_(self._ctrl_pinned_i64[:n_used], non_blocking=True)
         self._past_len_gpu.copy_(self._ctrl_gpu_i64[:1].to(torch.int32))
