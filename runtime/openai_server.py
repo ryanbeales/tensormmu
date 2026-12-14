@@ -344,6 +344,7 @@ def _split_thinking_and_answer(
     if not id_list:
         return None, "", ""
 
+    gemma_channel_open_id = _tok_id_or_none(tokenizer, "<|channel>")
     gemma_open_id = _tok_id_or_none(tokenizer, "<|channel>thought")
     gemma_close_id = _tok_id_or_none(tokenizer, "<channel|>")
     think_open_id = _tok_id_or_none(tokenizer, "<think>")
@@ -364,9 +365,14 @@ def _split_thinking_and_answer(
         if t_ids and gemma_open_id is not None and t_ids[0] == gemma_open_id:
             t_ids = t_ids[1:]
         ans_ids = id_list[pos + 1 :]
-        thought_clean = _strip_known_special(tokenizer.decode(t_ids, skip_special_tokens=True)).replace(
-            "<|channel>thought", ""
-        ).strip()
+        t_raw = tokenizer.decode(t_ids, skip_special_tokens=False)
+        if "<|channel>thought" in t_raw:
+            t_raw = t_raw.split("<|channel>thought", 1)[1]
+        elif "<|channel>" in t_raw:
+            t_raw = t_raw.split("<|channel>", 1)[1]
+            if t_raw.startswith("thought"):
+                t_raw = t_raw[len("thought") :]
+        thought_clean = _strip_known_special(t_raw).strip()
         rest_clean = tokenizer.decode(ans_ids, skip_special_tokens=True).lstrip("\n")
         rest_raw = tokenizer.decode(ans_ids, skip_special_tokens=False)
         return (thought_clean if thought_clean else None), rest_clean, rest_raw
@@ -418,6 +424,7 @@ def _split_thinking_and_answer(
         prompt_opened_thought
         or (think_open_id is not None and id_list[0] == think_open_id)
         or (gemma_open_id is not None and id_list[0] == gemma_open_id)
+        or (gemma_channel_open_id is not None and id_list[0] == gemma_channel_open_id)
         or raw_with_spec.lstrip().startswith(("<think>", "<|channel>thought"))
     )
     if opened_thought:
@@ -1344,11 +1351,11 @@ class TensorMMUEngine:
         return bundle.input_ids, bool(norm_tools), bundle
 
     def _resolve_thought_open_token_ids(self) -> Set[int]:
-        """Returns token IDs that explicitly open a thinking block (`<think>`, `<|channel>thought`)."""
+        """Returns token IDs that explicitly open a thinking block (`<think>`, `<|channel>`, `<|channel>thought`)."""
         out: Set[int] = set()
         if self.tokenizer is not None and hasattr(self.tokenizer, "convert_tokens_to_ids"):
             unk = getattr(self.tokenizer, "unk_token_id", -1)
-            for tok_str in ("<think>", "<|channel>thought"):
+            for tok_str in ("<think>", "<|channel>", "<|channel>thought"):
                 tid = self.tokenizer.convert_tokens_to_ids(tok_str)
                 if isinstance(tid, int) and tid >= 0 and tid != unk:
                     out.add(int(tid))
@@ -3377,7 +3384,7 @@ def create_openai_web_app(
                     "role": "assistant",
                     "content": (answer_txt if (answer_txt or not parsed_tools) else None),
                 }
-                if reasoning_txt:
+                if reasoning_txt and enable_thinking:
                     msg_obj["reasoning_content"] = reasoning_txt
                 if parsed_tools:
                     msg_obj["tool_calls"] = [tc.to_openai_dict() for tc in parsed_tools]
@@ -3480,8 +3487,9 @@ def create_openai_web_app(
             reason_dec = _IncrementalTokenTextDecoder(engine.tokenizer)
             tool_filter = ToolAwareStreamFilter(active=tools_active)
 
-            thought_end_id, _ = engine._resolve_thought_close_spec(enable_thinking)
-            thought_open_ids = engine._resolve_thought_open_token_ids() if enable_thinking else set()
+            thought_end_id, _ = engine._resolve_thought_close_spec(enable_thinking=True)
+            thought_open_ids = engine._resolve_thought_open_token_ids()
+            gemma_channel_open_id = _tok_id_or_none(engine.tokenizer, "<|channel>")
             tool_open_ids = engine._resolve_tool_open_token_ids() if tools_active else set()
             prompt_opened_thought = bool(
                 thought_end_id is not None
@@ -3490,6 +3498,31 @@ def create_openai_web_app(
             )
             in_thought = prompt_opened_thought
             saw_first_tok = False
+            strip_gemma_thought_hdr = False
+            gemma_hdr_buf = ""
+
+            def _filter_stream_reason_delta(raw_r: str, final: bool) -> str:
+                nonlocal strip_gemma_thought_hdr, gemma_hdr_buf
+                if not enable_thinking:
+                    return ""
+                r_txt = raw_r.replace("<think>", "").replace("<|channel>thought", "")
+                if not strip_gemma_thought_hdr:
+                    return r_txt
+                gemma_hdr_buf += r_txt
+                if gemma_hdr_buf.startswith("thought\n"):
+                    out_r = gemma_hdr_buf[len("thought\n") :]
+                    gemma_hdr_buf = ""
+                    strip_gemma_thought_hdr = False
+                    return out_r
+                if not final and "thought\n".startswith(gemma_hdr_buf):
+                    return ""
+                if gemma_hdr_buf.startswith("thought"):
+                    out_r = gemma_hdr_buf[len("thought") :].lstrip("\n")
+                else:
+                    out_r = gemma_hdr_buf
+                gemma_hdr_buf = ""
+                strip_gemma_thought_hdr = False
+                return out_r
 
             def _push_cb(step_toks: List[int]) -> None:
                 loop.call_soon_threadsafe(tok_queue.put_nowait, list(step_toks))
@@ -3537,8 +3570,10 @@ def create_openai_web_app(
                         break
                     if not saw_first_tok and item:
                         saw_first_tok = True
-                        if not in_thought and enable_thinking and thought_end_id is not None and item[0] in thought_open_ids:
+                        if not in_thought and thought_end_id is not None and item[0] in thought_open_ids:
                             in_thought = True
+                            if gemma_channel_open_id is not None and item[0] == gemma_channel_open_id:
+                                strip_gemma_thought_hdr = True
                     ans_toks: List[int] = []
                     if in_thought:
                         end_pos = (
@@ -3548,16 +3583,16 @@ def create_openai_web_app(
                         )
                         tc_pos = next((i for i, t in enumerate(item) if t in tool_open_ids), None)
                         if end_pos is not None and (tc_pos is None or end_pos < tc_pos):
-                            r_delta = reason_dec.push(item[:end_pos], final=True).replace("<think>", "")
+                            r_delta = _filter_stream_reason_delta(reason_dec.push(item[:end_pos], final=True), final=True)
                             in_thought = False
                             ans_toks = item[end_pos + 1 :]
                         elif tc_pos is not None:
-                            r_delta = reason_dec.push(item[:tc_pos], final=True).replace("<think>", "")
+                            r_delta = _filter_stream_reason_delta(reason_dec.push(item[:tc_pos], final=True), final=True)
                             in_thought = False
                             tool_filter.suppressed = True
                             ans_toks = []
                         else:
-                            r_delta = reason_dec.push(item, final=False).replace("<think>", "")
+                            r_delta = _filter_stream_reason_delta(reason_dec.push(item, final=False), final=False)
                         if r_delta:
                             r_chunk = {
                                 "id": req_id,
@@ -3814,7 +3849,7 @@ def create_openai_web_app(
                 )
 
             content_blocks: List[Dict[str, Any]] = []
-            if reasoning_txt:
+            if reasoning_txt and enable_thinking:
                 content_blocks.append({"type": "thinking", "thinking": reasoning_txt, "signature": "tensormmu"})
             if answer_txt or not parsed_tools:
                 content_blocks.append({"type": "text", "text": answer_txt})
@@ -3914,8 +3949,9 @@ def create_openai_web_app(
             reason_dec = _IncrementalTokenTextDecoder(engine.tokenizer)
             tool_filter = ToolAwareStreamFilter(active=tools_active)
 
-            thought_end_id, _ = engine._resolve_thought_close_spec(enable_thinking)
-            thought_open_ids = engine._resolve_thought_open_token_ids() if enable_thinking else set()
+            thought_end_id, _ = engine._resolve_thought_close_spec(enable_thinking=True)
+            thought_open_ids = engine._resolve_thought_open_token_ids()
+            gemma_channel_open_id = _tok_id_or_none(engine.tokenizer, "<|channel>")
             tool_open_ids = engine._resolve_tool_open_token_ids() if tools_active else set()
             prompt_opened_thought = bool(
                 thought_end_id is not None
@@ -3924,10 +3960,35 @@ def create_openai_web_app(
             )
             in_thought = prompt_opened_thought
             saw_first_tok = False
+            strip_gemma_thought_hdr = False
+            gemma_hdr_buf = ""
             cur_block_idx = 0
             thought_block_open = False
             text_block_open = False
             matched_stop: Optional[str] = None
+
+            def _filter_anth_reason_delta(raw_r: str, final: bool) -> str:
+                nonlocal strip_gemma_thought_hdr, gemma_hdr_buf
+                if not enable_thinking:
+                    return ""
+                r_txt = raw_r.replace("<think>", "").replace("<|channel>thought", "")
+                if not strip_gemma_thought_hdr:
+                    return r_txt
+                gemma_hdr_buf += r_txt
+                if gemma_hdr_buf.startswith("thought\n"):
+                    out_r = gemma_hdr_buf[len("thought\n") :]
+                    gemma_hdr_buf = ""
+                    strip_gemma_thought_hdr = False
+                    return out_r
+                if not final and "thought\n".startswith(gemma_hdr_buf):
+                    return ""
+                if gemma_hdr_buf.startswith("thought"):
+                    out_r = gemma_hdr_buf[len("thought") :].lstrip("\n")
+                else:
+                    out_r = gemma_hdr_buf
+                gemma_hdr_buf = ""
+                strip_gemma_thought_hdr = False
+                return out_r
 
             def _push_cb(step_toks: List[int]) -> None:
                 loop.call_soon_threadsafe(tok_queue.put_nowait, list(step_toks))
@@ -3968,8 +4029,10 @@ def create_openai_web_app(
                         break
                     if not saw_first_tok and item:
                         saw_first_tok = True
-                        if not in_thought and enable_thinking and thought_end_id is not None and item[0] in thought_open_ids:
+                        if not in_thought and thought_end_id is not None and item[0] in thought_open_ids:
                             in_thought = True
+                            if gemma_channel_open_id is not None and item[0] == gemma_channel_open_id:
+                                strip_gemma_thought_hdr = True
                     ans_toks: List[int] = []
                     if in_thought:
                         end_pos = (
@@ -3987,7 +4050,7 @@ def create_openai_web_app(
                                 split_pos = tc_pos
                                 tool_filter.suppressed = True
                                 ans_toks = []
-                            r_delta = reason_dec.push(item[:split_pos], final=True).replace("<think>", "")
+                            r_delta = _filter_anth_reason_delta(reason_dec.push(item[:split_pos], final=True), final=True)
                             in_thought = False
                             if r_delta:
                                 if not thought_block_open:
@@ -4032,7 +4095,7 @@ def create_openai_web_app(
                                 thought_block_open = False
                                 cur_block_idx += 1
                         else:
-                            r_delta = reason_dec.push(item, final=False).replace("<think>", "")
+                            r_delta = _filter_anth_reason_delta(reason_dec.push(item, final=False), final=False)
                             if r_delta:
                                 if not thought_block_open:
                                     await resp.write(
