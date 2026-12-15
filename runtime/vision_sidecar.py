@@ -179,7 +179,14 @@ def _find_visual_shard_files(index_path: str) -> Tuple[List[str], Dict[str, str]
         weight_map = json.load(f).get("weight_map") or {}
     vis_map: Dict[str, str] = {}
     for k, shard in weight_map.items():
-        if ".visual." in k or k.startswith("visual.") or ".vision_tower." in k or k.startswith("vision_tower."):
+        if (
+            ".visual." in k
+            or k.startswith("visual.")
+            or ".vision_tower." in k
+            or k.startswith("vision_tower.")
+            or ".embed_vision." in k
+            or k.startswith("embed_vision.")
+        ):
             vis_map[k] = str(shard)
     shards = sorted(set(vis_map.values()))
     return shards, vis_map
@@ -233,7 +240,53 @@ def _extract_or_load_vision_state_dict(
             return None
 
     if not os.path.isfile(index_path):
-        return None
+        # Single-shard checkpoint fallback (e.g. `google/gemma-4-E4B-it` with `model.safetensors`)
+        single_path: Optional[str] = None
+        if source_model and os.path.isdir(source_model):
+            cand = os.path.join(source_model, "model.safetensors")
+            if os.path.isfile(cand):
+                single_path = cand
+        if single_path is None and repo_id:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                single_path = hf_hub_download(repo_id=repo_id, filename="model.safetensors")
+            except Exception:
+                single_path = None
+        if not single_path or not os.path.isfile(single_path):
+            return None
+        extracted_single: Dict[str, torch.Tensor] = {}
+        with safe_open(single_path, framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                if not (
+                    ".visual." in k
+                    or k.startswith("visual.")
+                    or ".vision_tower." in k
+                    or k.startswith("vision_tower.")
+                    or ".embed_vision." in k
+                    or k.startswith("embed_vision.")
+                ):
+                    continue
+                clean_k = k
+                if clean_k.startswith("model.embed_vision."):
+                    clean_k = clean_k[len("model.") :]
+                else:
+                    for prefix in ("model.visual.", "visual.", "model.vision_tower.", "vision_tower."):
+                        if clean_k.startswith(prefix):
+                            clean_k = clean_k[len(prefix) :]
+                            break
+                extracted_single[clean_k] = sf.get_tensor(k).to(dtype=dtype).contiguous()
+        if not extracted_single:
+            return None
+        try:
+            tmp_path = sidecar_path + ".tmp"
+            safetensors_save_file(extracted_single, tmp_path)
+            os.replace(tmp_path, sidecar_path)
+            mb = os.path.getsize(sidecar_path) / (1024.0 * 1024.0)
+            print(f"[VisionSidecar] Cached '{sidecar_path}' ({mb:.1f} MiB, {len(extracted_single)} tensors).", flush=True)
+        except Exception as exc:
+            print(f"[VisionSidecar] Warning: could not cache sidecar file (continuing in-memory): {exc}", flush=True)
+        return extracted_single
 
     shards, vis_map = _find_visual_shard_files(index_path)
     if not shards:
@@ -265,12 +318,15 @@ def _extract_or_load_vision_state_dict(
             for k, sh in vis_map.items():
                 if sh != shard_name:
                     continue
-                # Strip leading `model.visual.` / `visual.` so state_dict loads cleanly into `visual` submodule
+                # Strip leading `model.visual.` / `visual.` / `model.vision_tower.` while keeping `embed_vision.` prefix
                 clean_k = k
-                for prefix in ("model.visual.", "visual.", "model.vision_tower.", "vision_tower."):
-                    if clean_k.startswith(prefix):
-                        clean_k = clean_k[len(prefix) :]
-                        break
+                if clean_k.startswith("model.embed_vision."):
+                    clean_k = clean_k[len("model.") :]
+                else:
+                    for prefix in ("model.visual.", "visual.", "model.vision_tower.", "vision_tower."):
+                        if clean_k.startswith(prefix):
+                            clean_k = clean_k[len(prefix) :]
+                            break
                 extracted[clean_k] = sf.get_tensor(k).to(dtype=dtype).contiguous()
 
     if not extracted:
@@ -330,12 +386,66 @@ class _DirectQwenVLProcessor:
         return out
 
 
+class _DirectGemma4VLProcessor:
+    """Zero-dependency pure-PIL Gemma 4 processor (`Gemma4ImageProcessorPil` + `AutoTokenizer`, zero `torchvision`)."""
+
+    def __init__(self, image_processor: Any, tokenizer: Any, image_token_id: int) -> None:
+        self.image_processor = image_processor
+        self.tokenizer = tokenizer
+        self.image_token_id = int(image_token_id)
+        self.boi_token = getattr(tokenizer, "boi_token", None) or "<|image>"
+        self.eoi_token = getattr(tokenizer, "eoi_token", None) or "<image|>"
+        self.image_token = getattr(tokenizer, "image_token", None) or tokenizer.decode([self.image_token_id], skip_special_tokens=False) or "<|image|>"
+
+    def apply_chat_template(self, messages: Sequence[Dict[str, Any]], **kwargs: Any) -> str:
+        return self.tokenizer.apply_chat_template(messages, **kwargs)
+
+    def __call__(
+        self,
+        text: Sequence[str],
+        images: Sequence[Any],
+        return_tensors: str = "pt",
+        padding: bool = False,
+    ) -> Dict[str, Any]:
+        vis_out = self.image_processor(images=list(images), return_tensors=return_tensors)
+        soft_counts = vis_out["num_soft_tokens_per_image"]
+        prompt = text[0] if isinstance(text, (list, tuple)) else str(text)
+        placeholder = "<|tmmu_g4_img_slot|>"
+        for idx in range(len(images)):
+            n_tok = int(soft_counts[idx].item()) if hasattr(soft_counts[idx], "item") else int(soft_counts[idx])
+            rep = f"{self.boi_token}{placeholder * n_tok}{self.eoi_token}"
+            prompt = prompt.replace(self.image_token, rep, 1)
+        prompt = prompt.replace(placeholder, self.image_token)
+        tok_out = self.tokenizer(prompt, return_tensors=return_tensors, add_special_tokens=False)
+        input_ids = tok_out["input_ids"]
+        return {
+            "input_ids": input_ids,
+            "attention_mask": tok_out.get("attention_mask", torch.ones_like(input_ids)),
+            "pixel_values": vis_out["pixel_values"],
+            "image_position_ids": vis_out["image_position_ids"],
+            "num_soft_tokens_per_image": soft_counts,
+            "mm_token_type_ids": (input_ids == self.image_token_id).to(dtype=torch.int64),
+        }
+
+
 def _load_vision_processor(
     cartridge_dir: str,
     source_model: str,
     image_token_id: int,
+    is_gemma4: bool = False,
 ) -> Optional[Any]:
-    """Loads `AutoProcessor` or falls back to pure-PIL `_DirectQwenVLProcessor` (zero `xgrammar`/`torchvision` deps)."""
+    """Loads pure-PIL `_DirectGemma4VLProcessor` / `_DirectQwenVLProcessor` or `AutoProcessor` (zero `torchvision`)."""
+    if is_gemma4:
+        try:
+            from transformers import AutoTokenizer, Gemma4ImageProcessorPil
+
+            ip = Gemma4ImageProcessorPil.from_pretrained(cartridge_dir)
+            tok = AutoTokenizer.from_pretrained(cartridge_dir)
+            return _DirectGemma4VLProcessor(ip, tok, image_token_id=image_token_id)
+        except Exception as exc:
+            print(f"[VisionSidecar] Gemma4ImageProcessorPil load failed: {exc}", flush=True)
+            return None
+
     # 1. Pure-PIL `Qwen2VLImageProcessorPil` + `AutoTokenizer` (zero remote code, works without `torchvision`/`xgrammar`!)
     try:
         from transformers import AutoTokenizer, Qwen2VLImageProcessorPil
@@ -375,8 +485,14 @@ class VisionSidecar:
         image_token_id: int,
         vision_start_token_id: int,
         vision_end_token_id: int,
+        embed_vision: Optional[nn.Module] = None,
+        is_gemma4: bool = False,
+        pooling_kernel_size: int = 3,
     ) -> None:
         self.visual = visual
+        self.embed_vision = embed_vision
+        self.is_gemma4 = bool(is_gemma4)
+        self.pooling_kernel_size = int(pooling_kernel_size)
         self.processor = processor
         self._model_ref = model
         self.device = torch.device(device)
@@ -385,11 +501,16 @@ class VisionSidecar:
         self.image_token_id = int(image_token_id)
         self.vision_start_token_id = int(vision_start_token_id)
         self.vision_end_token_id = int(vision_end_token_id)
-        self.param_bytes: int = sum(p.numel() * p.element_size() for p in self.visual.parameters())
+        vis_b = sum(p.numel() * p.element_size() for p in self.visual.parameters())
+        emb_b = sum(p.numel() * p.element_size() for p in self.embed_vision.parameters()) if self.embed_vision is not None else 0
+        self.param_bytes: int = vis_b + emb_b
 
         target_dev = torch.device("cpu") if self.offload_to_cpu else self.device
         self.visual.to(device=target_dev, dtype=self.dtype)
         self.visual.eval()
+        if self.embed_vision is not None:
+            self.embed_vision.to(device=target_dev, dtype=self.dtype)
+            self.embed_vision.eval()
 
     @property
     def residency(self) -> str:
@@ -407,6 +528,8 @@ class VisionSidecar:
     def release(self) -> None:
         try:
             self.visual.to("cpu")
+            if self.embed_vision is not None:
+                self.embed_vision.to("cpu")
         except Exception:
             pass
         if hasattr(self._model_ref, "model") and hasattr(self._model_ref.model, "visual"):
@@ -454,25 +577,48 @@ class VisionSidecar:
             return None
 
         vision_cls = None
-        for cand_name in ("Qwen4MoeVisionModel", "Qwen3_5MoeVisionModel", "Qwen2_5_VisionTransformerPretrainedModel"):
+        for cand_name in (
+            "Qwen4MoeVisionModel",
+            "Qwen3_5MoeVisionModel",
+            "Qwen2_5_VisionTransformerPretrainedModel",
+            "Gemma4VisionModel",
+        ):
             if hasattr(modeling_mod, cand_name):
                 vision_cls = getattr(modeling_mod, cand_name)
                 break
         if vision_cls is None:
             return None
 
+        is_gemma4 = vision_cls.__name__ == "Gemma4VisionModel"
         source_model = str(manifest.get("source_model") or "")
         state = _extract_or_load_vision_state_dict(cartridge_dir, source_model, dtype=dtype)
         if not state:
             return None
 
         image_tok_id = int(getattr(cfg, "image_token_id", -1))
-        processor = _load_vision_processor(cartridge_dir, source_model, image_token_id=image_tok_id)
+        processor = _load_vision_processor(cartridge_dir, source_model, image_token_id=image_tok_id, is_gemma4=is_gemma4)
         if processor is None:
             return None
 
-        visual = vision_cls._from_config(v_cfg)
-        missing, unexpected = visual.load_state_dict(state, strict=False)
+        embed_vision_mod: Optional[nn.Module] = None
+        if is_gemma4:
+            tower_sd = {k: v for k, v in state.items() if not k.startswith("embed_vision.")}
+            embed_sd = {k[len("embed_vision.") :]: v for k, v in state.items() if k.startswith("embed_vision.")}
+            visual = vision_cls._from_config(v_cfg)
+            missing, unexpected = visual.load_state_dict(tower_sd, strict=False)
+            emb_cls = getattr(modeling_mod, "Gemma4MultimodalEmbedder", None)
+            if emb_cls is None or not embed_sd:
+                print("[VisionSidecar] Missing Gemma4MultimodalEmbedder or embed_vision weights.", flush=True)
+                return None
+            embed_vision_mod = emb_cls(v_cfg, cfg.text_config)
+            em_miss, em_unexp = embed_vision_mod.load_state_dict(embed_sd, strict=False)
+            if em_miss:
+                print(f"[VisionSidecar] Warning: {len(em_miss)} missing keys in embed_vision: {em_miss[:4]}", flush=True)
+            if em_unexp:
+                print(f"[VisionSidecar] Warning: {len(em_unexp)} unexpected keys in embed_vision: {em_unexp[:4]}", flush=True)
+        else:
+            visual = vision_cls._from_config(v_cfg)
+            missing, unexpected = visual.load_state_dict(state, strict=False)
         if missing:
             print(f"[VisionSidecar] Warning: {len(missing)} missing keys in visual tower: {missing[:4]}", flush=True)
         if unexpected:
@@ -484,7 +630,7 @@ class VisionSidecar:
         elif vis_dev_cfg == "cuda":
             offload_cpu = False
         else:
-            # Auto: keep resident on GPU if >= 2.5 GiB VRAM is free (e.g. RTX 4090 24 GB),
+            # Auto: keep resident on GPU if >= 2.5 GiB VRAM is free (e.g. RTX 4090 24 GB / E4B on 3060),
             # else keep in CPU RAM (`0 B` steady VRAM) and stage on demand (e.g. RTX 5060 Ti 16 GB)!
             free_b = torch.cuda.mem_get_info(device)[0] if (device.type == "cuda" and torch.cuda.is_available()) else 0
             offload_cpu = (device.type != "cuda") or (int(free_b) < int(2.5 * (1024 ** 3)))
@@ -497,11 +643,14 @@ class VisionSidecar:
             dtype=dtype,
             offload_to_cpu=offload_cpu,
             image_token_id=int(getattr(cfg, "image_token_id", -1)),
-            vision_start_token_id=int(getattr(cfg, "vision_start_token_id", -1)),
-            vision_end_token_id=int(getattr(cfg, "vision_end_token_id", -1)),
+            vision_start_token_id=int(getattr(cfg, "vision_start_token_id", getattr(cfg, "boi_token_id", -1))),
+            vision_end_token_id=int(getattr(cfg, "vision_end_token_id", getattr(cfg, "eoi_token_id", -1))),
+            embed_vision=embed_vision_mod,
+            is_gemma4=is_gemma4,
+            pooling_kernel_size=int(getattr(v_cfg, "pooling_kernel_size", 3) or 3),
         )
-        # Attach onto `model.model.visual` so native HF helpers (`get_placeholder_mask`, `compute_3d_position_ids`) work
-        if hasattr(model, "model"):
+        # Attach onto `model.model.visual` for Qwen VLMs so native HF helpers work
+        if not is_gemma4 and hasattr(model, "model"):
             model.model.visual = sidecar.visual
         print(
             f"[VisionSidecar] Ready: {vision_cls.__name__} ({sidecar.param_bytes / (1024.0 ** 2):.1f} MiB, "
@@ -544,7 +693,8 @@ class VisionSidecar:
         )
         input_ids_t: torch.Tensor = proc_out["input_ids"].to(device=self.device, dtype=torch.long)
         pixel_values: torch.Tensor = proc_out["pixel_values"]
-        image_grid_thw: torch.Tensor = proc_out["image_grid_thw"]
+        image_grid_thw: Optional[torch.Tensor] = proc_out.get("image_grid_thw")
+        image_position_ids: Optional[torch.Tensor] = proc_out.get("image_position_ids")
         mm_token_type_ids: Optional[torch.Tensor] = proc_out.get("mm_token_type_ids")
         if mm_token_type_ids is not None:
             mm_token_type_ids = mm_token_type_ids.to(device=self.device)
@@ -558,25 +708,49 @@ class VisionSidecar:
             need_b = int(self.param_bytes) + 384 * (1024 ** 2)
             if free_now_b >= need_b:
                 self.visual.to(device=self.device, dtype=self.dtype)
+                if self.embed_vision is not None:
+                    self.embed_vision.to(device=self.device, dtype=self.dtype)
                 staged_on_gpu = True
             else:
                 vis_run_dev = torch.device("cpu")
 
+        thw_gpu: Optional[torch.Tensor] = None
         try:
             pv_run = pixel_values.to(device=vis_run_dev, dtype=self.dtype, non_blocking=(vis_run_dev.type == "cuda"))
-            thw_run = image_grid_thw.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
-            vis_out = self.visual(pv_run, grid_thw=thw_run)
-            pooler_out = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
-            if isinstance(pooler_out, (list, tuple)):
-                image_embeds = torch.cat(list(pooler_out), dim=0)
+            if self.is_gemma4:
+                assert image_position_ids is not None and self.embed_vision is not None
+                pos_run = image_position_ids.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
+                vis_out = self.visual(pixel_values=pv_run, pixel_position_ids=pos_run)
+                pooler_out = self.embed_vision(inputs_embeds=vis_out.last_hidden_state)
+                output_length = int(pv_run.shape[-2]) // (self.pooling_kernel_size ** 2)
+                k_squared = int((int(pos_run.shape[1]) // max(1, output_length)) ** 0.5) ** 2
+                non_pad_mask = (pos_run != -1).all(dim=-1)
+                split_sizes = (non_pad_mask.sum(dim=-1) // max(1, k_squared)).tolist()
+                if pooler_out.ndim == 3:
+                    # `[B, max_out, D]` -> slice each batch item to its exact non-pad soft token count
+                    pieces = [pooler_out[bi, : int(sz), :] for bi, sz in enumerate(split_sizes)]
+                    image_embeds = torch.cat(pieces, dim=0)
+                else:
+                    image_embeds = pooler_out[: int(sum(split_sizes))]
+                image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
+                del pv_run, pos_run, vis_out, pooler_out
             else:
-                image_embeds = pooler_out
-            image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
-            thw_gpu = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
-            del pv_run, thw_run, vis_out, pooler_out
+                assert image_grid_thw is not None
+                thw_run = image_grid_thw.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
+                vis_out = self.visual(pv_run, grid_thw=thw_run)
+                pooler_out = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
+                if isinstance(pooler_out, (list, tuple)):
+                    image_embeds = torch.cat(list(pooler_out), dim=0)
+                else:
+                    image_embeds = pooler_out
+                image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
+                thw_gpu = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
+                del pv_run, thw_run, vis_out, pooler_out
         finally:
             if staged_on_gpu:
                 self.visual.to("cpu")
+                if self.embed_vision is not None:
+                    self.embed_vision.to("cpu")
                 torch.cuda.empty_cache()
 
         # Build text embeddings via `get_input_embeddings()` (works seamlessly with `CpuOffloadEmbedding`!)
@@ -601,7 +775,7 @@ class VisionSidecar:
         position_ids_3d: Optional[torch.Tensor] = None
         rope_delta = 0
 
-        if hasattr(m_inner, "get_rope_index"):
+        if not self.is_gemma4 and hasattr(m_inner, "get_rope_index"):
             pos_3d, deltas = m_inner.get_rope_index(
                 input_ids=input_ids_t,
                 image_grid_thw=thw_gpu,
@@ -610,7 +784,7 @@ class VisionSidecar:
             )
             position_ids_3d = pos_3d.to(device=self.device, dtype=torch.long)
             rope_delta = int(deltas.reshape(-1)[0].item()) if deltas is not None else 0
-        elif hasattr(m_inner, "compute_3d_position_ids"):
+        elif not self.is_gemma4 and hasattr(m_inner, "compute_3d_position_ids"):
             position_ids_3d = m_inner.compute_3d_position_ids(
                 input_ids=input_ids_t,
                 image_grid_thw=thw_gpu,
