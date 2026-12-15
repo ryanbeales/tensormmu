@@ -2813,26 +2813,57 @@ def load_nvm_cartridge(
                 use_phase_c_kernels=use_phase_c_kernels,
             )
             mlp_parent, mlp_attr = _get_parent_and_attr(layer_mod, l_info["mlp_rel_name"])
-            setattr(mlp_parent, mlp_attr, b_mlp)
-            phase_b_mlps[idx] = b_mlp
+            if (
+                mode == "all_resident"
+                and torch.cuda.is_available()
+                and dev.type == "cuda"
+                and dtype == torch.bfloat16
+                and os.environ.get("TMMU_RESIDENT_W4_FOLD", "1").strip() != "0"
+            ):
+                from runtime.gpu_page_tlb import ResidentW4MLP
+
+                r_mlp = ResidentW4MLP.from_bit_tiered(b_mlp, group_size=64)
+                del b_mlp
+                setattr(mlp_parent, mlp_attr, r_mlp)
+                phase_b_mlps[idx] = r_mlp
+            else:
+                setattr(mlp_parent, mlp_attr, b_mlp)
+                phase_b_mlps[idx] = b_mlp
             del layer_sd, mlp_core_sd
 
     _move_cpu_buffers_to_device(model, dev)
     if manifest.get("tie_word_embeddings", False):
         model.tie_weights()
 
+    if (
+        mode == "all_resident"
+        and torch.cuda.is_available()
+        and dev.type == "cuda"
+        and dtype == torch.bfloat16
+        and isinstance(getattr(model, "lm_head", None), nn.Linear)
+        and os.environ.get("TMMU_LM_HEAD_DTYPE", "auto").strip().lower() in ("int8", "auto", "")
+        and int(model.lm_head.weight.numel()) >= 64 * 1024 * 1024
+    ):
+        model.lm_head = PhaseCQuantLinear.from_linear_int8_chunked(
+            model.lm_head,
+            target_device=str(dev),
+            scale_dtype=dtype,
+            lut_pool=lut_pool,
+        )
+
     # Pre-size shared Phase C CUDA workspace once across all compiled layer widths
-    if use_phase_c_kernels and phase_b_mlps and torch.cuda.is_available() and dev.type == "cuda" and dtype == torch.bfloat16:
+    tiered_mlps = [m for m in phase_b_mlps.values() if isinstance(m, BitTieredTLBMLP)]
+    if use_phase_c_kernels and tiered_mlps and torch.cuda.is_available() and dev.type == "cuda" and dtype == torch.bfloat16:
         ws = get_shared_phase_c_workspace(dev)
         ws.ensure_capacity(
-            d_model=max(m.d_model for m in phase_b_mlps.values()),
-            n_hot=max(m.n_hot for m in phase_b_mlps.values()),
-            n_cold=max(m.n_cold for m in phase_b_mlps.values()),
-            c_act=max(m.tlb_cache.tlb_slots * m.page_size for m in phase_b_mlps.values()),
-            bridge_rank=max((int(m.U_bridge.shape[1]) if m.U_bridge.ndim == 2 else 0) for m in phase_b_mlps.values()),
-            num_pages=max(m.num_pages for m in phase_b_mlps.values()),
+            d_model=max(m.d_model for m in tiered_mlps),
+            n_hot=max(m.n_hot for m in tiered_mlps),
+            n_cold=max(m.n_cold for m in tiered_mlps),
+            c_act=max(m.tlb_cache.tlb_slots * m.page_size for m in tiered_mlps),
+            bridge_rank=max((int(m.U_bridge.shape[1]) if m.U_bridge.ndim == 2 else 0) for m in tiered_mlps),
+            num_pages=max(m.num_pages for m in tiered_mlps),
         )
-        for m in phase_b_mlps.values():
+        for m in tiered_mlps:
             m.set_phase_c_enabled(True)
 
     if (
