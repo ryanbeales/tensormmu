@@ -2897,7 +2897,7 @@ def load_nvm_cartridge(
             del layer_sd, mlp_core_sd
 
     _move_cpu_buffers_to_device(model, dev)
-    if manifest.get("tie_word_embeddings", False):
+    if manifest.get("tie_word_embeddings", False) and not isinstance(getattr(model, "lm_head", None), PhaseCQuantLinear):
         model.tie_weights()
 
     if (
