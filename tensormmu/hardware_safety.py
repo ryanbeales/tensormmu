@@ -305,6 +305,19 @@ def _assess_manifest_fit(
     tie_emb = bool(manifest.get("tie_word_embeddings", False))
     if should_offload_embed_to_cpu(embed_bytes, vm_mode=requested_vm_mode, tie_word_embeddings=tie_emb):
         core_disk_gb = max(0.0, core_disk_gb - (embed_bytes / float(1024 ** 3)))
+    elif tie_emb and os.environ.get("TMMU_CPU_EMBED", "").strip() == "1":
+        # Tied `embed_tokens` offloaded to CPU RAM + `lm_head` quantized to FP8/INT8 (50% of BF16 VRAM)
+        core_disk_gb = max(0.0, core_disk_gb - (0.5 * embed_bytes / float(1024 ** 3)))
+    if os.environ.get("TMMU_SHARED_MLP_DTYPE", "").strip().lower() == "int4":
+        # Shared MLP (`mlp.gate/up/down`) re-packed from INT8 -> UINT4 (g=64) saves ~45% of shared MLP VRAM
+        layers_meta_sm = manifest.get("layers", {})
+        sm_i8_bytes = 0
+        for lm in layers_meta_sm.values():
+            for q_rel, q_sp in (lm.get("quant_linears") or {}).items():
+                if q_rel.startswith("mlp.") and q_sp.get("quant_mode") == "int8":
+                    sm_i8_bytes += int(q_sp.get("in_features", 0)) * int(q_sp.get("out_features", 0))
+        if sm_i8_bytes > 0:
+            core_disk_gb = max(0.0, core_disk_gb - (0.45 * sm_i8_bytes / float(1024 ** 3)))
 
     # Account for opt-in runtime `INT8`/`INT4` GatedDeltaNet `in_proj` compression (`TMMU_GDN_IN_PROJ_DTYPE`)
     from runtime.qwen3_next_kernels import get_gdn_in_proj_dtype

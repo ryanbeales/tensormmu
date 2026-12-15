@@ -261,6 +261,7 @@ class CpuOffloadEmbedding(nn.Module):
         weight_cpu: torch.Tensor,
         output_device: torch.device,
         padding_idx: Optional[int] = None,
+        embed_scale: float = 1.0,
     ) -> None:
         super().__init__()
         w_cpu = weight_cpu.detach().to(device="cpu").contiguous()
@@ -268,6 +269,7 @@ class CpuOffloadEmbedding(nn.Module):
         self.num_embeddings = int(w_cpu.shape[0])
         self.embedding_dim = int(w_cpu.shape[1])
         self.padding_idx = padding_idx
+        self.embed_scale = float(embed_scale)
         self._zc_buf: Any = None
         self._zc_dev_ptr: int = 0
 
@@ -309,6 +311,8 @@ class CpuOffloadEmbedding(nn.Module):
         idx_cpu = torch.tensor([tok_ids], dtype=torch.long, device="cpu")
         rows = torch.nn.functional.embedding(idx_cpu, self._cpu_weight, padding_idx=self.padding_idx)
         dst_gpu.copy_(rows.to(device=dst_gpu.device, dtype=dst_gpu.dtype, non_blocking=True))
+        if self.embed_scale != 1.0:
+            dst_gpu.mul_(self.embed_scale)
 
     def lookup_gpu_chained(self, tok_ids_gpu: torch.Tensor, dst_gpu: torch.Tensor) -> None:
         """CUDA-Graph-safe direct GPU Zero-Copy row lookup (`~1.5 us` for 4 KB row, zero CPU sync!)."""
@@ -345,6 +349,8 @@ class CpuOffloadEmbedding(nn.Module):
         )
         if res != 0:
             raise RuntimeError(f"zc_embed_lookup_bf16_kernel failed with CUDA error {res}")
+        if self.embed_scale != 1.0:
+            dst_gpu.mul_(self.embed_scale)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         if (
@@ -363,7 +369,10 @@ class CpuOffloadEmbedding(nn.Module):
         target_dev = input_ids.device if input_ids.device.type == "cuda" else self._output_device
         ids_cpu = input_ids.to(device="cpu", dtype=torch.long) if input_ids.device.type != "cpu" or input_ids.dtype != torch.long else input_ids
         out = torch.nn.functional.embedding(ids_cpu, self._cpu_weight, padding_idx=self.padding_idx)
-        return out.to(device=target_dev, non_blocking=True)
+        out_dev = out.to(device=target_dev, non_blocking=True)
+        if self.embed_scale != 1.0:
+            out_dev = out_dev * self.embed_scale
+        return out_dev
 
 
 def install_qwen4_exp_patches(model: nn.Module) -> int:

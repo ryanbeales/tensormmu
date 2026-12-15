@@ -1430,6 +1430,78 @@ class PhaseCQuantLinear(nn.Module):
             lut_pool=lut_pool,
         )
 
+    @classmethod
+    @torch.no_grad()
+    def from_weight_fp8_chunked(
+        cls,
+        w_src: torch.Tensor,
+        target_device: str = "cuda:0",
+        scale_dtype: torch.dtype = torch.bfloat16,
+        bias: Optional[torch.Tensor] = None,
+        chunk_rows: int = 16384,
+        lut_pool: Optional[SharedQuantLUTPool] = None,
+    ) -> "PhaseCQuantLinear":
+        """Low-VRAM chunked row-wise `FP8` (`e4m3fn`) quantization for huge vocab projections (`lm_head`)."""
+        dev = torch.device(target_device)
+        out_f, in_f = int(w_src.shape[0]), int(w_src.shape[1])
+        q_u8 = torch.empty((out_f, in_f), dtype=torch.uint8, device=dev)
+        sc_bf = torch.empty((out_f, 1), dtype=scale_dtype, device=dev)
+        for r0 in range(0, out_f, chunk_rows):
+            r1 = min(out_f, r0 + chunk_rows)
+            w_blk = w_src[r0:r1].to(device=dev, dtype=torch.float32)
+            amax = w_blk.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+            sc_blk = (amax * (1.0 / 448.0)).to(dtype=scale_dtype)
+            q_blk = (w_blk / sc_blk.float().clamp(min=1e-12)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+            q_u8[r0:r1].copy_(q_blk)
+            sc_bf[r0:r1].copy_(sc_blk)
+            del w_blk, amax, sc_blk, q_blk
+        bias_bf = bias.detach().to(device=dev, dtype=scale_dtype).contiguous() if bias is not None else None
+        return cls(
+            in_features=in_f,
+            out_features=out_f,
+            quant_mode="fp8",
+            q_weight=q_u8,
+            scale=sc_bf,
+            wmin=None,
+            bias=bias_bf,
+            group_size=64,
+            lut_pool=lut_pool,
+        )
+
+    @classmethod
+    @torch.no_grad()
+    def from_int8_to_int4(
+        cls,
+        q_weight_i8: torch.Tensor,
+        scale: torch.Tensor,
+        in_features: int,
+        out_features: int,
+        bias: Optional[torch.Tensor] = None,
+        group_size: int = 64,
+        target_device: str = "cuda:0",
+        scale_dtype: torch.dtype = torch.bfloat16,
+        lut_pool: Optional[SharedQuantLUTPool] = None,
+    ) -> "PhaseCQuantLinear":
+        """Re-quantizes a stored `INT8` `PhaseCQuantLinear` weight to `UINT4 (g=64)` (`uint4_vec16`) at load time."""
+        dev = torch.device(target_device)
+        w_fp32 = q_weight_i8.to(device=dev, dtype=torch.float32) * scale.to(device=dev, dtype=torch.float32)
+        p_u8, mn_bf, sc_bf, _ = quantize_and_pack_uint4_group(
+            w_fp32, s_in=None, group_size=group_size, target_device=target_device, scale_dtype=scale_dtype
+        )
+        del w_fp32
+        bias_bf = bias.detach().to(device=dev, dtype=scale_dtype).contiguous() if bias is not None else None
+        return cls(
+            in_features=int(in_features),
+            out_features=int(out_features),
+            quant_mode="int4",
+            q_weight=p_u8,
+            scale=sc_bf,
+            wmin=mn_bf,
+            bias=bias_bf,
+            group_size=group_size,
+            lut_pool=lut_pool,
+        )
+
     def vram_bytes(self) -> int:
         total = int(self.q_weight.numel() * self.q_weight.element_size() + self.scale.numel() * self.scale.element_size())
         if self.wmin is not None:

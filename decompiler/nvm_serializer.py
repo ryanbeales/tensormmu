@@ -2354,6 +2354,51 @@ def load_nvm_cartridge(
             if (
                 key.endswith(".embed_tokens.weight")
                 and dev.type == "cuda"
+                and tie_word_embeddings
+                and os.environ.get("TMMU_CPU_EMBED", "").strip() == "1"
+                and lm_head_dt_raw in ("fp8", "e4m3", "float8", "int8", "auto", "")
+            ):
+                emb_qual = key[: -len(".weight")]
+                emb_parent, emb_attr = _get_parent_and_attr(model, emb_qual)
+                orig_emb = getattr(emb_parent, emb_attr, None)
+                pad_idx = getattr(orig_emb, "padding_idx", None)
+                raw_es = getattr(orig_emb, "embed_scale", 1.0)
+                emb_scale = float(raw_es.item()) if isinstance(raw_es, torch.Tensor) else float(raw_es)
+                t_cpu = t.to(device="cpu", dtype=dtype).contiguous() if t.is_floating_point() else t.to(device="cpu").contiguous()
+                cpu_emb = CpuOffloadEmbedding(t_cpu, output_device=dev, padding_idx=pad_idx, embed_scale=emb_scale)
+                setattr(emb_parent, emb_attr, cpu_emb)
+                want_fp8 = False
+                if hasattr(torch, "float8_e4m3fn"):
+                    if lm_head_dt_raw in ("fp8", "e4m3", "float8"):
+                        want_fp8 = True
+                    elif lm_head_dt_raw in ("auto", ""):
+                        try:
+                            c_maj, c_min = torch.cuda.get_device_capability(dev)
+                            want_fp8 = bool(c_maj > 8 or (c_maj == 8 and c_min >= 9))
+                        except Exception:
+                            want_fp8 = False
+                if want_fp8:
+                    model.lm_head = PhaseCQuantLinear.from_weight_fp8_chunked(
+                        t_cpu, target_device=str(dev), scale_dtype=dtype, lut_pool=lut_pool
+                    )
+                    lm_tag = "FP8"
+                else:
+                    tmp_lm = nn.Linear(int(t_cpu.shape[1]), int(t_cpu.shape[0]), bias=False)
+                    tmp_lm.weight = nn.Parameter(t_cpu, requires_grad=False)
+                    model.lm_head = PhaseCQuantLinear.from_linear_int8_chunked(
+                        tmp_lm, target_device=str(dev), scale_dtype=dtype, lut_pool=lut_pool
+                    )
+                    del tmp_lm
+                    lm_tag = "INT8"
+                print(
+                    f"[TensorMMU] Offloaded tied `{emb_qual}` ({cpu_emb.offloaded_gb:.2f} GiB, scale={emb_scale:.3f}) "
+                    f"to CPU RAM and quantized `lm_head` to {lm_tag} ({model.lm_head.vram_bytes() / (1024 ** 2):.1f} MiB VRAM).",
+                    flush=True,
+                )
+                continue
+            if (
+                key.endswith(".embed_tokens.weight")
+                and dev.type == "cuda"
                 and should_offload_embed_to_cpu(
                     int(t.numel() * dtype.itemsize),
                     vm_mode=mode,
@@ -2497,18 +2542,38 @@ def load_nvm_cartridge(
                             moe_core_sd[k[4:]] = sf.get_tensor(k)
 
                 consumed = set()
+                shared_mlp_dt = os.environ.get("TMMU_SHARED_MLP_DTYPE", "").strip().lower()
                 for q_rel, q_spec in quant_linears_meta.items():
-                    qlin = PhaseCQuantLinear(
-                        in_features=int(q_spec["in_features"]),
-                        out_features=int(q_spec["out_features"]),
-                        quant_mode=q_spec["quant_mode"],
-                        q_weight=layer_sd[f"{q_rel}.q_weight"].to(device=dev, non_blocking=True),
-                        scale=layer_sd[f"{q_rel}.scale"].to(device=dev, non_blocking=True),
-                        wmin=layer_sd[f"{q_rel}.wmin"].to(device=dev, non_blocking=True) if q_spec["has_wmin"] else None,
-                        bias=layer_sd[f"{q_rel}.bias"].to(device=dev, non_blocking=True) if q_spec["has_bias"] else None,
-                        group_size=int(q_spec["group_size"]),
-                        lut_pool=lut_pool,
-                    )
+                    if (
+                        shared_mlp_dt == "int4"
+                        and dev.type == "cuda"
+                        and q_spec["quant_mode"] == "int8"
+                        and q_rel.startswith("mlp.")
+                        and (int(q_spec["in_features"]) & 63) == 0
+                    ):
+                        qlin = PhaseCQuantLinear.from_int8_to_int4(
+                            q_weight_i8=layer_sd[f"{q_rel}.q_weight"],
+                            scale=layer_sd[f"{q_rel}.scale"],
+                            in_features=int(q_spec["in_features"]),
+                            out_features=int(q_spec["out_features"]),
+                            bias=layer_sd[f"{q_rel}.bias"] if q_spec["has_bias"] else None,
+                            group_size=64,
+                            target_device=str(dev),
+                            scale_dtype=dtype,
+                            lut_pool=lut_pool,
+                        )
+                    else:
+                        qlin = PhaseCQuantLinear(
+                            in_features=int(q_spec["in_features"]),
+                            out_features=int(q_spec["out_features"]),
+                            quant_mode=q_spec["quant_mode"],
+                            q_weight=layer_sd[f"{q_rel}.q_weight"].to(device=dev, non_blocking=True),
+                            scale=layer_sd[f"{q_rel}.scale"].to(device=dev, non_blocking=True),
+                            wmin=layer_sd[f"{q_rel}.wmin"].to(device=dev, non_blocking=True) if q_spec["has_wmin"] else None,
+                            bias=layer_sd[f"{q_rel}.bias"].to(device=dev, non_blocking=True) if q_spec["has_bias"] else None,
+                            group_size=int(q_spec["group_size"]),
+                            lut_pool=lut_pool,
+                        )
                     q_parent, q_attr = _get_parent_and_attr(layer_mod, q_rel)
                     setattr(q_parent, q_attr, qlin)
                     for suf in ("q_weight", "scale", "wmin", "bias"):
@@ -2612,7 +2677,7 @@ def load_nvm_cartridge(
                 del layer_sd, moe_core_sd
 
         _move_cpu_buffers_to_device(model, dev)
-        if manifest.get("tie_word_embeddings", False):
+        if manifest.get("tie_word_embeddings", False) and not isinstance(getattr(model, "lm_head", None), PhaseCQuantLinear):
             model.tie_weights()
 
         # Re-attach any NVMe-mmap sharded N-gram PLE tables (`~1 ms`, `0 B` VRAM, `~0 B` RSS!)
