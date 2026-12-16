@@ -1103,10 +1103,30 @@ class VisionSidecar:
                     aud_run_dev = torch.device("cpu")
 
         def _run_vision_forward(run_dev: torch.device) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-            pv_run = pixel_values.to(device=run_dev, dtype=self.dtype, non_blocking=(run_dev.type == "cuda"))
+            is_cuda_run = run_dev.type == "cuda"
             if self.is_gemma4:
                 assert image_position_ids is not None and self.embed_vision is not None
-                pos_run = image_position_ids.to(device=run_dev, dtype=torch.long, non_blocking=(run_dev.type == "cuda"))
+                n_imgs = int(pixel_values.shape[0])
+                # Micro-batch 1 image at a time on GPU so multi-image prompts (e.g. Frigate / agent screenshots)
+                # cut peak activation VRAM by N_images x without altering outputs (no cross-image attention).
+                if is_cuda_run and n_imgs > 1:
+                    pieces: List[torch.Tensor] = []
+                    for bi in range(n_imgs):
+                        pv_i = pixel_values[bi : bi + 1].to(device=run_dev, dtype=self.dtype, non_blocking=True)
+                        pos_i = image_position_ids[bi : bi + 1].to(device=run_dev, dtype=torch.long, non_blocking=True)
+                        vis_out_i = self.visual(pixel_values=pv_i, pixel_position_ids=pos_i)
+                        pooler_i = self.embed_vision(inputs_embeds=vis_out_i.last_hidden_state)
+                        out_len_i = int(pv_i.shape[-2]) // (self.pooling_kernel_size ** 2)
+                        k_sq_i = int((int(pos_i.shape[1]) // max(1, out_len_i)) ** 0.5) ** 2
+                        non_pad_i = (pos_i != -1).all(dim=-1)
+                        sz_i = int((non_pad_i.sum(dim=-1) // max(1, k_sq_i))[0].item())
+                        piece_i = pooler_i[0, :sz_i, :] if pooler_i.ndim == 3 else pooler_i[:sz_i]
+                        pieces.append(piece_i.to(device=self.device, dtype=self.dtype).contiguous())
+                        del pv_i, pos_i, vis_out_i, pooler_i, piece_i
+                    return torch.cat(pieces, dim=0).contiguous(), None
+
+                pv_run = pixel_values.to(device=run_dev, dtype=self.dtype, non_blocking=is_cuda_run)
+                pos_run = image_position_ids.to(device=run_dev, dtype=torch.long, non_blocking=is_cuda_run)
                 vis_out = self.visual(pixel_values=pv_run, pixel_position_ids=pos_run)
                 pooler_out = self.embed_vision(inputs_embeds=vis_out.last_hidden_state)
                 output_length = int(pv_run.shape[-2]) // (self.pooling_kernel_size ** 2)
@@ -1121,8 +1141,28 @@ class VisionSidecar:
                 img_emb = img_emb.to(device=self.device, dtype=self.dtype).contiguous()
                 del pv_run, pos_run, vis_out, pooler_out
                 return img_emb, None
+
             assert image_grid_thw is not None
-            thw_run = image_grid_thw.to(device=run_dev, dtype=torch.long, non_blocking=(run_dev.type == "cuda"))
+            n_qwen_imgs = int(image_grid_thw.shape[0])
+            if is_cuda_run and n_qwen_imgs > 1 and image_grid_thw.ndim == 2 and int(image_grid_thw.shape[1]) == 3:
+                q_pieces: List[torch.Tensor] = []
+                patch_off = 0
+                for bi in range(n_qwen_imgs):
+                    thw_i = image_grid_thw[bi : bi + 1]
+                    n_p = int(thw_i[0, 0].item()) * int(thw_i[0, 1].item()) * int(thw_i[0, 2].item())
+                    pv_i = pixel_values[patch_off : patch_off + n_p].to(device=run_dev, dtype=self.dtype, non_blocking=True)
+                    patch_off += n_p
+                    thw_run_i = thw_i.to(device=run_dev, dtype=torch.long, non_blocking=True)
+                    vis_out_i = self.visual(pv_i, grid_thw=thw_run_i)
+                    pooler_i = vis_out_i.pooler_output if hasattr(vis_out_i, "pooler_output") else vis_out_i
+                    emb_i = torch.cat(list(pooler_i), dim=0) if isinstance(pooler_i, (list, tuple)) else pooler_i
+                    q_pieces.append(emb_i.to(device=self.device, dtype=self.dtype).contiguous())
+                    del pv_i, thw_run_i, vis_out_i, pooler_i, emb_i
+                thw_out = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
+                return torch.cat(q_pieces, dim=0).contiguous(), thw_out
+
+            pv_run = pixel_values.to(device=run_dev, dtype=self.dtype, non_blocking=is_cuda_run)
+            thw_run = image_grid_thw.to(device=run_dev, dtype=torch.long, non_blocking=is_cuda_run)
             vis_out = self.visual(pv_run, grid_thw=thw_run)
             pooler_out = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
             if isinstance(pooler_out, (list, tuple)):
