@@ -45,17 +45,107 @@ class MultimodalPrefillBundle:
     num_images: int
     num_image_tokens: int
     per_layer_inputs: Optional[torch.Tensor] = None  # [1, L, num_layers, ple_dim] for Gemma-4 E4B/E2B
+    num_audios: int = 0
+    num_audio_tokens: int = 0
 
 
 def messages_have_images(messages: Sequence[Dict[str, Any]]) -> bool:
-    """Fast O(N) check for OpenAI `image_url` or Anthropic `image` content blocks."""
+    """Fast O(N) check for OpenAI/Anthropic image or audio multimodal content blocks."""
     for msg in messages:
         content = msg.get("content")
         if isinstance(content, list):
             for part in content:
-                if isinstance(part, dict) and part.get("type") in ("image_url", "image", "input_image"):
+                if isinstance(part, dict) and part.get("type") in (
+                    "image_url",
+                    "image",
+                    "input_image",
+                    "input_audio",
+                    "audio_url",
+                    "audio",
+                ):
                     return True
     return False
+
+
+def _decode_wav_bytes_to_16k_mono(raw_bytes: bytes, fmt: str = "wav", target_sr: int = 16000) -> Any:
+    """Pure-stdlib `wave` + NumPy decoder converting WAV/PCM16 bytes to 16 kHz mono `float32` waveform."""
+    import wave
+    import numpy as np
+
+    fmt_l = (fmt or "wav").strip().lower()
+    if fmt_l in ("pcm", "pcm16", "raw"):
+        arr = np.frombuffer(raw_bytes, dtype="<i2").astype(np.float32) / 32768.0
+        return arr
+
+    try:
+        with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+            n_ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+    except wave.Error as exc:
+        raise ValueError(f"Unsupported or invalid audio container (format='{fmt_l}'; send WAV or PCM16): {exc}") from exc
+
+    if sw == 1:
+        arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sw == 2:
+        arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    elif sw == 4:
+        arr = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sw} bytes")
+
+    if n_ch > 1:
+        arr = arr.reshape(-1, n_ch).mean(axis=1)
+    if sr != target_sr and len(arr) > 1:
+        new_len = max(1, int(round(len(arr) * float(target_sr) / float(sr))))
+        x_old = np.linspace(0.0, 1.0, len(arr), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
+        arr = np.interp(x_new, x_old, arr).astype(np.float32)
+    return arr.astype(np.float32)
+
+
+def _decode_audio_part(part: Dict[str, Any], target_sr: int = 16000) -> Tuple[Any, str]:
+    """Decodes an OpenAI `input_audio` or `audio_url` block into `(np.ndarray float32 16kHz mono, sha256_hex16)`."""
+    ptype = part.get("type")
+    raw_bytes: Optional[bytes] = None
+    fmt = "wav"
+
+    if ptype == "input_audio":
+        a_obj = part.get("input_audio") or {}
+        if not isinstance(a_obj, dict) or not a_obj.get("data"):
+            raise ValueError("`input_audio` block missing `data`.")
+        fmt = str(a_obj.get("format") or "wav")
+        raw_bytes = base64.b64decode(str(a_obj["data"]))
+    elif ptype in ("audio_url", "audio"):
+        a_obj = part.get("audio_url") or part.get("audio")
+        url = a_obj.get("url", "") if isinstance(a_obj, dict) else str(a_obj or part.get("url") or "")
+        url = url.strip()
+        if url.startswith("data:"):
+            comma = url.find(",")
+            if comma < 0:
+                raise ValueError("Malformed data URI in `audio_url`.")
+            raw_bytes = base64.b64decode(url[comma + 1 :])
+        elif url.startswith(("http://", "https://")):
+            req = urllib.request.Request(url, headers={"User-Agent": "TensorMMU/0.6"})
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                raw_bytes = resp.read(MAX_IMAGE_DOWNLOAD_BYTES + 1)
+        elif os.path.isfile(url):
+            with open(url, "rb") as f:
+                raw_bytes = f.read(MAX_IMAGE_DOWNLOAD_BYTES + 1)
+        elif isinstance(part.get("data"), str):
+            raw_bytes = base64.b64decode(part["data"])
+            fmt = str(part.get("format") or "wav")
+        else:
+            raise ValueError(f"Unsupported `audio` block format: {url[:48]}")
+    else:
+        raise ValueError(f"Unsupported audio block type: {ptype}")
+
+    if not raw_bytes:
+        raise ValueError("Decoded audio payload is empty.")
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    wav = _decode_wav_bytes_to_16k_mono(raw_bytes, fmt=fmt, target_sr=target_sr)
+    return wav, digest
 
 
 def _decode_image_part(part: Dict[str, Any]) -> Tuple[Any, str]:
@@ -117,13 +207,15 @@ def _decode_image_part(part: Dict[str, Any]) -> Tuple[Any, str]:
     return img, digest
 
 
-def extract_multimodal_messages(
+def extract_multimodal_media(
     messages: Sequence[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Any], List[str]]:
-    """Normalizes OpenAI/Anthropic multimodal messages into `(hf_chat_messages, pil_images, sha256_hashes)`."""
+) -> Tuple[List[Dict[str, Any]], List[Any], List[str], List[Any], List[str]]:
+    """Normalizes OpenAI/Anthropic multimodal messages into `(hf_chat_messages, pil_images, img_hashes, audio_waves, audio_hashes)`."""
     norm_msgs: List[Dict[str, Any]] = []
     pil_images: List[Any] = []
     img_hashes: List[str] = []
+    audio_waves: List[Any] = []
+    audio_hashes: List[str] = []
 
     for msg in messages:
         role = str(msg.get("role", "user"))
@@ -141,10 +233,23 @@ def extract_multimodal_messages(
                     pil_images.append(img)
                     img_hashes.append(digest)
                     new_parts.append({"type": "image"})
+                elif ptype in ("input_audio", "audio_url", "audio"):
+                    wav, digest = _decode_audio_part(part)
+                    audio_waves.append(wav)
+                    audio_hashes.append(digest)
+                    new_parts.append({"type": "audio"})
             norm_msgs.append({"role": role, "content": new_parts})
         else:
             norm_msgs.append({"role": role, "content": str(content or "")})
 
+    return norm_msgs, pil_images, img_hashes, audio_waves, audio_hashes
+
+
+def extract_multimodal_messages(
+    messages: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Any], List[str]]:
+    """Backwards-compatible image-only wrapper around `extract_multimodal_media`."""
+    norm_msgs, pil_images, img_hashes, _, _ = extract_multimodal_media(messages)
     return norm_msgs, pil_images, img_hashes
 
 
@@ -346,6 +451,104 @@ def _extract_or_load_vision_state_dict(
     return extracted
 
 
+def _extract_or_load_audio_state_dict(
+    cartridge_dir: str,
+    source_model: str,
+    dtype: torch.dtype,
+) -> Optional[Dict[str, torch.Tensor]]:
+    """Loads `<cartridge_dir>/audio.safetensors` or extracts `audio_tower.*` + `embed_audio.*` once from HF shards."""
+    sidecar_path = os.path.join(cartridge_dir, "audio.safetensors")
+    if os.path.isfile(sidecar_path):
+        state: Dict[str, torch.Tensor] = {}
+        with safe_open(sidecar_path, framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                state[k] = sf.get_tensor(k).to(dtype=dtype)
+        return state
+
+    repo_id = _resolve_hf_repo_id(source_model)
+    index_path = os.path.join(cartridge_dir, "model.safetensors.index.json")
+    if not os.path.isfile(index_path) and (source_model or repo_id):
+        try:
+            from huggingface_hub import hf_hub_download
+
+            if source_model and os.path.isdir(source_model):
+                cand = os.path.join(source_model, "model.safetensors.index.json")
+                if os.path.isfile(cand):
+                    index_path = cand
+            elif repo_id:
+                index_path = hf_hub_download(repo_id=repo_id, filename="model.safetensors.index.json")
+        except Exception:
+            index_path = ""
+
+    def _clean_audio_key(k: str) -> str:
+        if k.startswith("model.embed_audio."):
+            return k[len("model.") :]
+        for prefix in ("model.audio_tower.", "audio_tower."):
+            if k.startswith(prefix):
+                return k[len(prefix) :]
+        return k
+
+    extracted: Dict[str, torch.Tensor] = {}
+    if os.path.isfile(index_path):
+        with open(index_path, "r", encoding="utf-8") as f:
+            weight_map = json.load(f).get("weight_map") or {}
+        aud_map = {
+            k: str(sh)
+            for k, sh in weight_map.items()
+            if ".audio_tower." in k or k.startswith("audio_tower.") or ".embed_audio." in k or k.startswith("embed_audio.")
+        }
+        for shard_name in sorted(set(aud_map.values())):
+            shard_path: Optional[str] = None
+            if source_model and os.path.isdir(source_model):
+                cand = os.path.join(source_model, shard_name)
+                if os.path.isfile(cand):
+                    shard_path = cand
+            if shard_path is None and repo_id:
+                try:
+                    from huggingface_hub import hf_hub_download
+
+                    shard_path = hf_hub_download(repo_id=repo_id, filename=shard_name)
+                except Exception:
+                    return None
+            if not shard_path or not os.path.isfile(shard_path):
+                return None
+            with safe_open(shard_path, framework="pt", device="cpu") as sf:
+                for k, sh in aud_map.items():
+                    if sh == shard_name:
+                        extracted[_clean_audio_key(k)] = sf.get_tensor(k).to(dtype=dtype).contiguous()
+    else:
+        single_path: Optional[str] = None
+        if source_model and os.path.isdir(source_model):
+            cand = os.path.join(source_model, "model.safetensors")
+            if os.path.isfile(cand):
+                single_path = cand
+        if single_path is None and repo_id:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                single_path = hf_hub_download(repo_id=repo_id, filename="model.safetensors")
+            except Exception:
+                single_path = None
+        if not single_path or not os.path.isfile(single_path):
+            return None
+        with safe_open(single_path, framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                if ".audio_tower." in k or k.startswith("audio_tower.") or ".embed_audio." in k or k.startswith("embed_audio."):
+                    extracted[_clean_audio_key(k)] = sf.get_tensor(k).to(dtype=dtype).contiguous()
+
+    if not extracted:
+        return None
+    try:
+        tmp_path = sidecar_path + ".tmp"
+        safetensors_save_file(extracted, tmp_path)
+        os.replace(tmp_path, sidecar_path)
+        mb = os.path.getsize(sidecar_path) / (1024.0 * 1024.0)
+        print(f"[AudioSidecar] Cached '{sidecar_path}' ({mb:.1f} MiB, {len(extracted)} tensors).", flush=True)
+    except Exception as exc:
+        print(f"[AudioSidecar] Warning: could not cache sidecar file (continuing in-memory): {exc}", flush=True)
+    return extracted
+
+
 class _DirectQwenVLProcessor:
     """Zero-dependency pure-PIL processor (`Qwen2VLImageProcessorPil` + `AutoTokenizer`) without `xgrammar`/`torchvision`."""
 
@@ -388,15 +591,27 @@ class _DirectQwenVLProcessor:
 
 
 class _DirectGemma4VLProcessor:
-    """Zero-dependency pure-PIL Gemma 4 processor (`Gemma4ImageProcessorPil` + `AutoTokenizer`, zero `torchvision`)."""
+    """Zero-dependency pure-PIL/NumPy Gemma 4 processor (images + audio, zero `torchvision`/`torchaudio`)."""
 
-    def __init__(self, image_processor: Any, tokenizer: Any, image_token_id: int) -> None:
+    def __init__(
+        self,
+        image_processor: Any,
+        tokenizer: Any,
+        image_token_id: int,
+        audio_feature_extractor: Optional[Any] = None,
+        audio_token_id: int = -1,
+    ) -> None:
         self.image_processor = image_processor
+        self.audio_feature_extractor = audio_feature_extractor
         self.tokenizer = tokenizer
         self.image_token_id = int(image_token_id)
+        self.audio_token_id = int(audio_token_id)
         self.boi_token = getattr(tokenizer, "boi_token", None) or "<|image>"
         self.eoi_token = getattr(tokenizer, "eoi_token", None) or "<image|>"
         self.image_token = getattr(tokenizer, "image_token", None) or tokenizer.decode([self.image_token_id], skip_special_tokens=False) or "<|image|>"
+        self.boa_token = getattr(tokenizer, "boa_token", None) or "<|audio>"
+        self.eoa_token = getattr(tokenizer, "eoa_token", None) or "<audio|>"
+        self.audio_token = getattr(tokenizer, "audio_token", None) or "<|audio|>"
 
     def apply_chat_template(self, messages: Sequence[Dict[str, Any]], **kwargs: Any) -> str:
         return self.tokenizer.apply_chat_template(messages, **kwargs)
@@ -404,29 +619,54 @@ class _DirectGemma4VLProcessor:
     def __call__(
         self,
         text: Sequence[str],
-        images: Sequence[Any],
+        images: Optional[Sequence[Any]] = None,
+        audio: Optional[Sequence[Any]] = None,
         return_tensors: str = "pt",
         padding: bool = False,
     ) -> Dict[str, Any]:
-        vis_out = self.image_processor(images=list(images), return_tensors=return_tensors)
-        soft_counts = vis_out["num_soft_tokens_per_image"]
         prompt = text[0] if isinstance(text, (list, tuple)) else str(text)
-        placeholder = "<|tmmu_g4_img_slot|>"
-        for idx in range(len(images)):
-            n_tok = int(soft_counts[idx].item()) if hasattr(soft_counts[idx], "item") else int(soft_counts[idx])
-            rep = f"{self.boi_token}{placeholder * n_tok}{self.eoi_token}"
-            prompt = prompt.replace(self.image_token, rep, 1)
-        prompt = prompt.replace(placeholder, self.image_token)
+        out: Dict[str, Any] = {}
+
+        if images:
+            vis_out = self.image_processor(images=list(images), return_tensors=return_tensors)
+            soft_counts = vis_out["num_soft_tokens_per_image"]
+            placeholder = "<|tmmu_g4_img_slot|>"
+            for idx in range(len(images)):
+                n_tok = int(soft_counts[idx].item()) if hasattr(soft_counts[idx], "item") else int(soft_counts[idx])
+                rep = f"{self.boi_token}{placeholder * n_tok}{self.eoi_token}"
+                prompt = prompt.replace(self.image_token, rep, 1)
+            prompt = prompt.replace(placeholder, self.image_token)
+            out["pixel_values"] = vis_out["pixel_values"]
+            out["image_position_ids"] = vis_out["image_position_ids"]
+            out["num_soft_tokens_per_image"] = soft_counts
+
+        if audio:
+            if self.audio_feature_extractor is None:
+                raise RuntimeError("Audio input received, but Gemma4AudioFeatureExtractor is not loaded.")
+            sr = int(getattr(self.audio_feature_extractor, "sampling_rate", 16000) or 16000)
+            aud_out = self.audio_feature_extractor(list(audio), sampling_rate=sr, return_tensors=return_tensors)
+            masks = aud_out["input_features_mask"]
+            a_placeholder = "<|tmmu_g4_aud_slot|>"
+            for idx in range(len(audio)):
+                m = masks[idx]
+                t = len(m)
+                for _ in range(2):
+                    t_out = (t + 2 - 3) // 2 + 1
+                    m = m[::2][:t_out]
+                    t = len(m)
+                n_aud = int(m.sum().item()) if hasattr(m.sum(), "item") else int(m.sum())
+                rep = f"{self.boa_token}{a_placeholder * n_aud}{self.eoa_token}"
+                prompt = prompt.replace(self.audio_token, rep, 1)
+            prompt = prompt.replace(a_placeholder, self.audio_token)
+            out["input_features"] = aud_out["input_features"]
+            out["input_features_mask"] = masks
+
         tok_out = self.tokenizer(prompt, return_tensors=return_tensors, add_special_tokens=False)
         input_ids = tok_out["input_ids"]
-        return {
-            "input_ids": input_ids,
-            "attention_mask": tok_out.get("attention_mask", torch.ones_like(input_ids)),
-            "pixel_values": vis_out["pixel_values"],
-            "image_position_ids": vis_out["image_position_ids"],
-            "num_soft_tokens_per_image": soft_counts,
-            "mm_token_type_ids": (input_ids == self.image_token_id).to(dtype=torch.int64),
-        }
+        out["input_ids"] = input_ids
+        out["attention_mask"] = tok_out.get("attention_mask", torch.ones_like(input_ids))
+        out["mm_token_type_ids"] = (input_ids == self.image_token_id).to(dtype=torch.int64)
+        return out
 
 
 def _load_vision_processor(
@@ -434,6 +674,8 @@ def _load_vision_processor(
     source_model: str,
     image_token_id: int,
     is_gemma4: bool = False,
+    audio_token_id: int = -1,
+    has_audio: bool = False,
 ) -> Optional[Any]:
     """Loads pure-PIL `_DirectGemma4VLProcessor` / `_DirectQwenVLProcessor` or `AutoProcessor` (zero `torchvision`)."""
     if is_gemma4:
@@ -442,7 +684,30 @@ def _load_vision_processor(
 
             ip = Gemma4ImageProcessorPil.from_pretrained(cartridge_dir)
             tok = AutoTokenizer.from_pretrained(cartridge_dir)
-            return _DirectGemma4VLProcessor(ip, tok, image_token_id=image_token_id)
+            aud_fe = None
+            if has_audio:
+                try:
+                    from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
+
+                    for aud_src in (cartridge_dir, _resolve_hf_repo_id(source_model)):
+                        if not aud_src:
+                            continue
+                        try:
+                            aud_fe = Gemma4AudioFeatureExtractor.from_pretrained(aud_src)
+                            break
+                        except Exception:
+                            continue
+                    if aud_fe is None:
+                        aud_fe = Gemma4AudioFeatureExtractor()
+                except Exception as exc:
+                    print(f"[AudioSidecar] Gemma4AudioFeatureExtractor load failed: {exc}", flush=True)
+            return _DirectGemma4VLProcessor(
+                ip,
+                tok,
+                image_token_id=image_token_id,
+                audio_feature_extractor=aud_fe,
+                audio_token_id=audio_token_id,
+            )
         except Exception as exc:
             print(f"[VisionSidecar] Gemma4ImageProcessorPil load failed: {exc}", flush=True)
             return None
@@ -489,9 +754,14 @@ class VisionSidecar:
         embed_vision: Optional[nn.Module] = None,
         is_gemma4: bool = False,
         pooling_kernel_size: int = 3,
+        audio_tower: Optional[nn.Module] = None,
+        embed_audio: Optional[nn.Module] = None,
+        audio_token_id: int = -1,
     ) -> None:
         self.visual = visual
         self.embed_vision = embed_vision
+        self.audio_tower = audio_tower
+        self.embed_audio = embed_audio
         self.is_gemma4 = bool(is_gemma4)
         self.pooling_kernel_size = int(pooling_kernel_size)
         self.processor = processor
@@ -500,11 +770,16 @@ class VisionSidecar:
         self.dtype = dtype
         self.offload_to_cpu = bool(offload_to_cpu)
         self.image_token_id = int(image_token_id)
+        self.audio_token_id = int(audio_token_id)
         self.vision_start_token_id = int(vision_start_token_id)
         self.vision_end_token_id = int(vision_end_token_id)
         vis_b = sum(p.numel() * p.element_size() for p in self.visual.parameters())
         emb_b = sum(p.numel() * p.element_size() for p in self.embed_vision.parameters()) if self.embed_vision is not None else 0
-        self.param_bytes: int = vis_b + emb_b
+        aud_b = sum(p.numel() * p.element_size() for p in self.audio_tower.parameters()) if self.audio_tower is not None else 0
+        aud_emb_b = sum(p.numel() * p.element_size() for p in self.embed_audio.parameters()) if self.embed_audio is not None else 0
+        self.vision_param_bytes: int = vis_b + emb_b
+        self.audio_param_bytes: int = aud_b + aud_emb_b
+        self.param_bytes: int = self.vision_param_bytes + self.audio_param_bytes
 
         target_dev = torch.device("cpu") if self.offload_to_cpu else self.device
         self.visual.to(device=target_dev, dtype=self.dtype)
@@ -512,18 +787,36 @@ class VisionSidecar:
         if self.embed_vision is not None:
             self.embed_vision.to(device=target_dev, dtype=self.dtype)
             self.embed_vision.eval()
+        if self.audio_tower is not None:
+            self.audio_tower.to(device=target_dev, dtype=self.dtype)
+            self.audio_tower.eval()
+        if self.embed_audio is not None:
+            self.embed_audio.to(device=target_dev, dtype=self.dtype)
+            self.embed_audio.eval()
 
     @property
     def residency(self) -> str:
         return "cpu_on_demand" if self.offload_to_cpu else "gpu_resident"
+
+    def audio_telemetry_dict(self) -> Dict[str, Any]:
+        if self.audio_tower is None:
+            return {"enabled": False}
+        return {
+            "enabled": True,
+            "model_class": self.audio_tower.__class__.__name__,
+            "residency": self.residency,
+            "param_mb": round(self.audio_param_bytes / (1024.0 ** 2), 1),
+            "audio_token_id": self.audio_token_id,
+        }
 
     def telemetry_dict(self) -> Dict[str, Any]:
         return {
             "enabled": True,
             "model_class": self.visual.__class__.__name__,
             "residency": self.residency,
-            "param_mb": round(self.param_bytes / (1024.0 ** 2), 1),
+            "param_mb": round(self.vision_param_bytes / (1024.0 ** 2), 1),
             "image_token_id": self.image_token_id,
+            "audio_enabled": self.audio_tower is not None,
         }
 
     def release(self) -> None:
@@ -531,6 +824,10 @@ class VisionSidecar:
             self.visual.to("cpu")
             if self.embed_vision is not None:
                 self.embed_vision.to("cpu")
+            if self.audio_tower is not None:
+                self.audio_tower.to("cpu")
+            if self.embed_audio is not None:
+                self.embed_audio.to("cpu")
         except Exception:
             pass
         if hasattr(self._model_ref, "model") and hasattr(self._model_ref.model, "visual"):
@@ -597,7 +894,52 @@ class VisionSidecar:
             return None
 
         image_tok_id = int(getattr(cfg, "image_token_id", -1))
-        processor = _load_vision_processor(cartridge_dir, source_model, image_token_id=image_tok_id, is_gemma4=is_gemma4)
+        audio_tok_id = int(getattr(cfg, "audio_token_id", -1))
+        a_cfg = getattr(cfg, "audio_config", None)
+        audio_en_env = os.environ.get("TMMU_AUDIO_ENABLED", "auto").strip().lower()
+        want_audio = (
+            is_gemma4
+            and a_cfg is not None
+            and hasattr(modeling_mod, "Gemma4AudioModel")
+            and audio_en_env not in ("0", "false", "no", "off")
+        )
+
+        audio_tower_mod: Optional[nn.Module] = None
+        embed_audio_mod: Optional[nn.Module] = None
+        if want_audio:
+            try:
+                aud_state = _extract_or_load_audio_state_dict(cartridge_dir, source_model, dtype=dtype)
+                if aud_state:
+                    aud_tower_sd = {k: v for k, v in aud_state.items() if not k.startswith("embed_audio.")}
+                    aud_embed_sd = {k[len("embed_audio.") :]: v for k, v in aud_state.items() if k.startswith("embed_audio.")}
+                    aud_cls = getattr(modeling_mod, "Gemma4AudioModel")
+                    emb_cls = getattr(modeling_mod, "Gemma4MultimodalEmbedder", None)
+                    if emb_cls is not None and aud_tower_sd and aud_embed_sd:
+                        audio_tower_mod = aud_cls._from_config(a_cfg)
+                        am_miss, am_unexp = audio_tower_mod.load_state_dict(aud_tower_sd, strict=False)
+                        if am_miss:
+                            print(f"[AudioSidecar] Warning: {len(am_miss)} missing keys in audio_tower: {am_miss[:4]}", flush=True)
+                        if am_unexp:
+                            print(f"[AudioSidecar] Warning: {len(am_unexp)} unexpected keys in audio_tower: {am_unexp[:4]}", flush=True)
+                        embed_audio_mod = emb_cls(a_cfg, cfg.text_config)
+                        ae_miss, ae_unexp = embed_audio_mod.load_state_dict(aud_embed_sd, strict=False)
+                        if ae_miss:
+                            print(f"[AudioSidecar] Warning: {len(ae_miss)} missing keys in embed_audio: {ae_miss[:4]}", flush=True)
+                        if ae_unexp:
+                            print(f"[AudioSidecar] Warning: {len(ae_unexp)} unexpected keys in embed_audio: {ae_unexp[:4]}", flush=True)
+            except Exception as exc:
+                print(f"[AudioSidecar] Disabled due to load error (vision/text unaffected): {exc}", flush=True)
+                audio_tower_mod = None
+                embed_audio_mod = None
+
+        processor = _load_vision_processor(
+            cartridge_dir,
+            source_model,
+            image_token_id=image_tok_id,
+            is_gemma4=is_gemma4,
+            audio_token_id=audio_tok_id,
+            has_audio=(audio_tower_mod is not None),
+        )
         if processor is None:
             return None
 
@@ -649,13 +991,21 @@ class VisionSidecar:
             embed_vision=embed_vision_mod,
             is_gemma4=is_gemma4,
             pooling_kernel_size=int(getattr(v_cfg, "pooling_kernel_size", 3) or 3),
+            audio_tower=audio_tower_mod,
+            embed_audio=embed_audio_mod,
+            audio_token_id=audio_tok_id,
         )
         # Attach onto `model.model.visual` for Qwen VLMs so native HF helpers work
         if not is_gemma4 and hasattr(model, "model"):
             model.model.visual = sidecar.visual
+        aud_note = (
+            f" + {audio_tower_mod.__class__.__name__} ({sidecar.audio_param_bytes / (1024.0 ** 2):.1f} MiB, audio_token_id={sidecar.audio_token_id})"
+            if audio_tower_mod is not None
+            else ""
+        )
         print(
-            f"[VisionSidecar] Ready: {vision_cls.__name__} ({sidecar.param_bytes / (1024.0 ** 2):.1f} MiB, "
-            f"mode={sidecar.residency}, image_token_id={sidecar.image_token_id})",
+            f"[VisionSidecar] Ready: {vision_cls.__name__} ({sidecar.vision_param_bytes / (1024.0 ** 2):.1f} MiB, "
+            f"mode={sidecar.residency}, image_token_id={sidecar.image_token_id}){aud_note}",
             flush=True,
         )
         return sidecar
@@ -667,10 +1017,12 @@ class VisionSidecar:
         enable_thinking: Optional[bool] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> MultimodalPrefillBundle:
-        """Runs image preprocessing + ViT encoding + M-RoPE 3D position calculation for a multimodal chat prompt."""
-        norm_msgs, pil_images, img_hashes = extract_multimodal_messages(messages)
-        if not pil_images:
-            raise ValueError("encode_multimodal_prompt called on a request without images.")
+        """Runs image/audio preprocessing + encoder towers + M-RoPE 3D position calculation for a multimodal prompt."""
+        norm_msgs, pil_images, img_hashes, audio_waves, audio_hashes = extract_multimodal_media(messages)
+        if not pil_images and not audio_waves:
+            raise ValueError("encode_multimodal_prompt called on a request without images or audio.")
+        if audio_waves and (self.audio_tower is None or self.embed_audio is None):
+            raise ValueError("Audio input received, but this model does not have a Gemma 4 audio tower loaded.")
 
         tpl_kwargs: Dict[str, Any] = {
             "tokenize": False,
@@ -687,87 +1039,139 @@ class VisionSidecar:
             tpl_kwargs.pop("enable_thinking", None)
             prompt_text = self.processor.apply_chat_template(norm_msgs, **tpl_kwargs)
 
-        proc_out = self.processor(
-            text=[prompt_text],
-            images=pil_images,
-            return_tensors="pt",
-        )
+        proc_kwargs: Dict[str, Any] = {"text": [prompt_text], "return_tensors": "pt"}
+        if pil_images:
+            proc_kwargs["images"] = pil_images
+        if audio_waves:
+            proc_kwargs["audio"] = audio_waves
+        proc_out = self.processor(**proc_kwargs)
+
         input_ids_t: torch.Tensor = proc_out["input_ids"].to(device=self.device, dtype=torch.long)
-        pixel_values: torch.Tensor = proc_out["pixel_values"]
+        pixel_values: Optional[torch.Tensor] = proc_out.get("pixel_values")
         image_grid_thw: Optional[torch.Tensor] = proc_out.get("image_grid_thw")
         image_position_ids: Optional[torch.Tensor] = proc_out.get("image_position_ids")
+        input_features: Optional[torch.Tensor] = proc_out.get("input_features")
+        input_features_mask: Optional[torch.Tensor] = proc_out.get("input_features_mask")
         mm_token_type_ids: Optional[torch.Tensor] = proc_out.get("mm_token_type_ids")
         if mm_token_type_ids is not None:
             mm_token_type_ids = mm_token_type_ids.to(device=self.device)
 
-        # Stage visual encoder onto GPU on demand if running in 16 GB CPU-offload mode (fallback to CPU if VRAM is tight)
+        # Stage encoder tower(s) onto GPU on demand if running in 16 GB CPU-offload mode (fallback to CPU if VRAM tight)
         vis_run_dev = self.device
-        staged_on_gpu = False
+        aud_run_dev = self.device
+        staged_vis = False
+        staged_aud = False
         if self.offload_to_cpu and self.device.type == "cuda":
             torch.cuda.empty_cache()
             free_now_b = int(torch.cuda.mem_get_info(self.device)[0])
-            need_b = int(self.param_bytes) + 384 * (1024 ** 2)
-            if free_now_b >= need_b:
-                self.visual.to(device=self.device, dtype=self.dtype)
-                if self.embed_vision is not None:
-                    self.embed_vision.to(device=self.device, dtype=self.dtype)
-                staged_on_gpu = True
-            else:
-                vis_run_dev = torch.device("cpu")
+            if pixel_values is not None:
+                if free_now_b >= int(self.vision_param_bytes) + 384 * (1024 ** 2):
+                    self.visual.to(device=self.device, dtype=self.dtype)
+                    if self.embed_vision is not None:
+                        self.embed_vision.to(device=self.device, dtype=self.dtype)
+                    staged_vis = True
+                else:
+                    vis_run_dev = torch.device("cpu")
+            if input_features is not None and self.audio_tower is not None:
+                free_aud_b = int(torch.cuda.mem_get_info(self.device)[0])
+                if free_aud_b >= int(self.audio_param_bytes) + 384 * (1024 ** 2):
+                    self.audio_tower.to(device=self.device, dtype=self.dtype)
+                    if self.embed_audio is not None:
+                        self.embed_audio.to(device=self.device, dtype=self.dtype)
+                    staged_aud = True
+                else:
+                    aud_run_dev = torch.device("cpu")
 
+        image_embeds: Optional[torch.Tensor] = None
+        audio_embeds: Optional[torch.Tensor] = None
         thw_gpu: Optional[torch.Tensor] = None
         try:
-            pv_run = pixel_values.to(device=vis_run_dev, dtype=self.dtype, non_blocking=(vis_run_dev.type == "cuda"))
-            if self.is_gemma4:
-                assert image_position_ids is not None and self.embed_vision is not None
-                pos_run = image_position_ids.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
-                vis_out = self.visual(pixel_values=pv_run, pixel_position_ids=pos_run)
-                pooler_out = self.embed_vision(inputs_embeds=vis_out.last_hidden_state)
-                output_length = int(pv_run.shape[-2]) // (self.pooling_kernel_size ** 2)
-                k_squared = int((int(pos_run.shape[1]) // max(1, output_length)) ** 0.5) ** 2
-                non_pad_mask = (pos_run != -1).all(dim=-1)
-                split_sizes = (non_pad_mask.sum(dim=-1) // max(1, k_squared)).tolist()
-                if pooler_out.ndim == 3:
-                    # `[B, max_out, D]` -> slice each batch item to its exact non-pad soft token count
-                    pieces = [pooler_out[bi, : int(sz), :] for bi, sz in enumerate(split_sizes)]
-                    image_embeds = torch.cat(pieces, dim=0)
+            if pixel_values is not None:
+                pv_run = pixel_values.to(device=vis_run_dev, dtype=self.dtype, non_blocking=(vis_run_dev.type == "cuda"))
+                if self.is_gemma4:
+                    assert image_position_ids is not None and self.embed_vision is not None
+                    pos_run = image_position_ids.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
+                    vis_out = self.visual(pixel_values=pv_run, pixel_position_ids=pos_run)
+                    pooler_out = self.embed_vision(inputs_embeds=vis_out.last_hidden_state)
+                    output_length = int(pv_run.shape[-2]) // (self.pooling_kernel_size ** 2)
+                    k_squared = int((int(pos_run.shape[1]) // max(1, output_length)) ** 0.5) ** 2
+                    non_pad_mask = (pos_run != -1).all(dim=-1)
+                    split_sizes = (non_pad_mask.sum(dim=-1) // max(1, k_squared)).tolist()
+                    if pooler_out.ndim == 3:
+                        pieces = [pooler_out[bi, : int(sz), :] for bi, sz in enumerate(split_sizes)]
+                        image_embeds = torch.cat(pieces, dim=0)
+                    else:
+                        image_embeds = pooler_out[: int(sum(split_sizes))]
+                    image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
+                    del pv_run, pos_run, vis_out, pooler_out
                 else:
-                    image_embeds = pooler_out[: int(sum(split_sizes))]
-                image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
-                del pv_run, pos_run, vis_out, pooler_out
-            else:
-                assert image_grid_thw is not None
-                thw_run = image_grid_thw.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
-                vis_out = self.visual(pv_run, grid_thw=thw_run)
-                pooler_out = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
-                if isinstance(pooler_out, (list, tuple)):
-                    image_embeds = torch.cat(list(pooler_out), dim=0)
+                    assert image_grid_thw is not None
+                    thw_run = image_grid_thw.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
+                    vis_out = self.visual(pv_run, grid_thw=thw_run)
+                    pooler_out = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
+                    if isinstance(pooler_out, (list, tuple)):
+                        image_embeds = torch.cat(list(pooler_out), dim=0)
+                    else:
+                        image_embeds = pooler_out
+                    image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
+                    thw_gpu = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
+                    del pv_run, thw_run, vis_out, pooler_out
+
+            if input_features is not None and self.audio_tower is not None and self.embed_audio is not None:
+                aud_feats = input_features.to(device=aud_run_dev, dtype=self.dtype, non_blocking=(aud_run_dev.type == "cuda"))
+                aud_mask = (
+                    input_features_mask.to(device=aud_run_dev, dtype=torch.bool, non_blocking=(aud_run_dev.type == "cuda"))
+                    if input_features_mask is not None
+                    else None
+                )
+                aud_out = self.audio_tower(aud_feats, aud_mask, return_dict=True)
+                aud_proj = self.embed_audio(inputs_embeds=aud_out.last_hidden_state)
+                if getattr(aud_out, "attention_mask", None) is not None:
+                    out_mask = aud_out.attention_mask.to(device=aud_proj.device, dtype=torch.bool)
+                    audio_embeds = aud_proj[out_mask]
                 else:
-                    image_embeds = pooler_out
-                image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
-                thw_gpu = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
-                del pv_run, thw_run, vis_out, pooler_out
+                    audio_embeds = aud_proj.reshape(-1, aud_proj.shape[-1])
+                audio_embeds = audio_embeds.to(device=self.device, dtype=self.dtype).contiguous()
+                del aud_feats, aud_mask, aud_out, aud_proj
         finally:
-            if staged_on_gpu:
+            if staged_vis:
                 self.visual.to("cpu")
                 if self.embed_vision is not None:
                     self.embed_vision.to("cpu")
+            if staged_aud and self.audio_tower is not None:
+                self.audio_tower.to("cpu")
+                if self.embed_audio is not None:
+                    self.embed_audio.to("cpu")
+            if staged_vis or staged_aud:
                 torch.cuda.empty_cache()
 
         # Build text embeddings via `get_input_embeddings()` (works seamlessly with `CpuOffloadEmbedding`!)
         emb_mod = self._model_ref.get_input_embeddings()
         inputs_embeds = emb_mod(input_ids_t).to(device=self.device, dtype=self.dtype)
 
-        # Scatter visual embeddings into `<|image_pad|>` placeholder positions
-        img_mask_1d = input_ids_t == self.image_token_id
+        # Scatter visual embeddings into image placeholder positions
+        img_mask_1d = (input_ids_t == self.image_token_id) if self.image_token_id >= 0 else torch.zeros_like(input_ids_t, dtype=torch.bool)
         n_img_toks = int(img_mask_1d.sum().item())
-        if n_img_toks != int(image_embeds.shape[0]):
-            raise RuntimeError(
-                f"Multimodal placeholder count mismatch: prompt has {n_img_toks} image tokens "
-                f"(id={self.image_token_id}) vs {int(image_embeds.shape[0])} visual embeddings."
-            )
-        img_mask_3d = img_mask_1d.unsqueeze(-1).expand_as(inputs_embeds)
-        inputs_embeds = inputs_embeds.masked_scatter(img_mask_3d, image_embeds)
+        if image_embeds is not None:
+            if n_img_toks != int(image_embeds.shape[0]):
+                raise RuntimeError(
+                    f"Multimodal placeholder count mismatch: prompt has {n_img_toks} image tokens "
+                    f"(id={self.image_token_id}) vs {int(image_embeds.shape[0])} visual embeddings."
+                )
+            img_mask_3d = img_mask_1d.unsqueeze(-1).expand_as(inputs_embeds)
+            inputs_embeds = inputs_embeds.masked_scatter(img_mask_3d, image_embeds)
+
+        # Scatter audio embeddings into audio placeholder positions
+        aud_mask_1d = (input_ids_t == self.audio_token_id) if self.audio_token_id >= 0 else torch.zeros_like(input_ids_t, dtype=torch.bool)
+        n_aud_toks = int(aud_mask_1d.sum().item())
+        if audio_embeds is not None:
+            if n_aud_toks != int(audio_embeds.shape[0]):
+                raise RuntimeError(
+                    f"Multimodal placeholder count mismatch: prompt has {n_aud_toks} audio tokens "
+                    f"(id={self.audio_token_id}) vs {int(audio_embeds.shape[0])} audio embeddings."
+                )
+            aud_mask_3d = aud_mask_1d.unsqueeze(-1).expand_as(inputs_embeds)
+            inputs_embeds = inputs_embeds.masked_scatter(aud_mask_3d, audio_embeds)
 
         # Compute exact 3D M-RoPE `position_ids` + scalar `rope_delta` for subsequent text decode steps
         seq_len = int(input_ids_t.shape[1])
@@ -802,16 +1206,20 @@ class VisionSidecar:
             position_ids_3d = torch.arange(seq_len, dtype=torch.long, device=self.device).unsqueeze(0)
             rope_delta = 0
 
-        input_ids_list = [int(x) for x in input_ids_t[0].tolist()]
-        radix_key_ids = build_radix_key_ids_with_images(input_ids_list, self.image_token_id, img_hashes)
+        radix_key_ids = [int(x) for x in input_ids_t[0].tolist()]
+        if img_hashes:
+            radix_key_ids = build_radix_key_ids_with_images(radix_key_ids, self.image_token_id, img_hashes)
+        if audio_hashes and self.audio_token_id >= 0:
+            radix_key_ids = build_radix_key_ids_with_images(radix_key_ids, self.audio_token_id, audio_hashes)
 
-        # Precompute Gemma-4 E4B/E2B Per-Layer Inputs (`per_layer_inputs`) with image tokens masked to `pad_token_id`
+        # Precompute Gemma-4 E4B/E2B Per-Layer Inputs (`per_layer_inputs`) with image/audio tokens masked to `pad_token_id`
         per_layer_inputs: Optional[torch.Tensor] = None
         if self.is_gemma4:
             lm_trunk = getattr(m_inner, "language_model", m_inner)
             if int(getattr(lm_trunk, "hidden_size_per_layer_input", 0) or 0) > 0 and hasattr(lm_trunk, "get_per_layer_inputs"):
                 pad_id = int(getattr(getattr(lm_trunk, "config", None), "pad_token_id", 0) or 0)
-                llm_ids = torch.where(img_mask_1d, torch.full_like(input_ids_t, pad_id), input_ids_t)
+                mm_mask_1d = img_mask_1d | aud_mask_1d
+                llm_ids = torch.where(mm_mask_1d, torch.full_like(input_ids_t, pad_id), input_ids_t)
                 per_layer_inputs = lm_trunk.get_per_layer_inputs(llm_ids, None).to(device=self.device, dtype=self.dtype)
 
         return MultimodalPrefillBundle(
@@ -823,4 +1231,6 @@ class VisionSidecar:
             num_images=len(pil_images),
             num_image_tokens=n_img_toks,
             per_layer_inputs=per_layer_inputs,
+            num_audios=len(audio_waves),
+            num_audio_tokens=n_aud_toks,
         )

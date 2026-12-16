@@ -1226,6 +1226,11 @@ class TensorMMUEngine:
                 if self.vision_sidecar is not None
                 else {"enabled": False}
             ),
+            "audio": (
+                self.vision_sidecar.audio_telemetry_dict()
+                if self.vision_sidecar is not None
+                else {"enabled": False}
+            ),
             "dflash_block_size": self.dflash_drafter.block_size if self.dflash_drafter is not None else None,
             "dflash_adaptive": self.dflash_adaptive,
             "max_fused_decode_tokens": MAX_FUSED_DECODE_TOKENS,
