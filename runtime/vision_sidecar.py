@@ -1061,78 +1061,141 @@ class VisionSidecar:
         aud_run_dev = self.device
         staged_vis = False
         staged_aud = False
+        vis_headroom_bytes = 640 * (1024 ** 2)
+        aud_headroom_bytes = 512 * (1024 ** 2)
         if self.offload_to_cpu and self.device.type == "cuda":
             torch.cuda.empty_cache()
             free_now_b = int(torch.cuda.mem_get_info(self.device)[0])
             if pixel_values is not None:
-                if free_now_b >= int(self.vision_param_bytes) + 384 * (1024 ** 2):
-                    self.visual.to(device=self.device, dtype=self.dtype)
-                    if self.embed_vision is not None:
-                        self.embed_vision.to(device=self.device, dtype=self.dtype)
-                    staged_vis = True
+                if free_now_b >= int(self.vision_param_bytes) + vis_headroom_bytes:
+                    try:
+                        self.visual.to(device=self.device, dtype=self.dtype)
+                        if self.embed_vision is not None:
+                            self.embed_vision.to(device=self.device, dtype=self.dtype)
+                        staged_vis = True
+                    except (torch.OutOfMemoryError, RuntimeError) as exc:
+                        if "out of memory" not in str(exc).lower() and not isinstance(exc, torch.OutOfMemoryError):
+                            raise
+                        self.visual.to("cpu")
+                        if self.embed_vision is not None:
+                            self.embed_vision.to("cpu")
+                        torch.cuda.empty_cache()
+                        vis_run_dev = torch.device("cpu")
                 else:
                     vis_run_dev = torch.device("cpu")
             if input_features is not None and self.audio_tower is not None:
                 free_aud_b = int(torch.cuda.mem_get_info(self.device)[0])
-                if free_aud_b >= int(self.audio_param_bytes) + 384 * (1024 ** 2):
-                    self.audio_tower.to(device=self.device, dtype=self.dtype)
-                    if self.embed_audio is not None:
-                        self.embed_audio.to(device=self.device, dtype=self.dtype)
-                    staged_aud = True
+                if free_aud_b >= int(self.audio_param_bytes) + aud_headroom_bytes:
+                    try:
+                        self.audio_tower.to(device=self.device, dtype=self.dtype)
+                        if self.embed_audio is not None:
+                            self.embed_audio.to(device=self.device, dtype=self.dtype)
+                        staged_aud = True
+                    except (torch.OutOfMemoryError, RuntimeError) as exc:
+                        if "out of memory" not in str(exc).lower() and not isinstance(exc, torch.OutOfMemoryError):
+                            raise
+                        self.audio_tower.to("cpu")
+                        if self.embed_audio is not None:
+                            self.embed_audio.to("cpu")
+                        torch.cuda.empty_cache()
+                        aud_run_dev = torch.device("cpu")
                 else:
                     aud_run_dev = torch.device("cpu")
+
+        def _run_vision_forward(run_dev: torch.device) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            pv_run = pixel_values.to(device=run_dev, dtype=self.dtype, non_blocking=(run_dev.type == "cuda"))
+            if self.is_gemma4:
+                assert image_position_ids is not None and self.embed_vision is not None
+                pos_run = image_position_ids.to(device=run_dev, dtype=torch.long, non_blocking=(run_dev.type == "cuda"))
+                vis_out = self.visual(pixel_values=pv_run, pixel_position_ids=pos_run)
+                pooler_out = self.embed_vision(inputs_embeds=vis_out.last_hidden_state)
+                output_length = int(pv_run.shape[-2]) // (self.pooling_kernel_size ** 2)
+                k_squared = int((int(pos_run.shape[1]) // max(1, output_length)) ** 0.5) ** 2
+                non_pad_mask = (pos_run != -1).all(dim=-1)
+                split_sizes = (non_pad_mask.sum(dim=-1) // max(1, k_squared)).tolist()
+                if pooler_out.ndim == 3:
+                    pieces = [pooler_out[bi, : int(sz), :] for bi, sz in enumerate(split_sizes)]
+                    img_emb = torch.cat(pieces, dim=0)
+                else:
+                    img_emb = pooler_out[: int(sum(split_sizes))]
+                img_emb = img_emb.to(device=self.device, dtype=self.dtype).contiguous()
+                del pv_run, pos_run, vis_out, pooler_out
+                return img_emb, None
+            assert image_grid_thw is not None
+            thw_run = image_grid_thw.to(device=run_dev, dtype=torch.long, non_blocking=(run_dev.type == "cuda"))
+            vis_out = self.visual(pv_run, grid_thw=thw_run)
+            pooler_out = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
+            if isinstance(pooler_out, (list, tuple)):
+                img_emb = torch.cat(list(pooler_out), dim=0)
+            else:
+                img_emb = pooler_out
+            img_emb = img_emb.to(device=self.device, dtype=self.dtype).contiguous()
+            thw_out = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
+            del pv_run, thw_run, vis_out, pooler_out
+            return img_emb, thw_out
+
+        def _run_audio_forward(run_dev: torch.device) -> torch.Tensor:
+            assert input_features is not None and self.audio_tower is not None and self.embed_audio is not None
+            aud_feats = input_features.to(device=run_dev, dtype=self.dtype, non_blocking=(run_dev.type == "cuda"))
+            aud_mask = (
+                input_features_mask.to(device=run_dev, dtype=torch.bool, non_blocking=(run_dev.type == "cuda"))
+                if input_features_mask is not None
+                else None
+            )
+            aud_out = self.audio_tower(aud_feats, aud_mask, return_dict=True)
+            aud_proj = self.embed_audio(inputs_embeds=aud_out.last_hidden_state)
+            if getattr(aud_out, "attention_mask", None) is not None:
+                out_mask = aud_out.attention_mask.to(device=aud_proj.device, dtype=torch.bool)
+                aud_emb = aud_proj[out_mask]
+            else:
+                aud_emb = aud_proj.reshape(-1, aud_proj.shape[-1])
+            aud_emb = aud_emb.to(device=self.device, dtype=self.dtype).contiguous()
+            del aud_feats, aud_mask, aud_out, aud_proj
+            return aud_emb
 
         image_embeds: Optional[torch.Tensor] = None
         audio_embeds: Optional[torch.Tensor] = None
         thw_gpu: Optional[torch.Tensor] = None
         try:
             if pixel_values is not None:
-                pv_run = pixel_values.to(device=vis_run_dev, dtype=self.dtype, non_blocking=(vis_run_dev.type == "cuda"))
-                if self.is_gemma4:
-                    assert image_position_ids is not None and self.embed_vision is not None
-                    pos_run = image_position_ids.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
-                    vis_out = self.visual(pixel_values=pv_run, pixel_position_ids=pos_run)
-                    pooler_out = self.embed_vision(inputs_embeds=vis_out.last_hidden_state)
-                    output_length = int(pv_run.shape[-2]) // (self.pooling_kernel_size ** 2)
-                    k_squared = int((int(pos_run.shape[1]) // max(1, output_length)) ** 0.5) ** 2
-                    non_pad_mask = (pos_run != -1).all(dim=-1)
-                    split_sizes = (non_pad_mask.sum(dim=-1) // max(1, k_squared)).tolist()
-                    if pooler_out.ndim == 3:
-                        pieces = [pooler_out[bi, : int(sz), :] for bi, sz in enumerate(split_sizes)]
-                        image_embeds = torch.cat(pieces, dim=0)
-                    else:
-                        image_embeds = pooler_out[: int(sum(split_sizes))]
-                    image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
-                    del pv_run, pos_run, vis_out, pooler_out
-                else:
-                    assert image_grid_thw is not None
-                    thw_run = image_grid_thw.to(device=vis_run_dev, dtype=torch.long, non_blocking=(vis_run_dev.type == "cuda"))
-                    vis_out = self.visual(pv_run, grid_thw=thw_run)
-                    pooler_out = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
-                    if isinstance(pooler_out, (list, tuple)):
-                        image_embeds = torch.cat(list(pooler_out), dim=0)
-                    else:
-                        image_embeds = pooler_out
-                    image_embeds = image_embeds.to(device=self.device, dtype=self.dtype).contiguous()
-                    thw_gpu = image_grid_thw.to(device=self.device, dtype=torch.long, non_blocking=True)
-                    del pv_run, thw_run, vis_out, pooler_out
+                try:
+                    image_embeds, thw_gpu = _run_vision_forward(vis_run_dev)
+                except (torch.OutOfMemoryError, RuntimeError) as exc:
+                    is_oom = isinstance(exc, torch.OutOfMemoryError) or ("out of memory" in str(exc).lower())
+                    if not is_oom or vis_run_dev.type != "cuda":
+                        raise
+                    print(
+                        "[VisionSidecar] CUDA OOM during GPU vision forward — offloading visual tower to CPU and retrying seamlessly.",
+                        flush=True,
+                    )
+                    self.visual.to("cpu")
+                    if self.embed_vision is not None:
+                        self.embed_vision.to("cpu")
+                    staged_vis = False
+                    self.offload_to_cpu = True
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    image_embeds, thw_gpu = _run_vision_forward(torch.device("cpu"))
 
             if input_features is not None and self.audio_tower is not None and self.embed_audio is not None:
-                aud_feats = input_features.to(device=aud_run_dev, dtype=self.dtype, non_blocking=(aud_run_dev.type == "cuda"))
-                aud_mask = (
-                    input_features_mask.to(device=aud_run_dev, dtype=torch.bool, non_blocking=(aud_run_dev.type == "cuda"))
-                    if input_features_mask is not None
-                    else None
-                )
-                aud_out = self.audio_tower(aud_feats, aud_mask, return_dict=True)
-                aud_proj = self.embed_audio(inputs_embeds=aud_out.last_hidden_state)
-                if getattr(aud_out, "attention_mask", None) is not None:
-                    out_mask = aud_out.attention_mask.to(device=aud_proj.device, dtype=torch.bool)
-                    audio_embeds = aud_proj[out_mask]
-                else:
-                    audio_embeds = aud_proj.reshape(-1, aud_proj.shape[-1])
-                audio_embeds = audio_embeds.to(device=self.device, dtype=self.dtype).contiguous()
-                del aud_feats, aud_mask, aud_out, aud_proj
+                try:
+                    audio_embeds = _run_audio_forward(aud_run_dev)
+                except (torch.OutOfMemoryError, RuntimeError) as exc:
+                    is_oom = isinstance(exc, torch.OutOfMemoryError) or ("out of memory" in str(exc).lower())
+                    if not is_oom or aud_run_dev.type != "cuda":
+                        raise
+                    print(
+                        "[AudioSidecar] CUDA OOM during GPU audio forward — offloading audio tower to CPU and retrying seamlessly.",
+                        flush=True,
+                    )
+                    self.audio_tower.to("cpu")
+                    if self.embed_audio is not None:
+                        self.embed_audio.to("cpu")
+                    staged_aud = False
+                    self.offload_to_cpu = True
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    audio_embeds = _run_audio_forward(torch.device("cpu"))
         finally:
             if staged_vis:
                 self.visual.to("cpu")

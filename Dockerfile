@@ -18,6 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     CUDA_MODULE_LOADING=LAZY \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     HF_HOME=/models/hf_cache \
     TMMU_CHECKPOINTS_DIR=/models/cartridges \
     TMMU_HOST=0.0.0.0 \

@@ -561,7 +561,9 @@ def run_batched_generation_sync(
             for tk in tickets
         ]
 
-    # Free idle single-stream static KV physical pages if needed so B=4 caches fit comfortably in 24 GB VRAM
+    # Free idle single-stream static KV physical pages if needed so B=4 caches fit comfortably in 24 GB VRAM.
+    # If free VRAM is still tight (< 1.8 GiB, e.g. shared 16 GB GPU), serialize via single-stream `generate_streaming_sync`
+    # (which has full MMU OOM recovery) rather than risking an OOM across multiple concurrent KV caches.
     runner_pre = getattr(engine.model, "_nvm_graph_runner", None)
     if runner_pre is not None and runner_pre.max_seq_cap > 0 and dev.type == "cuda":
         try:
@@ -572,6 +574,37 @@ def run_batched_generation_sync(
                 else:
                     runner_pre.release()
                 torch.cuda.empty_cache()
+        except Exception:
+            pass
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_after_b, _ = torch.cuda.mem_get_info(dev)
+            if int(free_after_b) < 1800 * (1024 ** 2):
+                return [
+                    engine.generate_streaming_sync(
+                        prompt_ids=tk.prompt_ids,
+                        max_new_tokens=tk.max_new_tokens,
+                        temperature=tk.temperature,
+                        top_p=tk.top_p,
+                        top_k=tk.top_k,
+                        repetition_penalty=tk.repetition_penalty,
+                        stop_strings=tk.stop_strings,
+                        seed=tk.seed,
+                        enable_thinking=tk.enable_thinking,
+                        thinking_token_budget=tk.thinking_token_budget,
+                        tools_active=tk.tools_active,
+                        shared_prefix_len=tk.shared_prefix_len,
+                        admit_prefix_cache=tk.admit_prefix_cache,
+                        freeze_l1_promotion=tk.freeze_l1_promotion,
+                        mtp_draft_k=tk.mtp_draft_k,
+                        mtp_min_conf=tk.mtp_min_conf,
+                        response_format=tk.response_format,
+                        on_step_tokens=tk.on_step_tokens,
+                        cancel_event=tk.cancel_event,
+                        multimodal_bundle=tk.multimodal_bundle,
+                    )
+                    for tk in tickets
+                ]
         except Exception:
             pass
 
@@ -1172,9 +1205,35 @@ class MultiAgentBatchScheduler:
                             if tk.future is not None and not tk.future.done():
                                 tk.future.set_result(res)
                     except BaseException as exc:
-                        for tk in batch:
-                            if tk.future is not None and not tk.future.done():
-                                tk.future.set_exception(exc)
+                        is_oom = (
+                            (hasattr(torch, "OutOfMemoryError") and isinstance(exc, torch.OutOfMemoryError))
+                            or (isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower())
+                        )
+                        if is_oom and len(batch) > 1:
+                            if hasattr(self.engine, "reclaim_vram_under_pressure"):
+                                await loop.run_in_executor(
+                                    None,
+                                    lambda n=len(batch): self.engine.reclaim_vram_under_pressure(
+                                        level=2, reason=f"batch_B{n}_oom"
+                                    ),
+                                )
+                            for tk in batch:
+                                if tk.future is not None and tk.future.done():
+                                    continue
+                                try:
+                                    single_res = await loop.run_in_executor(
+                                        None,
+                                        lambda t=tk: run_batched_generation_sync(self.engine, [t])[0],
+                                    )
+                                    if tk.future is not None and not tk.future.done():
+                                        tk.future.set_result(single_res)
+                                except BaseException as s_exc:
+                                    if tk.future is not None and not tk.future.done():
+                                        tk.future.set_exception(s_exc)
+                        else:
+                            for tk in batch:
+                                if tk.future is not None and not tk.future.done():
+                                    tk.future.set_exception(exc)
         finally:
             self._runner_active = False
             if self._queue:

@@ -590,6 +590,17 @@ class _AdaptiveDFlashController:
                 self.sat_ema = 0.45
 
 
+def is_cuda_oom_error(exc: BaseException) -> bool:
+    """Returns True for PyTorch `torch.OutOfMemoryError` or CUDA out-of-memory `RuntimeError`."""
+    oom_cls = getattr(torch, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return ("out of memory" in msg) or ("cuda error: out of memory" in msg)
+    return False
+
+
 class TensorMMUEngine:
     """Thread-safe GPU Virtual Memory engine exposing `.tmmu`/`.nvm` cartridges to OpenAI & Anthropic agents."""
 
@@ -647,6 +658,9 @@ class TensorMMUEngine:
         self.requests_served: int = 0
         self.total_emitted_tokens: int = 0
         self.last_request_telemetry: Optional[Dict[str, Any]] = None
+        self.vram_pressure_reclaims: int = 0
+        self.last_vram_reclaim: Optional[Dict[str, Any]] = None
+        self.initial_tlb_slots: Optional[int] = tlb_slots
         self.batch_scheduler: Optional[MultiAgentBatchScheduler] = None
         self.radix_cache = RadixPrefixCache(
             min_tokens=_PREFIX_CACHE_MIN_TOKENS,
@@ -995,6 +1009,7 @@ class TensorMMUEngine:
             self.vm_mode = eff_vm_mode
             first_layer = next(iter(paged_layers.values()), None)
             self.tlb_slots = int(first_layer.tlb_cache.tlb_slots) if first_layer is not None else 0
+            self.initial_tlb_slots = self.tlb_slots
             self.tlb_strategy = eff_strategy
             self.page_storage = eff_storage
             self.draft_mode = eff_draft
@@ -1149,6 +1164,151 @@ class TensorMMUEngine:
 
         return self.status_dict()
 
+    def reclaim_vram_under_pressure(
+        self,
+        level: int = 1,
+        reason: str = "oom",
+        preserve_graph_runner: bool = False,
+    ) -> Dict[str, Any]:
+        """Escalating MMU VRAM pressure relief so requests recover transparently instead of failing with CUDA OOM.
+
+        - Level 1: Releases oversized MoE prefill scratch buffers, stale CUDA-Graph private pools/KV slabs
+          (unless `preserve_graph_runner=True`), and defragments the PyTorch CUDA allocator.
+        - Level 2: Level 1 + dynamically shrinks GPU MoE L1 TLB slots by ~35% (evicted experts seamlessly stay
+          mapped in Zero-Copy L2 pinned RAM), freeing ~1–2.5 GiB of VRAM without reloading weights.
+        - Level 3+: Level 1 + halves remaining GPU MoE L1 TLB slots down to the minimum viable floor
+          (`max(8, top_k)`) and offloads any GPU-resident `VisionSidecar` to CPU on-demand mode.
+        """
+        dev = torch.device(self.device)
+        is_cuda = dev.type == "cuda" and torch.cuda.is_available()
+        free_before_mb = 0.0
+        if is_cuda:
+            try:
+                free_before_mb = torch.cuda.mem_get_info(dev)[0] / (1024.0 ** 2)
+            except Exception:
+                free_before_mb = 0.0
+
+        actions: List[str] = []
+
+        # 1. Release oversized shared MoE prefill scratch buffers (~100–400 MiB)
+        if is_cuda:
+            try:
+                from runtime.moe_tlb_kernels import get_shared_moe_workspace
+
+                ws = get_shared_moe_workspace(dev)
+                if int(ws.prefill_out_f32.numel()) > 0:
+                    ws.prefill_out_f32 = torch.empty((0,), dtype=torch.float32, device=dev)
+                    actions.append("ws_prefill_out")
+                if int(ws.prefill_wina_stage.numel()) > 0:
+                    ws.prefill_wina_stage = torch.empty((0,), dtype=torch.uint8, device=dev)
+                    actions.append("ws_prefill_wina")
+                if int(ws.prefill_tc_bf16.numel()) > 0:
+                    ws.prefill_tc_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=dev)
+                    actions.append("ws_prefill_tc")
+                if int(ws.prefill_page_stage.numel()) > 0:
+                    ws.prefill_page_stage = torch.empty((0,), dtype=torch.uint8, device=dev)
+                    actions.append("ws_prefill_page")
+            except Exception:
+                pass
+
+        # 2. Release stale CUDA-Graph private pools & static KV slabs when safe
+        runner = getattr(self.model, "_nvm_graph_runner", None) if self.model is not None else None
+        if runner is not None:
+            if not preserve_graph_runner:
+                try:
+                    runner.release()
+                    actions.append("graph_runner_release")
+                except Exception:
+                    pass
+            else:
+                try:
+                    runner.invalidate_graphs()
+                    actions.append("graph_invalidate")
+                except Exception:
+                    pass
+
+        # 3. Level 2+: Dynamic MMU L1 TLB slot shrink (keep evicted experts fast in L2 Zero-Copy RAM)
+        old_slots = int(self.tlb_slots or 0)
+        new_slots = old_slots
+        if level >= 2 and self.paged_layers:
+            moe_sub = {k: v for k, v in self.paged_layers.items() if isinstance(v, SparseMoETLBExperts)}
+            if moe_sub:
+                first_moe = next(iter(moe_sub.values()))
+                cur_slots = int(getattr(first_moe.tlb_cache, "tlb_slots", 0) or 0)
+                top_k = int(getattr(first_moe, "top_k", 8) or 8)
+                min_floor = max(8, top_k)
+                if cur_slots > min_floor:
+                    if level == 2:
+                        target_slots = max(min_floor, min(cur_slots - 1, int(cur_slots * 0.65)))
+                    else:
+                        target_slots = max(min_floor, min(cur_slots - 1, cur_slots // 2))
+                    if target_slots < cur_slots:
+                        try:
+                            for m in moe_sub.values():
+                                m.set_mode("vm_paged", tlb_slots_override=target_slots)
+                            auto_configure_moe_l2_zero_copy(moe_sub)
+                            self.vm_mode = "vm_paged"
+                            self.tlb_slots = int(first_moe.tlb_cache.tlb_slots)
+                            new_slots = self.tlb_slots
+                            if runner is not None:
+                                runner.invalidate_graphs()
+                            actions.append(f"tlb_slots:{cur_slots}->{new_slots}")
+                        except Exception as exc:
+                            print(f"[TensorMMU][MMU-Reclaim] TLB shrink failed: {exc}", flush=True)
+
+        # 4. Level 3+: Offload GPU-resident VisionSidecar to CPU on-demand mode (~1.1 GiB)
+        if level >= 3 and self.vision_sidecar is not None and not self.vision_sidecar.offload_to_cpu:
+            try:
+                self.vision_sidecar.visual.to("cpu")
+                if self.vision_sidecar.embed_vision is not None:
+                    self.vision_sidecar.embed_vision.to("cpu")
+                if self.vision_sidecar.audio_tower is not None:
+                    self.vision_sidecar.audio_tower.to("cpu")
+                if self.vision_sidecar.embed_audio is not None:
+                    self.vision_sidecar.embed_audio.to("cpu")
+                self.vision_sidecar.offload_to_cpu = True
+                actions.append("vision_offload_cpu")
+            except Exception:
+                pass
+
+        # 5. GC + CUDA allocator cache flush
+        gc.collect()
+        if is_cuda:
+            try:
+                torch.cuda.synchronize(dev)
+            except Exception:
+                pass
+            torch.cuda.empty_cache()
+
+        free_after_mb = 0.0
+        if is_cuda:
+            try:
+                free_after_mb = torch.cuda.mem_get_info(dev)[0] / (1024.0 ** 2)
+            except Exception:
+                free_after_mb = 0.0
+
+        freed_mb = max(0.0, free_after_mb - free_before_mb)
+        self.vram_pressure_reclaims += 1
+        info: Dict[str, Any] = {
+            "level": int(level),
+            "reason": str(reason),
+            "free_before_mb": round(free_before_mb, 1),
+            "free_after_mb": round(free_after_mb, 1),
+            "freed_mb": round(freed_mb, 1),
+            "tlb_slots_before": old_slots,
+            "tlb_slots_after": new_slots,
+            "actions": actions,
+            "ts": round(time.time(), 2),
+        }
+        self.last_vram_reclaim = info
+        print(
+            f"[TensorMMU][MMU-Reclaim L{level}] reason={reason} | "
+            f"free {free_before_mb:.1f} -> {free_after_mb:.1f} MiB (+{freed_mb:.1f} MiB) | "
+            f"actions={','.join(actions) or 'empty_cache'}",
+            flush=True,
+        )
+        return info
+
     def status_dict(self) -> Dict[str, Any]:
         alloc_mb = float(torch.cuda.memory_allocated() / (1024 ** 2)) if torch.cuda.is_available() else 0.0
         peak_mb = float(torch.cuda.max_memory_allocated() / (1024 ** 2)) if torch.cuda.is_available() else 0.0
@@ -1195,6 +1355,9 @@ class TensorMMUEngine:
             "cuda_peak_mb": round(peak_mb, 2),
             "vm_mode": self.vm_mode,
             "tlb_slots": self.tlb_slots,
+            "initial_tlb_slots": self.initial_tlb_slots,
+            "vram_pressure_reclaims": self.vram_pressure_reclaims,
+            "last_vram_reclaim": self.last_vram_reclaim,
             "l2_slots": l2_slots,
             "l2_wina_active": l2_wina_active,
             "l2_wina_ratio": l2_wina_ratio,
@@ -1572,7 +1735,7 @@ class TensorMMUEngine:
                     hit_mtp_kv_cpu = hit_entry.mtp_kv_cpu
                     hit_dflash_kv_cpu = hit_entry.dflash_kv_cpu
 
-                # If this prompt exceeds the pre-allocated CUDA-Graph KV slab (or free VRAM is tight before a large cold prefill),
+                # If this prompt exceeds the pre-allocated CUDA-Graph KV slab (or free VRAM is tight before a cold prefill),
                 # release the stale static KV slab BEFORE `base_trunk` runs (`bind_prefill_cache` reallocates it afterward anyway!).
                 runner_pre = (
                     None
@@ -1581,7 +1744,7 @@ class TensorMMUEngine:
                 )
                 if runner_pre is not None and runner_pre.max_seq_cap > 0 and dev.type == "cuda":
                     need_pre_release = (seq_len_p + 256) > runner_pre.max_seq_cap
-                    if not need_pre_release and (seq_len_p - start_offset) >= 4096:
+                    if not need_pre_release and (seq_len_p - start_offset) >= 512:
                         try:
                             free_vram_b, _ = torch.cuda.mem_get_info(dev)
                             need_pre_release = int(free_vram_b) < 2200 * (1024 ** 2)
@@ -1596,6 +1759,20 @@ class TensorMMUEngine:
                         else:
                             runner_pre.release()
                         torch.cuda.empty_cache()
+
+                # Proactively adapt prefill chunk size to live free VRAM so tight GPUs (e.g. shared 16 GB RTX 5060 Ti)
+                # never spike 2+ GiB of grouped-MoE / attention activation scratch on a single 4096-token chunk.
+                if dev.type == "cuda" and torch.cuda.is_available():
+                    try:
+                        free_now_mb = torch.cuda.mem_get_info(dev)[0] / (1024.0 ** 2)
+                        if free_now_mb < 1024.0:
+                            prefill_chunk = min(prefill_chunk, 256)
+                        elif free_now_mb < 2048.0:
+                            prefill_chunk = min(prefill_chunk, 512)
+                        elif free_now_mb < 3584.0:
+                            prefill_chunk = min(prefill_chunk, 1024)
+                    except Exception:
+                        pass
 
                 if mtp_active:
                     assert self.native_mtp is not None
@@ -1646,127 +1823,165 @@ class TensorMMUEngine:
                         _q4_mixer_hook = hc_mixer_mod.register_forward_pre_hook(_cap_pre_mixer)
 
                 use_unpadded_causal = int(prompt_ids.shape[0]) == 1
-                p_start = start_offset
                 try:
-                    while p_start < seq_len_p:
-                        if cancel_event is not None and cancel_event.is_set():
-                            prefill_cancelled = True
+                    for _prefill_attempt in range(4):
+                        p_start = start_offset
+                        ckpt_cursor = 0
+                        pending_interior_ckpts = []
+                        rolling_tail = h_prev_tail_gpu
+                        rolling_mtp_tail = None
+                        try:
+                            while p_start < seq_len_p:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    prefill_cancelled = True
+                                    break
+                                while ckpt_cursor < len(ckpt_schedule) and ckpt_schedule[ckpt_cursor][0] <= p_start:
+                                    ckpt_cursor += 1
+                                next_ckpt_pos = ckpt_schedule[ckpt_cursor][0] if ckpt_cursor < len(ckpt_schedule) else 0
+                                next_ckpt_pin = ckpt_schedule[ckpt_cursor][1] if ckpt_cursor < len(ckpt_schedule) else False
+                                p_end = min(seq_len_p, p_start + prefill_chunk)
+                                if next_ckpt_pos > p_start and next_ckpt_pos < p_end:
+                                    p_end = next_ckpt_pos
+                                df_keep_s = p_end
+                                if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None:
+                                    d_win = self.dflash_drafter.max_sliding_window
+                                    if d_win <= 0:
+                                        df_keep_s = p_start
+                                    else:
+                                        df_keep_s = max(p_start, seq_len_p - d_win)
+                                        if admit_prefix_cache and next_ckpt_pos >= self.radix_cache.min_tokens and p_end <= next_ckpt_pos:
+                                            df_keep_s = min(df_keep_s, max(p_start, next_ckpt_pos - d_win))
+                                    if df_keep_s < p_end:
+                                        dflash_hooks.arm(rel_start=df_keep_s - p_start)
+                                    else:
+                                        dflash_hooks.disarm()
+                                _q4_mixer_cap[0] = None
+                                if multimodal_bundle is not None:
+                                    lm_trunk = getattr(base_trunk, "language_model", base_trunk)
+                                    chunk_embeds = multimodal_bundle.inputs_embeds[:, p_start:p_end, :]
+                                    chunk_pos = (
+                                        multimodal_bundle.position_ids_3d[:, :, p_start:p_end]
+                                        if multimodal_bundle.position_ids_3d.ndim == 3
+                                        else multimodal_bundle.position_ids_3d[:, p_start:p_end]
+                                    )
+                                    mm_fwd_kwargs: Dict[str, Any] = {
+                                        "input_ids": None,
+                                        "inputs_embeds": chunk_embeds,
+                                        "position_ids": chunk_pos,
+                                        "attention_mask": None if use_unpadded_causal else p_mask[:, :p_end],
+                                        "past_key_values": pkv,
+                                        "use_cache": True,
+                                    }
+                                    if getattr(getattr(lm_trunk, "config", None), "ple_layer_ids", None):
+                                        mm_fwd_kwargs["ple_input_ids"] = prompt_ids[:, p_start:p_end]
+                                    if multimodal_bundle.per_layer_inputs is not None:
+                                        mm_fwd_kwargs["per_layer_inputs"] = multimodal_bundle.per_layer_inputs[:, p_start:p_end, :, :]
+                                    c_out = lm_trunk(**mm_fwd_kwargs)
+                                else:
+                                    c_out = base_trunk(
+                                        input_ids=prompt_ids[:, p_start:p_end],
+                                        attention_mask=None if use_unpadded_causal else p_mask[:, :p_end],
+                                        past_key_values=pkv,
+                                        use_cache=True,
+                                    )
+                                pkv = c_out.past_key_values
+                                c_h = c_out.last_hidden_state
+                                del c_out
+
+                                if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None and dflash_hooks.enabled:
+                                    aux_chunk = dflash_hooks.pop_concat()
+                                    dflash_hooks.disarm()
+                                    if aux_chunk is not None:
+                                        self.dflash_drafter.commit_target_context(aux_chunk, start_pos=df_keep_s)
+                                        del aux_chunk
+
+                                c_h_mtp = _q4_mixer_cap[0] if (mtp_is_q4 and _q4_mixer_cap[0] is not None) else c_h
+                                _q4_mixer_cap[0] = None
+
+                                if mtp_active:
+                                    assert self.native_mtp is not None
+                                    if mtp_is_q4:
+                                        prev_last_1 = (
+                                            rolling_mtp_tail[:, -1:, :]
+                                            if rolling_mtp_tail is not None
+                                            else (c_h_mtp[:, :1, :] if p_start > 0 else None)
+                                        )
+                                        self.native_mtp.append_streaming_prefill_chunk(
+                                            full_input_ids=prompt_ids,
+                                            h_prev_last_gpu=prev_last_1,
+                                            h_chunk_gpu=c_h_mtp,
+                                            p_start=p_start,
+                                            p_end=p_end,
+                                        )
+                                        rolling_mtp_tail = c_h_mtp[:, -1:, :].clone()
+                                    else:
+                                        prev_last_1 = rolling_tail[:, -1:, :] if rolling_tail is not None else None
+                                        self.native_mtp.append_streaming_prefill_chunk(
+                                            full_input_ids=prompt_ids,
+                                            h_prev_last_gpu=prev_last_1,
+                                            h_chunk_gpu=c_h,
+                                            p_start=p_start,
+                                            p_end=p_end,
+                                        )
+
+                                if rolling_tail is None or int(c_h.shape[1]) >= 8:
+                                    rolling_tail = c_h[:, -min(8, int(c_h.shape[1])) :, :].clone()
+                                else:
+                                    cat_t = torch.cat([rolling_tail, c_h], dim=1)
+                                    rolling_tail = cat_t[:, -min(8, int(cat_t.shape[1])) :, :].clone()
+                                    del cat_t
+                                del c_h, c_h_mtp
+
+                                if next_ckpt_pos > 0 and p_end == next_ckpt_pos and pkv is not None and rolling_tail is not None:
+                                    b_pkv = _clone_cache_tree_to_device(pkv, cpu_dev)
+                                    b_htail = rolling_tail.detach().to(device=cpu_dev, copy=True)
+                                    b_df = (
+                                        self.dflash_drafter.snapshot_kv_cpu(next_ckpt_pos)
+                                        if (dflash_active and self.dflash_drafter is not None)
+                                        else None
+                                    )
+                                    pending_interior_ckpts.append((next_ckpt_pos, next_ckpt_pin, b_pkv, b_htail, b_df))
+                                    ckpt_cursor += 1
+
+                                p_start = p_end
+                                if (
+                                    dev.type == "cuda"
+                                    and p_start < seq_len_p
+                                    and (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)) > 768 * (1024 ** 2)
+                                ):
+                                    torch.cuda.empty_cache()
                             break
-                        while ckpt_cursor < len(ckpt_schedule) and ckpt_schedule[ckpt_cursor][0] <= p_start:
-                            ckpt_cursor += 1
-                        next_ckpt_pos = ckpt_schedule[ckpt_cursor][0] if ckpt_cursor < len(ckpt_schedule) else 0
-                        next_ckpt_pin = ckpt_schedule[ckpt_cursor][1] if ckpt_cursor < len(ckpt_schedule) else False
-                        p_end = min(seq_len_p, p_start + prefill_chunk)
-                        if next_ckpt_pos > p_start and next_ckpt_pos < p_end:
-                            p_end = next_ckpt_pos
-                        df_keep_s = p_end
-                        if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None:
-                            d_win = self.dflash_drafter.max_sliding_window
-                            if d_win <= 0:
-                                df_keep_s = p_start
-                            else:
-                                df_keep_s = max(p_start, seq_len_p - d_win)
-                                if admit_prefix_cache and next_ckpt_pos >= self.radix_cache.min_tokens and p_end <= next_ckpt_pos:
-                                    df_keep_s = min(df_keep_s, max(p_start, next_ckpt_pos - d_win))
-                            if df_keep_s < p_end:
-                                dflash_hooks.arm(rel_start=df_keep_s - p_start)
-                            else:
+                        except Exception as oom_exc:
+                            if not is_cuda_oom_error(oom_exc) or _prefill_attempt >= 3:
+                                raise
+                            if dflash_hooks is not None:
                                 dflash_hooks.disarm()
-                        _q4_mixer_cap[0] = None
-                        if multimodal_bundle is not None:
-                            lm_trunk = getattr(base_trunk, "language_model", base_trunk)
-                            chunk_embeds = multimodal_bundle.inputs_embeds[:, p_start:p_end, :]
-                            chunk_pos = (
-                                multimodal_bundle.position_ids_3d[:, :, p_start:p_end]
-                                if multimodal_bundle.position_ids_3d.ndim == 3
-                                else multimodal_bundle.position_ids_3d[:, p_start:p_end]
+                            _q4_mixer_cap[0] = None
+                            pkv = None
+                            rolling_tail = None
+                            rolling_mtp_tail = None
+                            pending_interior_ckpts = []
+                            old_chunk = prefill_chunk
+                            prefill_chunk = max(64, prefill_chunk // 2)
+                            self.reclaim_vram_under_pressure(
+                                level=_prefill_attempt + 1,
+                                reason=f"prefill_oom_seq{seq_len_p}_chunk{old_chunk}->{prefill_chunk}",
                             )
-                            mm_fwd_kwargs: Dict[str, Any] = {
-                                "input_ids": None,
-                                "inputs_embeds": chunk_embeds,
-                                "position_ids": chunk_pos,
-                                "attention_mask": None if use_unpadded_causal else p_mask[:, :p_end],
-                                "past_key_values": pkv,
-                                "use_cache": True,
-                            }
-                            if getattr(getattr(lm_trunk, "config", None), "ple_layer_ids", None):
-                                mm_fwd_kwargs["ple_input_ids"] = prompt_ids[:, p_start:p_end]
-                            if multimodal_bundle.per_layer_inputs is not None:
-                                mm_fwd_kwargs["per_layer_inputs"] = multimodal_bundle.per_layer_inputs[:, p_start:p_end, :, :]
-                            c_out = lm_trunk(**mm_fwd_kwargs)
-                        else:
-                            c_out = base_trunk(
-                                input_ids=prompt_ids[:, p_start:p_end],
-                                attention_mask=None if use_unpadded_causal else p_mask[:, :p_end],
-                                past_key_values=pkv,
-                                use_cache=True,
-                            )
-                        pkv = c_out.past_key_values
-                        c_h = c_out.last_hidden_state
-                        del c_out
-
-                        if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None and dflash_hooks.enabled:
-                            aux_chunk = dflash_hooks.pop_concat()
-                            dflash_hooks.disarm()
-                            if aux_chunk is not None:
-                                self.dflash_drafter.commit_target_context(aux_chunk, start_pos=df_keep_s)
-                                del aux_chunk
-
-                        c_h_mtp = _q4_mixer_cap[0] if (mtp_is_q4 and _q4_mixer_cap[0] is not None) else c_h
-                        _q4_mixer_cap[0] = None
-
-                        if mtp_active:
-                            assert self.native_mtp is not None
-                            if mtp_is_q4:
-                                prev_last_1 = (
-                                    rolling_mtp_tail[:, -1:, :]
-                                    if rolling_mtp_tail is not None
-                                    else (c_h_mtp[:, :1, :] if p_start > 0 else None)
+                            if hit_entry is not None:
+                                pkv = hit_entry.materialize_pkv(dev)
+                                h_prev_tail_gpu = hit_entry.h_tail_cpu.to(device=dev)
+                            if mtp_active and self.native_mtp is not None:
+                                self.native_mtp.prepare_streaming_prefill(
+                                    total_prompt_len=seq_len_p,
+                                    start_offset=start_offset,
+                                    kv_cpu_snap=hit_mtp_kv_cpu,
                                 )
-                                self.native_mtp.append_streaming_prefill_chunk(
-                                    full_input_ids=prompt_ids,
-                                    h_prev_last_gpu=prev_last_1,
-                                    h_chunk_gpu=c_h_mtp,
-                                    p_start=p_start,
-                                    p_end=p_end,
+                            if dflash_active and self.dflash_drafter is not None:
+                                self.dflash_drafter.prepare_streaming_prefill(
+                                    total_prompt_len=seq_len_p,
+                                    start_offset=start_offset,
+                                    kv_cpu_snap=hit_dflash_kv_cpu,
                                 )
-                                rolling_mtp_tail = c_h_mtp[:, -1:, :].clone()
-                            else:
-                                prev_last_1 = rolling_tail[:, -1:, :] if rolling_tail is not None else None
-                                self.native_mtp.append_streaming_prefill_chunk(
-                                    full_input_ids=prompt_ids,
-                                    h_prev_last_gpu=prev_last_1,
-                                    h_chunk_gpu=c_h,
-                                    p_start=p_start,
-                                    p_end=p_end,
-                                )
-
-                        if rolling_tail is None or int(c_h.shape[1]) >= 8:
-                            rolling_tail = c_h[:, -min(8, int(c_h.shape[1])) :, :].clone()
-                        else:
-                            cat_t = torch.cat([rolling_tail, c_h], dim=1)
-                            rolling_tail = cat_t[:, -min(8, int(cat_t.shape[1])) :, :].clone()
-                            del cat_t
-                        del c_h, c_h_mtp
-
-                        if next_ckpt_pos > 0 and p_end == next_ckpt_pos and pkv is not None and rolling_tail is not None:
-                            b_pkv = _clone_cache_tree_to_device(pkv, cpu_dev)
-                            b_htail = rolling_tail.detach().to(device=cpu_dev, copy=True)
-                            b_df = (
-                                self.dflash_drafter.snapshot_kv_cpu(next_ckpt_pos)
-                                if (dflash_active and self.dflash_drafter is not None)
-                                else None
-                            )
-                            pending_interior_ckpts.append((next_ckpt_pos, next_ckpt_pin, b_pkv, b_htail, b_df))
-                            ckpt_cursor += 1
-
-                        p_start = p_end
-                        if (
-                            dev.type == "cuda"
-                            and p_start < seq_len_p
-                            and (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)) > 768 * (1024 ** 2)
-                        ):
-                            torch.cuda.empty_cache()
                 finally:
                     if _q4_mixer_hook is not None:
                         _q4_mixer_hook.remove()
@@ -1988,13 +2203,19 @@ class TensorMMUEngine:
             )
             runner_bound = False
             if finish_reason != "stop" and runner is not None and runner.is_supported:
-                runner_bound = runner.bind_prefill_cache(
-                    pkv,
-                    seq_len=int(prompt_ids.shape[1]),
-                    max_total_len=max_total_len,
-                    evict_source=True,
-                    rope_delta=rope_delta,
-                )
+                try:
+                    runner_bound = runner.bind_prefill_cache(
+                        pkv,
+                        seq_len=int(prompt_ids.shape[1]),
+                        max_total_len=max_total_len,
+                        evict_source=True,
+                        rope_delta=rope_delta,
+                    )
+                except Exception as bind_exc:
+                    if not is_cuda_oom_error(bind_exc):
+                        raise
+                    self.reclaim_vram_under_pressure(level=2, reason="bind_kv_oom")
+                    runner_bound = False
                 if runner_bound:
                     pkv = None
                     if dflash_hooks is not None:
@@ -2136,14 +2357,23 @@ class TensorMMUEngine:
                                 pld_bonus = (
                                     5.5 if matched_n >= 5 else (4.25 if matched_n == 4 else (3.25 if matched_n >= 3 else 0.0))
                                 ) if cand_pld else 0.0
-                                draft_toks = self.dflash_drafter.draft_block(
-                                    anchor_tok_id=last_tok,
-                                    max_draft_tokens=dflash_k_req,
-                                    step0_bitmask_gpu=step0_bm_gpu,
-                                    pld_hint_ids=cand_pld if pld_bonus > 0.0 else None,
-                                    pld_logit_bonus=pld_bonus,
-                                    enable_survival_gate=self.dflash_drafter.survival_gate_enabled,
-                                )
+                                try:
+                                    draft_toks = self.dflash_drafter.draft_block(
+                                        anchor_tok_id=last_tok,
+                                        max_draft_tokens=dflash_k_req,
+                                        step0_bitmask_gpu=step0_bm_gpu,
+                                        pld_hint_ids=cand_pld if pld_bonus > 0.0 else None,
+                                        pld_logit_bonus=pld_bonus,
+                                        enable_survival_gate=self.dflash_drafter.survival_gate_enabled,
+                                    )
+                                except Exception as df_exc:
+                                    if not is_cuda_oom_error(df_exc):
+                                        raise
+                                    dflash_active = False
+                                    draft_toks = []
+                                    self.reclaim_vram_under_pressure(
+                                        level=1, reason="dflash_draft_oom", preserve_graph_runner=True
+                                    )
                                 if draft_toks:
                                     draft_source = "dflash"
                     elif eff_draft_mode == "mtp_only":
@@ -2188,13 +2418,22 @@ class TensorMMUEngine:
                                 pld_bonus = (
                                     5.5 if matched_n >= 5 else (4.25 if matched_n == 4 else (3.25 if matched_n >= 3 else 0.0))
                                 ) if cand_pld else 0.0
-                                draft_toks = self.dflash_drafter.draft_block(
-                                    anchor_tok_id=last_tok,
-                                    max_draft_tokens=k_df,
-                                    step0_bitmask_gpu=step0_bm_gpu,
-                                    pld_hint_ids=cand_pld if pld_bonus > 0.0 else None,
-                                    pld_logit_bonus=pld_bonus,
-                                )
+                                try:
+                                    draft_toks = self.dflash_drafter.draft_block(
+                                        anchor_tok_id=last_tok,
+                                        max_draft_tokens=k_df,
+                                        step0_bitmask_gpu=step0_bm_gpu,
+                                        pld_hint_ids=cand_pld if pld_bonus > 0.0 else None,
+                                        pld_logit_bonus=pld_bonus,
+                                    )
+                                except Exception as df_exc:
+                                    if not is_cuda_oom_error(df_exc):
+                                        raise
+                                    dflash_active = False
+                                    draft_toks = []
+                                    self.reclaim_vram_under_pressure(
+                                        level=1, reason="dflash_draft_oom", preserve_graph_runner=True
+                                    )
                                 if draft_toks:
                                     draft_source = "dflash"
                         else:
@@ -2293,41 +2532,77 @@ class TensorMMUEngine:
                 step_logits_gpu: Optional[torch.Tensor] = None
                 eager_aux_step: Optional[torch.Tensor] = None
                 if use_graph_step:
-                    pred_ids_graph, h_step_all, step_logits_gpu = runner.step(
-                        [last_tok, *draft_toks], return_logits=not step_fast_greedy
-                    )
+                    try:
+                        pred_ids_graph, h_step_all, step_logits_gpu = runner.step(
+                            [last_tok, *draft_toks], return_logits=not step_fast_greedy
+                        )
+                    except Exception as step_exc:
+                        if not is_cuda_oom_error(step_exc):
+                            raise
+                        self.reclaim_vram_under_pressure(
+                            level=2,
+                            reason=f"decode_graph_step_oom_M{M}",
+                            preserve_graph_runner=True,
+                        )
+                        draft_toks = []
+                        draft_source = "none"
+                        K = 0
+                        M = 1
+                        if step_bitmasks_gpu is not None:
+                            step_bitmasks_gpu = step_bitmasks_gpu[:1]
+                        pred_ids_graph, h_step_all, step_logits_gpu = runner.step(
+                            [last_tok], return_logits=not step_fast_greedy
+                        )
                     forward_steps += 1
                 else:
                     assert ones_mask_buf is not None
                     cache_len = len(seq_ids) - 1
-                    step_ids = torch.tensor([[last_tok, *draft_toks]], dtype=torch.long, device=dev)
-                    cur_mask = ones_mask_buf[:, : cache_len + M]
+                    for _eager_attempt in range(2):
+                        step_ids = torch.tensor([[last_tok, *draft_toks]], dtype=torch.long, device=dev)
+                        cur_mask = ones_mask_buf[:, : cache_len + M]
 
-                    if K > 0:
-                        from runtime.qwen3_next_kernels import prepare_hybrid_cache_for_speculative_step
+                        if K > 0:
+                            from runtime.qwen3_next_kernels import prepare_hybrid_cache_for_speculative_step
 
-                        prepare_hybrid_cache_for_speculative_step(pkv, K)
+                            prepare_hybrid_cache_for_speculative_step(pkv, K)
 
-                    if dflash_active and dflash_hooks is not None:
-                        dflash_hooks.arm(0)
-                    eager_fwd_kwargs: Dict[str, Any] = {
-                        "input_ids": step_ids,
-                        "attention_mask": cur_mask,
-                        "past_key_values": pkv,
-                        "use_cache": True,
-                    }
-                    if rope_delta != 0:
-                        pos_1d = torch.arange(
-                            cache_len + rope_delta,
-                            cache_len + rope_delta + M,
-                            dtype=torch.long,
-                            device=dev,
-                        ).unsqueeze(0)
-                        if multimodal_bundle is not None and multimodal_bundle.position_ids_3d.ndim == 3:
-                            eager_fwd_kwargs["position_ids"] = pos_1d.unsqueeze(0).expand(3, -1, -1)
-                        else:
-                            eager_fwd_kwargs["position_ids"] = pos_1d
-                    out = self.model(**eager_fwd_kwargs)
+                        if dflash_active and dflash_hooks is not None:
+                            dflash_hooks.arm(0)
+                        eager_fwd_kwargs: Dict[str, Any] = {
+                            "input_ids": step_ids,
+                            "attention_mask": cur_mask,
+                            "past_key_values": pkv,
+                            "use_cache": True,
+                        }
+                        if rope_delta != 0:
+                            pos_1d = torch.arange(
+                                cache_len + rope_delta,
+                                cache_len + rope_delta + M,
+                                dtype=torch.long,
+                                device=dev,
+                            ).unsqueeze(0)
+                            if multimodal_bundle is not None and multimodal_bundle.position_ids_3d.ndim == 3:
+                                eager_fwd_kwargs["position_ids"] = pos_1d.unsqueeze(0).expand(3, -1, -1)
+                            else:
+                                eager_fwd_kwargs["position_ids"] = pos_1d
+                        try:
+                            out = self.model(**eager_fwd_kwargs)
+                            break
+                        except Exception as eager_exc:
+                            if not is_cuda_oom_error(eager_exc) or _eager_attempt >= 1:
+                                raise
+                            if dflash_hooks is not None:
+                                dflash_hooks.disarm()
+                            self.reclaim_vram_under_pressure(
+                                level=2,
+                                reason=f"eager_decode_oom_M{M}",
+                            )
+                            draft_toks = []
+                            draft_source = "none"
+                            K = 0
+                            M = 1
+                            if step_bitmasks_gpu is not None:
+                                step_bitmasks_gpu = step_bitmasks_gpu[:1]
                     pkv = out.past_key_values
                     forward_steps += 1
                     if dflash_active and dflash_hooks is not None and dflash_hooks.enabled:
@@ -2659,6 +2934,9 @@ class TensorMMUEngine:
             "pcie_mb_per_token": round(stats.pcie_mb_per_token, 2),
             "cuda_allocated_mb": round(alloc_mb, 1),
             "tlb_slots": self.tlb_slots,
+            "initial_tlb_slots": self.initial_tlb_slots,
+            "vram_pressure_reclaims": self.vram_pressure_reclaims,
+            "last_vram_reclaim": self.last_vram_reclaim,
             "vm_mode": self.vm_mode,
             "draft_mode": self.draft_mode,
             "gdn_in_proj_dtype": get_gdn_in_proj_dtype(),
