@@ -44,6 +44,7 @@ class MultimodalPrefillBundle:
     radix_key_ids: List[int]          # length-L key list with SHA-256 image-specific negative pseudo-IDs
     num_images: int
     num_image_tokens: int
+    per_layer_inputs: Optional[torch.Tensor] = None  # [1, L, num_layers, ple_dim] for Gemma-4 E4B/E2B
 
 
 def messages_have_images(messages: Sequence[Dict[str, Any]]) -> bool:
@@ -235,9 +236,9 @@ def _extract_or_load_vision_state_dict(
                     index_path = cand
             elif repo_id:
                 index_path = hf_hub_download(repo_id=repo_id, filename="model.safetensors.index.json")
-        except Exception as exc:
-            print(f"[VisionSidecar] Could not resolve safetensors index for '{repo_id or source_model}': {exc}", flush=True)
-            return None
+        except Exception:
+            # Single-shard checkpoints (e.g. `google/gemma-4-E4B-it`) have no index.json; fall through to `model.safetensors`
+            index_path = ""
 
     if not os.path.isfile(index_path):
         # Single-shard checkpoint fallback (e.g. `google/gemma-4-E4B-it` with `model.safetensors`)
@@ -804,6 +805,15 @@ class VisionSidecar:
         input_ids_list = [int(x) for x in input_ids_t[0].tolist()]
         radix_key_ids = build_radix_key_ids_with_images(input_ids_list, self.image_token_id, img_hashes)
 
+        # Precompute Gemma-4 E4B/E2B Per-Layer Inputs (`per_layer_inputs`) with image tokens masked to `pad_token_id`
+        per_layer_inputs: Optional[torch.Tensor] = None
+        if self.is_gemma4:
+            lm_trunk = getattr(m_inner, "language_model", m_inner)
+            if int(getattr(lm_trunk, "hidden_size_per_layer_input", 0) or 0) > 0 and hasattr(lm_trunk, "get_per_layer_inputs"):
+                pad_id = int(getattr(getattr(lm_trunk, "config", None), "pad_token_id", 0) or 0)
+                llm_ids = torch.where(img_mask_1d, torch.full_like(input_ids_t, pad_id), input_ids_t)
+                per_layer_inputs = lm_trunk.get_per_layer_inputs(llm_ids, None).to(device=self.device, dtype=self.dtype)
+
         return MultimodalPrefillBundle(
             input_ids=input_ids_t,
             inputs_embeds=inputs_embeds,
@@ -812,4 +822,5 @@ class VisionSidecar:
             radix_key_ids=radix_key_ids,
             num_images=len(pil_images),
             num_image_tokens=n_img_toks,
+            per_layer_inputs=per_layer_inputs,
         )

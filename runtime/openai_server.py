@@ -1686,6 +1686,8 @@ class TensorMMUEngine:
                             }
                             if getattr(getattr(lm_trunk, "config", None), "ple_layer_ids", None):
                                 mm_fwd_kwargs["ple_input_ids"] = prompt_ids[:, p_start:p_end]
+                            if multimodal_bundle.per_layer_inputs is not None:
+                                mm_fwd_kwargs["per_layer_inputs"] = multimodal_bundle.per_layer_inputs[:, p_start:p_end, :, :]
                             c_out = lm_trunk(**mm_fwd_kwargs)
                         else:
                             c_out = base_trunk(
