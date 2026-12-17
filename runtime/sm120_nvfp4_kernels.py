@@ -1031,7 +1031,9 @@ class NVFP4MoEDispatcher:
 
 
 class NVFP4Linear(nn.Module):
-    """Drop-in Blackwell `sm_120a` `NVFP4` (`e2m1` + `ue4m3` block-16) linear layer with CPU/non-sm120 fallback."""
+    """Drop-in Blackwell `sm_120a` `NVFP4` (`e2m1` + `ue4m3` block-16) linear layer with CUDA-Graph-safe scratch."""
+
+    _STATIC_MAX_M = 16
 
     def __init__(
         self,
@@ -1052,6 +1054,12 @@ class NVFP4Linear(nn.Module):
             self.register_buffer("bias", bias.detach().to(torch.bfloat16).contiguous())
         else:
             self.bias = None
+        self._sm120a_checked: bool = False
+        self._sm120a_ok: bool = False
+        self._kd: Optional[Dict[str, Any]] = None
+        self._buf_x_fp4: Optional[torch.Tensor] = None
+        self._buf_x_sc: Optional[torch.Tensor] = None
+        self._buf_x_rsc: Optional[torch.Tensor] = None
 
     @classmethod
     def from_linear(cls, linear: nn.Linear) -> "NVFP4Linear":
@@ -1065,22 +1073,64 @@ class NVFP4Linear(nn.Module):
             bias=linear.bias,
         )
 
+    @classmethod
+    def from_int8(
+        cls,
+        q_weight_i8: torch.Tensor,
+        scale: torch.Tensor,
+        in_features: int,
+        out_features: int,
+        bias: Optional[torch.Tensor] = None,
+        target_device: str = "cuda",
+    ) -> "NVFP4Linear":
+        """Load-time zero-recompile repack from INT8 cartridge weights (`[D_out, D_in]` + row scale) to NVFP4."""
+        dev = torch.device(target_device)
+        w_f32 = q_weight_i8.to(device=dev, dtype=torch.float32) * scale.to(device=dev, dtype=torch.float32)
+        q_fp4, scales_u8, tscale = quantize_to_nvfp4(w_f32)
+        del w_f32
+        bias_dev = bias.to(device=dev, dtype=torch.bfloat16) if bias is not None else None
+        return cls(
+            in_features=in_features,
+            out_features=out_features,
+            q_fp4=q_fp4,
+            scales_ue4m3=scales_u8,
+            tensor_scale=tscale,
+            bias=bias_dev,
+        )
+
+    def _ensure_sm120a_bound(self, dev: torch.device) -> bool:
+        if not self._sm120a_checked:
+            self._sm120a_checked = True
+            self._sm120a_ok = supports_sm120a_nvfp4(int(dev.index or 0))
+            if self._sm120a_ok:
+                self._kd = get_sm120_nvfp4_kernels(dev)
+                self._buf_x_fp4 = torch.empty((self._STATIC_MAX_M, self.in_features // 2), dtype=torch.uint8, device=dev)
+                self._buf_x_sc = torch.empty((self._STATIC_MAX_M, self.in_features // 16), dtype=torch.uint8, device=dev)
+                self._buf_x_rsc = torch.empty((self._STATIC_MAX_M,), dtype=torch.float32, device=dev)
+        return self._sm120a_ok
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         orig_dtype = x.dtype
         x_2d = x.reshape(-1, self.in_features)
         m = int(x_2d.shape[0])
 
-        if x_2d.is_cuda and supports_sm120a_nvfp4(int(x_2d.device.index or 0)):
-            x_bf = x_2d.to(torch.bfloat16).contiguous()
+        if x_2d.is_cuda and self._ensure_sm120a_bound(x_2d.device):
+            x_bf = x_2d if (x_2d.dtype == torch.bfloat16 and x_2d.is_contiguous()) else x_2d.to(torch.bfloat16).contiguous()
             dev = x_bf.device
-            kd = get_sm120_nvfp4_kernels(dev)
+            kd = self._kd
+            assert kd is not None
             libcuda = kd["_libcuda"]
             stream_h = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
 
-            x_fp4 = torch.empty((m, self.in_features // 2), dtype=torch.uint8, device=dev)
-            x_sc = torch.empty((m, self.in_features // 16), dtype=torch.uint8, device=dev)
-            x_rsc = torch.empty((m,), dtype=torch.float32, device=dev)
+            if m <= self._STATIC_MAX_M and self._buf_x_fp4 is not None:
+                x_fp4 = self._buf_x_fp4
+                x_sc = self._buf_x_sc
+                x_rsc = self._buf_x_rsc
+            else:
+                x_fp4 = torch.empty((m, self.in_features // 2), dtype=torch.uint8, device=dev)
+                x_sc = torch.empty((m, self.in_features // 16), dtype=torch.uint8, device=dev)
+                x_rsc = torch.empty((m,), dtype=torch.float32, device=dev)
             y_bf = torch.empty((m, self.out_features), dtype=torch.bfloat16, device=dev)
 
             p_x = ctypes.c_void_p(x_bf.data_ptr())
@@ -1133,7 +1183,8 @@ class NVFP4Linear(nn.Module):
             )
             if rc != 0:
                 raise RuntimeError(f"nvfp4_mma_linear_kernel failed ({rc})")
-            return y_bf.view(*orig_shape[:-1], self.out_features).to(dtype=orig_dtype)
+            out = y_bf.view(*orig_shape[:-1], self.out_features)
+            return out if out.dtype == orig_dtype else out.to(dtype=orig_dtype)
 
         # Reference dequant fallback for CPU or pre-Blackwell GPUs
         w_f = dequantize_from_nvfp4(self.q_fp4, self.scales_ue4m3, self.tensor_scale, dtype=x_2d.dtype)

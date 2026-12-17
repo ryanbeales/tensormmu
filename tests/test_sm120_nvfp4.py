@@ -59,6 +59,15 @@ class TestNVFP4QuantizationAndLayout(unittest.TestCase):
         cos = torch.nn.functional.cosine_similarity(y_ref.flatten(), y_nv.flatten(), dim=0).item()
         self.assertGreater(cos, 0.99)
 
+        # Verify load-time INT8 -> NVFP4 repack (`NVFP4Linear.from_int8`)
+        w_f = lin.weight.detach().float()
+        sc = (w_f.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-8)
+        q_i8 = torch.round(w_f / sc).clamp(-127, 127).to(torch.int8)
+        nv_i8 = NVFP4Linear.from_int8(q_i8, sc, 128, 64, bias=lin.bias, target_device="cpu")
+        y_nv_i8 = nv_i8(x)
+        cos_i8 = torch.nn.functional.cosine_similarity(y_ref.flatten(), y_nv_i8.flatten(), dim=0).item()
+        self.assertGreater(cos_i8, 0.99)
+
     def test_expert_page_layout_and_pack_roundtrip(self) -> None:
         torch.manual_seed(11)
         d_model, d_ffn = 256, 128

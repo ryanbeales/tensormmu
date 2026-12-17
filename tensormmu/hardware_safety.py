@@ -308,8 +308,8 @@ def _assess_manifest_fit(
     elif tie_emb and os.environ.get("TMMU_CPU_EMBED", "").strip() == "1":
         # Tied `embed_tokens` offloaded to CPU RAM + `lm_head` quantized to FP8/INT8 (50% of BF16 VRAM)
         core_disk_gb = max(0.0, core_disk_gb - (0.5 * embed_bytes / float(1024 ** 3)))
-    if os.environ.get("TMMU_SHARED_MLP_DTYPE", "").strip().lower() == "int4":
-        # Shared MLP (`mlp.gate/up/down`) re-packed from INT8 -> UINT4 (g=64) saves ~45% of shared MLP VRAM
+    if os.environ.get("TMMU_SHARED_MLP_DTYPE", "").strip().lower() in ("int4", "nvfp4"):
+        # Shared MLP (`mlp.gate/up/down`) re-packed from INT8 -> UINT4 (g=64) or NVFP4 (4.5 bpw) saves ~44% of shared MLP VRAM
         layers_meta_sm = manifest.get("layers", {})
         sm_i8_bytes = 0
         for lm in layers_meta_sm.values():

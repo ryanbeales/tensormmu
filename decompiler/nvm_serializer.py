@@ -2543,9 +2543,30 @@ def load_nvm_cartridge(
 
                 consumed = set()
                 shared_mlp_dt = os.environ.get("TMMU_SHARED_MLP_DTYPE", "").strip().lower()
+                _nvfp4_shared_ok = False
+                if shared_mlp_dt == "nvfp4" and dev.type == "cuda":
+                    from runtime.nvrtc_utils import supports_sm120a_nvfp4
+                    _nvfp4_shared_ok = supports_sm120a_nvfp4(int(dev.index or 0))
                 for q_rel, q_spec in quant_linears_meta.items():
                     if (
-                        shared_mlp_dt == "int4"
+                        shared_mlp_dt == "nvfp4"
+                        and _nvfp4_shared_ok
+                        and q_spec["quant_mode"] == "int8"
+                        and q_rel.startswith("mlp.")
+                        and (int(q_spec["in_features"]) & 63) == 0
+                    ):
+                        from runtime.sm120_nvfp4_kernels import NVFP4Linear
+
+                        qlin = NVFP4Linear.from_int8(
+                            q_weight_i8=layer_sd[f"{q_rel}.q_weight"],
+                            scale=layer_sd[f"{q_rel}.scale"],
+                            in_features=int(q_spec["in_features"]),
+                            out_features=int(q_spec["out_features"]),
+                            bias=layer_sd[f"{q_rel}.bias"] if q_spec["has_bias"] else None,
+                            target_device=str(dev),
+                        )
+                    elif (
+                        shared_mlp_dt in ("int4", "nvfp4")
                         and dev.type == "cuda"
                         and q_spec["quant_mode"] == "int8"
                         and q_rel.startswith("mlp.")
