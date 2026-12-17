@@ -467,22 +467,9 @@ extern "C" __global__ void nvfp4_mma_linear_kernel(
             b1 = __ldg(&x_u32[4 + sub]);
         }
 
-        uint32_t sfa = 0U;
-        uint32_t sfb = 0U;
-        if (sub < 2) {
-            uint8_t sa_r0_lo = (ws0_ptr != nullptr) ? __ldg(&ws0_ptr[s_off + sub]) : 0;
-            uint8_t sa_r1_lo = (ws1_ptr != nullptr) ? __ldg(&ws1_ptr[s_off + sub]) : 0;
-            uint8_t sa_r0_hi = (ws0_ptr != nullptr) ? __ldg(&ws0_ptr[s_off + sub + 2]) : 0;
-            uint8_t sa_r1_hi = (ws1_ptr != nullptr) ? __ldg(&ws1_ptr[s_off + sub + 2]) : 0;
-            sfa = (uint32_t)sa_r0_lo
-                | ((uint32_t)sa_r1_lo << 8)
-                | ((uint32_t)sa_r0_hi << 16)
-                | ((uint32_t)sa_r1_hi << 24);
-
-            uint8_t sb_lo = (xs_ptr != nullptr) ? __ldg(&xs_ptr[s_off + sub]) : 0;
-            uint8_t sb_hi = (xs_ptr != nullptr) ? __ldg(&xs_ptr[s_off + sub + 2]) : 0;
-            sfb = (uint32_t)sb_lo | ((uint32_t)sb_hi << 16);
-        }
+        const uint8_t* ws_sel = (sub == 0) ? ws0_ptr : ws1_ptr;
+        uint32_t sfa = (ws_sel != nullptr) ? __ldg((const uint32_t*)(ws_sel + s_off)) : 0U;
+        uint32_t sfb = (xs_ptr != nullptr) ? __ldg((const uint32_t*)(xs_ptr + s_off)) : 0U;
 
         mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
     }
@@ -590,14 +577,10 @@ extern "C" __global__ void nvfp4_moe_gate_up_act_kernel(
                 b0 = __ldg(&x_u32[sub]);
                 b1 = __ldg(&x_u32[4 + sub]);
             }
-            uint32_t sfb = 0U;
-            if (sub < 2 && xs_ptr != nullptr) {
-                sfb = (uint32_t)__ldg(&xs_ptr[s_off + sub])
-                    | ((uint32_t)__ldg(&xs_ptr[s_off + sub + 2]) << 16);
-            }
+            uint32_t sfb = (xs_ptr != nullptr) ? __ldg((const uint32_t*)(xs_ptr + s_off)) : 0U;
 
             // Gate projection
-            uint32_t a0 = 0U, a1 = 0U, a2 = 0U, a3 = 0U, sfa = 0U;
+            uint32_t a0 = 0U, a1 = 0U, a2 = 0U, a3 = 0U;
             if (r0 < d_ffn) {
                 const uint32_t* p0 = (const uint32_t*)(wg_q + (size_t)r0 * (size_t)half_d + byte_off);
                 a0 = __ldg(&p0[sub]);
@@ -608,17 +591,12 @@ extern "C" __global__ void nvfp4_moe_gate_up_act_kernel(
                 a1 = __ldg(&p1[sub]);
                 a3 = __ldg(&p1[4 + sub]);
             }
-            if (sub < 2) {
-                uint8_t s0l = (r0 < d_ffn) ? __ldg(&wg_s[(size_t)r0 * (size_t)sblks_d + s_off + sub]) : 0;
-                uint8_t s1l = (r1 < d_ffn) ? __ldg(&wg_s[(size_t)r1 * (size_t)sblks_d + s_off + sub]) : 0;
-                uint8_t s0h = (r0 < d_ffn) ? __ldg(&wg_s[(size_t)r0 * (size_t)sblks_d + s_off + sub + 2]) : 0;
-                uint8_t s1h = (r1 < d_ffn) ? __ldg(&wg_s[(size_t)r1 * (size_t)sblks_d + s_off + sub + 2]) : 0;
-                sfa = (uint32_t)s0l | ((uint32_t)s1l << 8) | ((uint32_t)s0h << 16) | ((uint32_t)s1h << 24);
-            }
+            const int r_sel = (sub == 0) ? r0 : r1;
+            uint32_t sfa = (r_sel < d_ffn) ? __ldg((const uint32_t*)(wg_s + (size_t)r_sel * (size_t)sblks_d + s_off)) : 0U;
             mma_m16n8k64_nvfp4(g0, g1, g2, g3, a0, a1, a2, a3, b0, b1, sfa, sfb);
 
             // Up projection
-            a0 = 0U; a1 = 0U; a2 = 0U; a3 = 0U; sfa = 0U;
+            a0 = 0U; a1 = 0U; a2 = 0U; a3 = 0U;
             if (r0 < d_ffn) {
                 const uint32_t* p0 = (const uint32_t*)(wu_q + (size_t)r0 * (size_t)half_d + byte_off);
                 a0 = __ldg(&p0[sub]);
@@ -629,13 +607,7 @@ extern "C" __global__ void nvfp4_moe_gate_up_act_kernel(
                 a1 = __ldg(&p1[sub]);
                 a3 = __ldg(&p1[4 + sub]);
             }
-            if (sub < 2) {
-                uint8_t s0l = (r0 < d_ffn) ? __ldg(&wu_s[(size_t)r0 * (size_t)sblks_d + s_off + sub]) : 0;
-                uint8_t s1l = (r1 < d_ffn) ? __ldg(&wu_s[(size_t)r1 * (size_t)sblks_d + s_off + sub]) : 0;
-                uint8_t s0h = (r0 < d_ffn) ? __ldg(&wu_s[(size_t)r0 * (size_t)sblks_d + s_off + sub + 2]) : 0;
-                uint8_t s1h = (r1 < d_ffn) ? __ldg(&wu_s[(size_t)r1 * (size_t)sblks_d + s_off + sub + 2]) : 0;
-                sfa = (uint32_t)s0l | ((uint32_t)s1l << 8) | ((uint32_t)s0h << 16) | ((uint32_t)s1h << 24);
-            }
+            sfa = (r_sel < d_ffn) ? __ldg((const uint32_t*)(wu_s + (size_t)r_sel * (size_t)sblks_d + s_off)) : 0U;
             mma_m16n8k64_nvfp4(u0, u1, u2, u3, a0, a1, a2, a3, b0, b1, sfa, sfb);
         }
 
@@ -721,7 +693,7 @@ extern "C" __global__ void nvfp4_moe_down_kernel(
             const int byte_off = kt << 5;
             const int s_off = kt << 2;
 
-            uint32_t a0 = 0U, a1 = 0U, a2 = 0U, a3 = 0U, sfa = 0U;
+            uint32_t a0 = 0U, a1 = 0U, a2 = 0U, a3 = 0U;
             if (r0 < d_model) {
                 const uint32_t* p0 = (const uint32_t*)(wd_q + (size_t)r0 * (size_t)half_i + byte_off);
                 a0 = __ldg(&p0[sub]);
@@ -732,24 +704,16 @@ extern "C" __global__ void nvfp4_moe_down_kernel(
                 a1 = __ldg(&p1[sub]);
                 a3 = __ldg(&p1[4 + sub]);
             }
-            if (sub < 2) {
-                uint8_t s0l = (r0 < d_model) ? __ldg(&wd_s[(size_t)r0 * (size_t)sblks_i + s_off + sub]) : 0;
-                uint8_t s1l = (r1 < d_model) ? __ldg(&wd_s[(size_t)r1 * (size_t)sblks_i + s_off + sub]) : 0;
-                uint8_t s0h = (r0 < d_model) ? __ldg(&wd_s[(size_t)r0 * (size_t)sblks_i + s_off + sub + 2]) : 0;
-                uint8_t s1h = (r1 < d_model) ? __ldg(&wd_s[(size_t)r1 * (size_t)sblks_i + s_off + sub + 2]) : 0;
-                sfa = (uint32_t)s0l | ((uint32_t)s1l << 8) | ((uint32_t)s0h << 16) | ((uint32_t)s1h << 24);
-            }
+            const int r_sel = (sub == 0) ? r0 : r1;
+            uint32_t sfa = (r_sel < d_model) ? __ldg((const uint32_t*)(wd_s + (size_t)r_sel * (size_t)sblks_i + s_off)) : 0U;
 
-            uint32_t b0 = 0U, b1 = 0U, sfb = 0U;
+            uint32_t b0 = 0U, b1 = 0U;
             if (z_ptr != nullptr) {
                 const uint32_t* z_u32 = (const uint32_t*)(z_ptr + byte_off);
                 b0 = __ldg(&z_u32[sub]);
                 b1 = __ldg(&z_u32[4 + sub]);
             }
-            if (sub < 2 && zs_ptr != nullptr) {
-                sfb = (uint32_t)__ldg(&zs_ptr[s_off + sub])
-                    | ((uint32_t)__ldg(&zs_ptr[s_off + sub + 2]) << 16);
-            }
+            uint32_t sfb = (zs_ptr != nullptr) ? __ldg((const uint32_t*)(zs_ptr + s_off)) : 0U;
             mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
         }
 
