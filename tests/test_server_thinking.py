@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from runtime.openai_server import _split_thinking_and_answer, _strip_known_special
+from runtime.openai_server import _AdaptiveDFlashController, _split_thinking_and_answer, _strip_known_special
 
 
 class _StubTokenizer:
@@ -73,6 +73,28 @@ class TestThinkingSplitting(unittest.TestCase):
         reasoning_tc, _, raw_tc = _split_thinking_and_answer([10, 11, 14, 15], tok)
         self.assertEqual(reasoning_tc, "checking weather")
         self.assertIn("<tool_call>", raw_tc)
+
+
+class TestAdaptiveDFlashController(unittest.TestCase):
+    def test_block_16_ladder_adapts_down_and_up(self) -> None:
+        ctrl = _AdaptiveDFlashController(max_block_size=16)
+        self.assertEqual(ctrl.ladder, (6, 8, 10, 12, 14, 16))
+        self.assertEqual(ctrl.b_cur, 8)
+
+        # Repeated low acceptance steps down from 8 -> 6
+        for _ in range(5):
+            ctrl.record_step(k_requested=ctrl.current_k, k_verified=ctrl.current_k, n_accepted=1)
+        self.assertEqual(ctrl.b_cur, 6)
+
+        # Exiting thinking immediately restores B=8
+        ctrl.on_exit_thinking()
+        self.assertEqual(ctrl.b_cur, 8)
+
+        # Repeated full acceptance surges up to B=16
+        for _ in range(15):
+            k = ctrl.current_k
+            ctrl.record_step(k_requested=k, k_verified=k, n_accepted=k)
+        self.assertEqual(ctrl.b_cur, 16)
 
 
 if __name__ == "__main__":

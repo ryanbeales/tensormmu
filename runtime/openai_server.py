@@ -1022,9 +1022,12 @@ class TensorMMUEngine:
                 self.dflash_drafter is not None
                 and self.draft_mode in ("dflash", "dflash_only", "two_tier")
                 and self.dflash_adaptive
-                and dflash_is_causal
             ):
-                if not os.environ.get("TMMU_DFLASH_BLOCK_SIZE", "").strip() and self.dflash_drafter.block_size < 12:
+                if (
+                    dflash_is_causal
+                    and not os.environ.get("TMMU_DFLASH_BLOCK_SIZE", "").strip()
+                    and self.dflash_drafter.block_size < 12
+                ):
                     self.dflash_drafter.set_block_size(12)
                 ladder_m = [b for b in (6, 8, 10, 12, 14, 16) if b <= self.dflash_drafter.block_size]
                 if self.dflash_drafter.block_size not in ladder_m:
@@ -2141,7 +2144,6 @@ class TensorMMUEngine:
                 and dflash_active
                 and self.dflash_drafter is not None
                 and self.dflash_drafter.block_size >= 8
-                and all(getattr(lyr, "is_causal", True) for lyr in self.dflash_drafter.layers)
             )
             dflash_ctrl = (
                 _AdaptiveDFlashController(max_block_size=self.dflash_drafter.block_size)
