@@ -1906,3 +1906,33 @@ class PhaseCQuantLinear(nn.Module):
         if self.bias is not None:
             y = y + self.bias
         return y.view(*orig_shape[:-1], self.out_features).to(orig_dtype)
+
+    def to_nvfp4(self) -> Any:
+        """Load-time zero-recompile repack of this `PhaseCQuantLinear` to Blackwell `sm_120a` `NVFP4Linear`."""
+        from runtime.sm120_nvfp4_kernels import NVFP4Linear, quantize_to_nvfp4
+
+        if self.in_features % 64 != 0:
+            raise ValueError(f"NVFP4 requires in_features % 64 == 0, got {self.in_features}")
+        dt = torch.float32
+        if self.quant_mode == "fp8":
+            w = self.q_weight.view(torch.float8_e4m3fn).to(dt) * self.scale.to(dt)
+        elif self.quant_mode == "int8":
+            w = self.q_weight.to(dt) * self.scale.to(dt)
+        else:
+            assert self.wmin is not None and self.lut_pool is not None
+            n_grp = self.wmin.shape[1]
+            q_bf = F.embedding(self.q_weight.to(torch.int32), self.lut_pool.lut_uint4).view(
+                self.out_features, n_grp, self.group_size
+            )
+            w = (q_bf.to(dt) * self.scale.to(dt) + self.wmin.to(dt)).view(self.out_features, self.d_pad)[
+                :, : self.in_features
+            ]
+        q_fp4, scales_u8, tscale = quantize_to_nvfp4(w)
+        return NVFP4Linear(
+            in_features=self.in_features,
+            out_features=self.out_features,
+            q_fp4=q_fp4,
+            scales_ue4m3=scales_u8,
+            tensor_scale=tscale,
+            bias=self.bias,
+        )

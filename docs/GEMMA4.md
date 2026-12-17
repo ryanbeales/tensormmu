@@ -2,7 +2,7 @@
 
 [**← Back to Main TensorMMU README**](../README.md) · [**Qwen4 Guide**](QWEN4.md) · [**Architecture Deep-Dive**](ARCHITECTURE.md)
 
-This guide covers how TensorMMU (`v0.6.8`) runs **`google/gemma-4-26B-A4B-it`** — with a dedicated walkthrough for deploying it on an **NVIDIA RTX 5060 Ti 16 GB (`sm_120`, Blackwell)** using `UINT3` L1 + `UINT3-WINA` L2 Zero-Copy paging, `RHT32-INT4` KV compression, and bidirectional `DFlash` speculative decoding (`z-lab/gemma-4-26B-A4B-it-DFlash`).
+This guide covers how TensorMMU (`v0.6.22`) runs **`google/gemma-4-26B-A4B-it`** (and dense **`google/gemma-4-E4B-it` / `E2B`**) — with a dedicated walkthrough for deploying `26B-A4B` on an **NVIDIA RTX 5060 Ti 16 GB (`sm_120`, Blackwell)** using `UINT3` L1 + `UINT3-WINA` L2 Zero-Copy paging, `RHT32-INT4` KV compression, bidirectional `DFlash` speculative decoding (`z-lab/gemma-4-26B-A4B-it-DFlash`), zero-recompile SigLIP vision & native audio, and automatic VRAM pressure relief.
 
 ---
 
@@ -59,9 +59,15 @@ Because all `128` experts/layer easily fit across `L1 VRAM + L2 Zero-Copy pinned
 | `PYTORCH_CUDA_ALLOC_CONF` | `max_split_size_mb:128,garbage_collection_threshold:0.75` | Reduces CUDA allocator fragmentation on 16 GB VRAM. |
 
 > [!TIP]
-> **16 GB VRAM Headroom (`TMMU_TLB_SLOTS`):** On a shared RTX 5060 Ti (e.g., `~13.5 / 15.48 GiB` free VRAM when another workload or desktop compositor uses ~2 GiB), auto-config selects `tlb_slots=78/128`. Once `z-lab/gemma-4-26B-A4B-it-DFlash` and CUDA Graphs allocate (`11.63 GiB` steady), less than `60 MiB` remains free, which can trigger a CUDA OOM during multi-turn `prefill_wina_stage` (~84 MiB) allocation. Setting **`TMMU_TLB_SLOTS=56`–`64`** on shared 16 GB cards (or **`72`–`80`** on dedicated headless 16 GB cards) reserves comfortable prefill and long-context headroom with minimal speed impact.
+> **16 GB VRAM Headroom (`TMMU_TLB_SLOTS`) & `v0.6.21` Auto-Recovery:** On a shared RTX 5060 Ti (e.g., `~13.5 / 15.48 GiB` free VRAM when another workload or desktop compositor uses ~2 GiB), auto-config selects `tlb_slots=78/128`. As of **`v0.6.21`**, TensorMMU includes **graceful VRAM pressure relief and automatic OOM recovery** (flushing prefix cache / staging buffers and retrying cleanly instead of crashing), and `v0.6.16` adds tied CPU embed + `FP8` `lm_head` and `TMMU_SHARED_MLP_DTYPE=int4`. Setting **`TMMU_TLB_SLOTS=56`–`64`** on shared 16 GB cards (or **`72`–`80`** on dedicated headless 16 GB cards) still gives the smoothest steady-state prefill and long-context headroom.
 
-### Gemma 4 Runtime Notes (`v0.6.5`–`v0.6.8`)
+### Gemma 4 Runtime Notes (`v0.6.5`–`v0.6.22`)
+- **1-Image GPU Micro-Batching (`v0.6.22`):** `VisionSidecar` encodes multi-image prompts 1 image at a time on GPU to keep peak SigLIP activation VRAM bounded on 16 GB cards.
+- **Graceful VRAM Pressure Relief & OOM Recovery (`v0.6.21`):** Automatic VRAM headroom checks, cache eviction, and OOM retry across the server, `MultiAgentBatcher`, and `VisionSidecar`.
+- **Zero-Recompile Native Audio (`v0.6.20`) & SigLIP Vision (`v0.6.17`, `v0.6.19`):** Supports OpenAI `input_audio` / `audio_url` (WAV/PCM16) and `image_url` / Anthropic `image` on existing `.tmmu` cartridges without recompiling, including single-shard `model.safetensors` fallback and Gemma-4-E4B multimodal `per_layer_inputs`.
+- **Tied CPU Embed + `FP8` `lm_head` & `INT4` Shared MLP (`v0.6.16`):** Reduces steady VRAM for `Gemma-4-26B-A4B-it` via `TMMU_SHARED_MLP_DTYPE=int4` and `FP8` `lm_head` support.
+- **Dense Gemma-4-E4B / E2B Full CUDA Graphs (`v0.6.9`–`v0.6.15`):** Full CUDA Graph decode with per-layer embeddings, shared KV layers, `all_resident` `ResidentW4MLP` (`uint4_vec16` load-time folding), chunked `INT8` `lm_head`, and 16-warp `phase_c_tlb_down_add_kernel`.
+- **Empty Thought-Block Stripping (`v0.6.14`):** Strips empty Gemma-4 `<|channel>thought<channel|>` blocks in both streaming and non-streaming responses.
 - **Bidirectional DFlash v1 Guard (`v0.6.7`):** `z-lab/gemma-4-26B-A4B-it-DFlash` uses bidirectional DFlash v1 (`is_causal=False`), which TensorMMU automatically detects via `dflash_is_causal` so draft graph capture handles both bidirectional DFlash v1 (Gemma 4) and causal DFlash2 (Qwen4).
 - **Zero-Sync RoPE inside CUDA Graphs (`v0.6.6`):** Bypasses Hugging Face's `@dynamic_rope_update` GPU→CPU sync during Gemma 4 CUDA Graph capture so decode stays in `full_graph` mode.
 - **`transformers 5.26+` Compatibility (`v0.6.5`):** Supports `Gemma4RMSNorm.variance_epsilon` and OOM-safe CPU fallback in `VisionSidecar`.

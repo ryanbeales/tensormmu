@@ -4,12 +4,12 @@
 
 > **Target Platforms:** Linux & Windows with NVIDIA GPUs (`sm_80+`: RTX 30/40/50-series, A10G, L4, L40S, A100, H100, H200, Blackwell). *(macOS/Metal is not targeted.)*
 
-Modern CPUs do not require an entire binary to fit in L1 cache before executing — they rely on an **MMU**, a **TLB**, and tiered memory (`L1 -> L2 -> RAM -> NVMe`). **TensorMMU** applies that exact architecture to Sparse Mixture-of-Experts (`MoE`) LLMs like **`Qwen/Qwen4-35B-A3B`**, **`google/gemma-4-26B-A4B-it`**, **`Qwen/Qwen3-Next-80B-A3B-Instruct`**, and **`Qwen/Qwen3.8-Flash-Next` (`167B`)**.
+Modern CPUs do not require an entire binary to fit in L1 cache before executing — they rely on an **MMU**, a **TLB**, and tiered memory (`L1 -> L2 -> RAM -> NVMe`). **TensorMMU** applies that exact architecture to Sparse Mixture-of-Experts (`MoE`) and hybrid LLMs like **`Qwen/Qwen4-35B-A3B`**, **`google/gemma-4-26B-A4B-it`**, **`google/gemma-4-E4B-it`**, **`Qwen/Qwen3-Next-80B-A3B-Instruct`**, and **`Qwen/Qwen3.8-Flash-Next` (`167B`)**.
 
 ### Why TensorMMU?
-- **100% GPU-Executed Tiered MoE (`L1 VRAM TLB -> L2 Zero-Copy DDR5 WINA -> L3 NVMe DMA`):** Runs every active expert on GPU SMs inside CUDA Graphs — no OOMs when weights exceed VRAM and no server-CPU `AVX-512` bottleneck on 2-channel consumer desktops.
-- **Precision-First Mixed Bit-Depth (`BF16`/`FP32` Core + Zero-VRAM `BF16` PLE):** Compiles directly from Hugging Face `.safetensors` (or pulls pre-compiled `.tmmu` cartridges), keeping `GatedDeltaNet` recurrent cores, routers, sparse-attention indexers, and `38–95 GiB` NVMe-mmap N-gram PLE tables unquantized while packing cold experts in `UINT4`/`UINT3` + `RHT64` Hadamard rotation.
-- **Agent-Ready Speed & Features Out of the Box:** Lossless greedy & stochastic (`temp > 0`) `DFlash`/`DFlash2` + `MTP` speculative decoding, `vAttention` zero-recapture growable `INT8`/`RHT32-INT4` KV caches, Radix prefix caching, CUDA-graphed multi-agent batching, zero-recompile `VisionSidecar` multimodal support, GPU JSON-schema bitmasking, and native OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) tool calling.
+- **100% GPU-Executed Tiered MoE (`L1 VRAM TLB -> L2 Zero-Copy DDR5 WINA -> L3 NVMe DMA`):** Runs every active expert on GPU SMs inside CUDA Graphs — with graceful VRAM pressure relief & automatic OOM recovery (`v0.6.21`) and no server-CPU `AVX-512` bottleneck on 2-channel consumer desktops.
+- **Precision-First Mixed Bit-Depth (`BF16`/`FP32` Core + Zero-VRAM `BF16` PLE):** Compiles directly from Hugging Face `.safetensors` (or pulls pre-compiled `.tmmu` cartridges), keeping `GatedDeltaNet` recurrent cores, routers, sparse-attention indexers, and `38–95 GiB` NVMe-mmap N-gram PLE tables unquantized while packing cold experts in `UINT4`/`UINT3` + `RHT64` Hadamard rotation (plus `ResidentW4MLP` `uint4_vec16` for dense `all_resident` cartridges like Gemma-4-E4B).
+- **Agent-Ready Speed & Multimodal Features Out of the Box:** Lossless greedy & stochastic (`temp > 0`) `DFlash`/`DFlash2` + `MTP` speculative decoding, `vAttention` zero-recapture growable `INT8`/`RHT32-INT4` KV caches, Radix prefix caching, CUDA-graphed multi-agent batching, zero-recompile `VisionSidecar` (Qwen4 & Gemma 4 SigLIP vision with 1-image GPU micro-batching + Gemma 4 native `input_audio` / `audio_url`), GPU JSON-schema bitmasking, and native OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) tool calling.
 
 ---
 
@@ -113,7 +113,7 @@ docker run --gpus all --shm-size=2g -p 8000:8000 \
 
 ### 4. Connect Coding Agents (Claude Code / OpenAI SDK)
 
-TensorMMU defaults to `max_tokens=32768` and `thinking_token_budget=6144` so reasoning never truncates tool-call JSON, and serves both Anthropic `/v1/messages` and OpenAI `/v1/chat/completions` (including multimodal `image` / `image_url` blocks):
+TensorMMU defaults to `max_tokens=32768` and `thinking_token_budget=6144` so reasoning never truncates tool-call JSON, and serves both Anthropic `/v1/messages` and OpenAI `/v1/chat/completions` (including multimodal `image` / `image_url` and Gemma 4 `input_audio` / `audio_url` blocks):
 
 ```bash
 # Claude Code / Anthropic SDK:

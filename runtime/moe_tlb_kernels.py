@@ -5334,3 +5334,10 @@ def launch_repack_u4_page_to_wina_q3_cuda(
     )
     if (r0 | r1) != 0:
         raise RuntimeError(f"launch_repack_u4_page_to_wina_q3_cuda failed: r=({r0}, {r1})")
+
+
+from runtime.sm120_nvfp4_kernels import (  # noqa: E402, F401
+    NVFP4ExpertPageLayout,
+    NVFP4MoEDispatcher,
+    pack_expert_to_nvfp4_page,
+)
