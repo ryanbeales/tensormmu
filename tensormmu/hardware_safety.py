@@ -363,7 +363,7 @@ def _assess_manifest_fit(
         from runtime.moe_tlb_kernels import WINAExpertPageLayout
 
         layer_l1_bits = resolve_layer_l1_bits(
-            cart_dir=cartridge_dir,
+            cart_dir=cart_dir,
             compiled_layer_indices=[int(i) for i in compiled_indices],
             layer_types=tc.get("layer_types"),
         )

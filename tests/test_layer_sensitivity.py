@@ -445,6 +445,29 @@ class TestLayerSensitivity(unittest.TestCase):
         self.assertTrue(torch.isfinite(y).all())
         moe.tlb_cache.release_l2_cache()
 
+    def test_assess_manifest_fit_mixed_l1_bits(self) -> None:
+        from tensormmu.hardware_safety import _assess_manifest_fit
+
+        manifest = {
+            "format_version": "nvm_moe_v1",
+            "compiled_layer_indices": [0, 1, 2, 3],
+            "num_total_layers": 4,
+            "expert_group_size": 64,
+            "layers": {
+                str(i): {"num_experts": 16, "d_model": 2048, "d_ffn": 512} for i in range(4)
+            },
+        }
+        raw_cfg = {"hidden_size": 2048, "moe_intermediate_size": 512, "num_experts": 16, "num_experts_per_tok": 4}
+        fit = _assess_manifest_fit(
+            manifest=manifest,
+            raw_cfg=raw_cfg,
+            model_label="test-moe",
+            disk_path=os.getcwd(),
+            device="cpu",
+            cart_dir=None,
+        )
+        self.assertIsNotNone(fit)
+
 
 if __name__ == "__main__":
     unittest.main()
