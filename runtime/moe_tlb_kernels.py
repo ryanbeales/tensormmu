@@ -5714,15 +5714,16 @@ class MoETLBLayerLauncher:
         src_slots: Optional[List[int]] = None,
         src_slots_gpu_ptr: int = 0,
         use_rht64: bool = False,
+        wina_layout_override: Optional[WINAExpertPageLayout] = None,
     ) -> None:
-        """Dequantizes `num_pages` WINA (`UINT3`/`UINT4`) pages directly into `BF16` `[B_e, 2*d_ffn, d_model]` & `[B_e, d_ffn, d_model]`."""
+        """Dequantizes `num_pages` WINA (`UINT2`/`UINT3`/`UINT4`) pages directly into `BF16` `[B_e, 2*d_ffn, d_model]` & `[B_e, d_ffn, d_model]`."""
         n_pg = int(num_pages)
-        if n_pg <= 0 or self.wina_layout is None:
+        wl = wina_layout_override if wina_layout_override is not None else self.wina_layout
+        if n_pg <= 0 or wl is None:
             return
         assert self._kd is not None and self.layout.group_size == 64
         libcuda = self._kd["libcuda"]
         stream_h = torch.cuda.current_stream(self.device)._as_parameter_
-        wl = self.wina_layout
         lay = self.layout
 
         slot_ptr_val = int(src_slots_gpu_ptr)

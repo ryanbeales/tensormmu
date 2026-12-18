@@ -1994,11 +1994,12 @@ class SparseMoETLBExperts(nn.Module):
         l2_wina_ptr = self.tlb_cache.l2_wina_dev_ptr
         l2_wina_pages = self.tlb_cache.l2_wina_pinned_pages
         wina_lay = self.tlb_cache.wina_layout
+        l2_wina_lay = self.tlb_cache.l2_wina_layout if self.tlb_cache.l2_wina_layout is not None else wina_lay
         has_l2_u4 = l2_dev_ptr != 0
-        has_l2_wina = l2_wina_ptr != 0 and l2_wina_pages is not None and wina_lay is not None
+        has_l2_wina = l2_wina_ptr != 0 and l2_wina_pages is not None and l2_wina_lay is not None
         n_exp = self.num_experts
         page_bytes = self.layout.page_bytes
-        extra_wina_bytes = wina_lay.page_bytes if has_l2_wina and wina_lay is not None else 0
+        extra_wina_bytes = l2_wina_lay.page_bytes if has_l2_wina and l2_wina_lay is not None else 0
 
         for c_start in range(0, T_total, PREFILL_MAX_CHUNK_TOKENS):
             c_end = min(T_total, c_start + PREFILL_MAX_CHUNK_TOKENS)
@@ -2089,8 +2090,8 @@ class SparseMoETLBExperts(nn.Module):
                         use_rht64=self.tlb_cache.rht64_enabled,
                     )
                 if wina_stage_spans:
-                    assert l2_wina_pages is not None and wina_lay is not None
-                    w_pg_b = wina_lay.page_bytes
+                    assert l2_wina_pages is not None and l2_wina_lay is not None
+                    w_pg_b = l2_wina_lay.page_bytes
                     need_wina_b = 32 * w_pg_b
                     if int(ws.prefill_wina_stage.numel()) < need_wina_b:
                         ws.prefill_wina_stage = torch.empty((need_wina_b,), dtype=torch.uint8, device=x_chunk.device)
@@ -2104,6 +2105,7 @@ class SparseMoETLBExperts(nn.Module):
                         wina_gpu_ptr=0,
                         host_wina_pages=l2_wina_pages,
                         stage_wina_2d=stage_wina_2d,
+                        wina_layout_override=l2_wina_lay,
                     )
 
             if need_simt:
@@ -2197,6 +2199,7 @@ class SparseMoETLBExperts(nn.Module):
         host_wina_pages: Optional[torch.Tensor] = None,
         stage_wina_2d: Optional[torch.Tensor] = None,
         use_rht64: bool = False,
+        wina_layout_override: Optional[Any] = None,
     ) -> None:
         """Executes grouped `UINT3`/`UINT4-WINA` prefill on `BF16` Tensor Cores (`torch.bmm`, ~5x faster than SIMT waves)."""
         assert self._cuda_launcher is not None
@@ -2256,6 +2259,7 @@ class SparseMoETLBExperts(nn.Module):
                     num_pages=B_e,
                     src_slots=mapped_slots,
                     use_rht64=use_rht64,
+                    wina_layout_override=wina_layout_override,
                 )
             else:
                 self._cuda_launcher.launch_dequant_wina_to_bf16(

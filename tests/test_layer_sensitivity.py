@@ -436,13 +436,20 @@ class TestLayerSensitivity(unittest.TestCase):
         self.assertLessEqual(int(moe.tlb_cache._cpu_slot_map[2].item()), -2)
         self.assertLessEqual(int(moe.tlb_cache._cpu_slot_map[3].item()), -2)
 
-        # Mixed decode step hitting BOTH UINT2 L1 (expert 0) and lossless UINT4 L2 (expert 2)
+        # Mixed decode (T=2) AND prefill (T=16) hitting BOTH UINT2 L1 (experts 0,1) and lossless UINT4 L2 (experts 2,3)
         x = torch.randn((2, D), device=dev, dtype=torch.bfloat16) * 0.5
         idx = torch.tensor([[0, 2], [1, 3]], device=dev, dtype=torch.int64)
         w = torch.tensor([[0.6, 0.4], [0.5, 0.5]], device=dev, dtype=torch.float32)
         y = moe(x, idx, w)
         self.assertEqual(tuple(y.shape), (2, D))
         self.assertTrue(torch.isfinite(y).all())
+
+        x16 = torch.randn((16, D), device=dev, dtype=torch.bfloat16) * 0.5
+        idx16 = torch.tensor([[0, 2], [1, 3]] * 8, device=dev, dtype=torch.int64)
+        w16 = torch.full((16, 2), 0.5, device=dev, dtype=torch.float32)
+        y16 = moe(x16, idx16, w16)
+        self.assertEqual(tuple(y16.shape), (16, D))
+        self.assertTrue(torch.isfinite(y16).all())
         moe.tlb_cache.release_l2_cache()
 
     def test_assess_manifest_fit_mixed_l1_bits(self) -> None:
