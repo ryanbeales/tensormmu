@@ -628,6 +628,9 @@ def calibrate_layer_sensitivity(
     os.environ["TMMU_L1_BITS"] = "4"
     os.environ[ENV_L1_MIXED_Q4_LAYERS] = "none"
     os.environ[ENV_L1_MIXED_Q2_LAYERS] = "none"
+    model = None
+    paged_layers = None
+    ref_logits_cpu = None
 
     try:
         # Pick conservative TLB slots if unspecified so UINT4 calibration never OOMs on 16–24 GB GPUs
@@ -760,6 +763,19 @@ def calibrate_layer_sensitivity(
         )
         return profile
     finally:
+        import gc
+
+        if isinstance(paged_layers, dict):
+            for _m in paged_layers.values():
+                if hasattr(_m, "release_tlb"):
+                    try:
+                        _m.release_tlb()
+                    except Exception:
+                        pass
+        del model, paged_layers, ref_logits_cpu
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if prev_l1_bits is None:
             os.environ.pop("TMMU_L1_BITS", None)
         else:

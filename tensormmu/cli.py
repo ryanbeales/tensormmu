@@ -264,6 +264,27 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                     force=args.force,
                     on_progress=lambda st, msg, pct: engine.set_bootstrap_state(st, detail=msg, progress_pct=pct),
                 )
+            if args.auto_calibrate_sensitivity and cart_to_load is not None:
+                from runtime.layer_sensitivity import (
+                    SENSITIVITY_PROFILE_FILENAME,
+                    calibrate_layer_sensitivity,
+                )
+
+                sens_path = os.path.join(cart_to_load, SENSITIVITY_PROFILE_FILENAME)
+                if not os.path.isfile(sens_path):
+                    engine.set_bootstrap_state(
+                        "calibrating",
+                        detail="Measuring per-layer UINT4/UINT3/UINT2 sensitivity profile...",
+                        progress_pct=15.0,
+                    )
+                    calibrate_layer_sensitivity(
+                        cart_dir=cart_to_load,
+                        device=args.device,
+                        num_samples=int(os.environ.get("TMMU_CALIBRATE_SAMPLES", "6")),
+                        seq_len=int(os.environ.get("TMMU_CALIBRATE_SEQ_LEN", "96")),
+                        page_storage=args.page_storage or "nvme_mmap",
+                        include_q2=True,
+                    )
             engine.load_cartridge(
                 nvm_dir=cart_to_load,
                 vm_mode=args.vm_mode,
@@ -498,6 +519,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--no-compile-if-missing", action="store_true", help="Do not download/compile if `--model` is not yet compiled.")
     p_srv.add_argument("--calibrate-drafter", action="store_true")
     p_srv.add_argument("--calibrate-lookahead", action="store_true")
+    p_srv.add_argument(
+        "--auto-calibrate-sensitivity",
+        action="store_true",
+        default=_env_bool("TMMU_AUTO_CALIBRATE_SENSITIVITY"),
+        help="Automatically run per-layer UINT4/UINT3/UINT2 sensitivity calibration once on startup if `layer_sensitivity.json` is missing.",
+    )
     p_srv.add_argument("--fail-livez-on-error", action="store_true", default=_env_bool("TMMU_FAIL_LIVEZ_ON_ERROR"), help="Return HTTP 500 on `/livez` if bootstrap fails so K8s restarts the pod.")
     p_srv.add_argument("--fail-fast", action="store_true", default=_env_bool("TMMU_FAIL_FAST"), help="Exit process immediately if bootstrap/safety check fails.")
     p_srv.add_argument("--force", action="store_true", default=_env_bool("TMMU_FORCE"), help="Override GPU/disk pre-flight safety block.")
