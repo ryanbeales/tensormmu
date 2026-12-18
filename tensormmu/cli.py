@@ -88,6 +88,12 @@ def pick_default_cartridge(checkpoints_dir: str) -> Optional[str]:
 def _cmd_check(args: argparse.Namespace) -> int:
     os.environ["TMMU_GDN_IN_PROJ_DTYPE"] = str(args.gdn_in_proj_dtype).strip().lower()
     os.environ["TMMU_KV_CACHE_DTYPE"] = str(args.kv_cache_dtype).strip().lower()
+    if getattr(args, "l1_mixed_q4_layers", None) is not None:
+        os.environ["TMMU_L1_MIXED_Q4_LAYERS"] = str(args.l1_mixed_q4_layers).strip()
+    if getattr(args, "l1_mixed_q2_layers", None) is not None:
+        os.environ["TMMU_L1_MIXED_Q2_LAYERS"] = str(args.l1_mixed_q2_layers).strip()
+    if getattr(args, "protect_rare_experts", None) is not None:
+        os.environ["TMMU_PROTECT_RARE_EXPERTS"] = "1" if args.protect_rare_experts else "0"
     target = args.target
     existing = find_existing_cartridge(target, checkpoints_dir=args.checkpoints_dir)
     if existing is not None:
@@ -154,12 +160,41 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
         return 1
 
 
+def _cmd_calibrate_sensitivity(args: argparse.Namespace) -> int:
+    from runtime.layer_sensitivity import calibrate_layer_sensitivity
+
+    existing = find_existing_cartridge(args.cartridge_dir, checkpoints_dir=args.checkpoints_dir)
+    target_dir = existing or args.cartridge_dir
+    try:
+        calibrate_layer_sensitivity(
+            cart_dir=target_dir,
+            device=args.device,
+            num_samples=args.samples,
+            seq_len=args.seq_len,
+            tlb_slots=args.tlb_slots,
+            q4_layers_recommended=args.q4_layers,
+            prompts_file=args.prompts_file,
+            page_storage=args.page_storage,
+            include_q2=args.include_q2,
+        )
+        return 0
+    except Exception as exc:
+        print(f"[TensorMMU ERROR] {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     os.environ["TMMU_L2_WINA_RATIO"] = str(max(0.20, min(1.0, float(args.l2_wina_ratio))))
     os.environ["TMMU_L2_WINA_BITS"] = str(3 if int(args.l2_wina_bits) == 3 else 4)
     os.environ["TMMU_COLD_DROP_WEIGHT"] = str(max(0.0, min(0.20, float(args.cold_drop_weight))))
     os.environ["TMMU_GDN_IN_PROJ_DTYPE"] = str(args.gdn_in_proj_dtype).strip().lower()
     os.environ["TMMU_KV_CACHE_DTYPE"] = str(args.kv_cache_dtype).strip().lower()
+    if getattr(args, "l1_mixed_q4_layers", None) is not None:
+        os.environ["TMMU_L1_MIXED_Q4_LAYERS"] = str(args.l1_mixed_q4_layers).strip()
+    if getattr(args, "l1_mixed_q2_layers", None) is not None:
+        os.environ["TMMU_L1_MIXED_Q2_LAYERS"] = str(args.l1_mixed_q2_layers).strip()
+    if getattr(args, "protect_rare_experts", None) is not None:
+        os.environ["TMMU_PROTECT_RARE_EXPERTS"] = "1" if args.protect_rare_experts else "0"
     if args.dflash_model:
         os.environ["TMMU_DFLASH_MODEL"] = str(args.dflash_model).strip()
     if args.dflash_block_size is not None:
@@ -305,6 +340,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["int8", "int4", "bf16"],
         help="Active GPU KV cache dtype: int8 (default), int4 (WHT32 ~3.6x compression), or bf16.",
     )
+    p_chk.add_argument(
+        "--l1-mixed-q4-layers",
+        type=str,
+        default=os.environ.get("TMMU_L1_MIXED_Q4_LAYERS") or None,
+        help="Per-layer sensitivity-aware UINT4/UINT3 split: 'auto', 'top:<N>', '<N>', or ranges like '0-3,36-39'.",
+    )
+    p_chk.add_argument(
+        "--l1-mixed-q2-layers",
+        type=str,
+        default=os.environ.get("TMMU_L1_MIXED_Q2_LAYERS") or None,
+        help="Per-layer UINT2+RHT64 downgrade for insensitive layers: 'auto', 'bottom:<N>', 'cos:<thresh>', or ranges like '10-25'.",
+    )
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON fit report.")
 
     # 2. `tmmu compile`
@@ -418,6 +465,31 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["int8", "int4", "bf16"],
         help="Active GPU & CPU-prefix KV cache dtype: int8 (default), int4 (WHT32 outlier-free ~3.6x compression), or bf16.",
     )
+    p_srv.add_argument(
+        "--l1-mixed-q4-layers",
+        type=str,
+        default=os.environ.get("TMMU_L1_MIXED_Q4_LAYERS") or None,
+        help="Sensitivity-aware per-layer UINT4/UINT3 MoE split: 'auto' (uses layer_sensitivity.json), 'top:<N>', '<N>', or '0-3,36-39'.",
+    )
+    p_srv.add_argument(
+        "--l1-mixed-q2-layers",
+        type=str,
+        default=os.environ.get("TMMU_L1_MIXED_Q2_LAYERS") or None,
+        help="Sensitivity-aware per-layer UINT2+RHT64 downgrade: 'auto', 'bottom:<N>', 'cos:0.985', or '10-25'.",
+    )
+    p_srv.add_argument(
+        "--protect-rare-experts",
+        dest="protect_rare_experts",
+        action="store_true",
+        default=None,
+        help="Keep rare high-sensitivity specialist experts in lossless UINT4 L2 Pinned RAM and shield from cold-drop (default: on).",
+    )
+    p_srv.add_argument(
+        "--no-protect-rare-experts",
+        dest="protect_rare_experts",
+        action="store_false",
+        help="Disable rare specialist protection.",
+    )
     p_srv.add_argument("--no-confidence-gated-moe", action="store_true")
     p_srv.add_argument("--auto-swap-model", action="store_true", default=_env_bool("TMMU_AUTO_SWAP_MODEL"))
     p_srv.add_argument("--max-tokens", type=int, default=DEFAULT_AGENT_MAX_TOKENS, help="Default max_tokens when omitted by client (default: 32768).")
@@ -442,6 +514,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional upstream Hugging Face repo ID to record in `manifest.json` (e.g. Qwen/Qwen4-35B-A3B).",
     )
+
+    # 5. `tmmu calibrate-sensitivity`
+    p_cal = sub.add_parser(
+        "calibrate-sensitivity",
+        help="Measure per-layer UINT4->UINT3+RHT64 KL-divergence sensitivity and write `layer_sensitivity.json` to a `.tmmu` cartridge.",
+    )
+    p_cal.add_argument("cartridge_dir", type=str, help="Path to compiled `.tmmu`/`.nvm` cartridge directory (or name inside `--checkpoints-dir`).")
+    p_cal.add_argument("--checkpoints-dir", type=str, default=os.environ.get("TMMU_CHECKPOINTS_DIR", "checkpoints"))
+    p_cal.add_argument("--device", type=str, default=os.environ.get("TMMU_DEVICE", "cuda:0"))
+    p_cal.add_argument("--samples", type=int, default=8, help="Number of calibration prompts to evaluate (default: 8).")
+    p_cal.add_argument("--seq-len", type=int, default=128, help="Max token length per calibration prompt (default: 128).")
+    p_cal.add_argument("--tlb-slots", type=int, default=_env_int_opt("TMMU_TLB_SLOTS"), help="Override L1 TLB slots during calibration (auto-sized by default).")
+    p_cal.add_argument("--q4-layers", type=int, default=None, help="Number of top sensitive layers to record as `recommended_q4_layers` (default: 20%% of layers).")
+    p_cal.add_argument("--include-q2", action="store_true", help="Also probe UINT2+RHT64 KL-divergence & cosine per layer.")
+    p_cal.add_argument("--prompts-file", type=str, default=None, help="Optional text (one prompt per line) or JSON list file of custom calibration prompts.")
+    p_cal.add_argument(
+        "--page-storage",
+        type=str,
+        default=os.environ.get("TMMU_PAGE_STORAGE") or "nvme_mmap",
+        choices=["nvme_mmap", "pinned_ram", "pageable_ram"],
+    )
     return parser
 
 
@@ -456,6 +549,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_serve(args)
     if args.subcommand == "sanitize":
         return _cmd_sanitize(args)
+    if args.subcommand == "calibrate-sensitivity":
+        return _cmd_calibrate_sensitivity(args)
     parser.print_help()
     return 0
 

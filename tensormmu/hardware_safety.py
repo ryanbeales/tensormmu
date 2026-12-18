@@ -359,16 +359,23 @@ def _assess_manifest_fit(
         first_moe = layers_meta.get(str(compiled_indices[0]), {}) if compiled_indices else {}
         num_experts = int(first_moe.get("num_experts") or tc.get("num_experts", 128))
         top_k = int(tc.get("num_experts_per_tok") or tc.get("top_k_experts") or 8)
-        use_l1_q3 = os.environ.get("TMMU_L1_BITS", "4").strip() == "3"
+        from runtime.layer_sensitivity import resolve_layer_l1_bits
         from runtime.moe_tlb_kernels import WINAExpertPageLayout
+
+        layer_l1_bits = resolve_layer_l1_bits(
+            cart_dir=cartridge_dir,
+            compiled_layer_indices=[int(i) for i in compiled_indices],
+            layer_types=tc.get("layer_types"),
+        )
 
         bytes_per_slot_all_layers = 0
         for l_idx in compiled_indices:
             li = layers_meta.get(str(l_idx), {})
             d_m_l = int(li.get("d_model") or tc.get("hidden_size", 2048))
             d_i_l = int(li.get("d_ffn") or tc.get("moe_intermediate_size", 512))
-            if use_l1_q3 and d_m_l % 64 == 0:
-                p_bytes = WINAExpertPageLayout.compute(d_m_l, d_i_l, bits=3).page_bytes
+            l_bits = layer_l1_bits.get(int(l_idx), 4)
+            if l_bits in (2, 3) and d_m_l % 64 == 0:
+                p_bytes = WINAExpertPageLayout.compute(d_m_l, d_i_l, bits=l_bits).page_bytes
             else:
                 p_bytes = int(li.get("page_bytes", 0))
                 if p_bytes <= 0:

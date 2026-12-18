@@ -1250,6 +1250,39 @@ def compile_streaming_to_nvm(
         )
 
     # Calculate total `.nvm` cartridge size on disk
+    if bf16_layer_sensitivity:
+        from runtime.layer_sensitivity import (
+            SENSITIVITY_FORMAT_VERSION,
+            save_layer_sensitivity_profile,
+        )
+
+        ranked_bf16 = sorted(
+            (int(k) for k in bf16_layer_sensitivity.keys()),
+            key=lambda ix: (-float(bf16_layer_sensitivity[str(ix)]["score"]), ix),
+        )
+        for rank_pos, ix in enumerate(ranked_bf16, start=1):
+            bf16_layer_sensitivity[str(ix)]["rank"] = rank_pos
+        rec_k = max(2, min(len(ranked_bf16), int(round(len(ranked_bf16) * 0.20))))
+        rec_q4 = sorted(ranked_bf16[:rec_k])
+        rec_q2 = sorted(
+            ix for ix in ranked_bf16[rec_k:]
+            if float(bf16_layer_sensitivity[str(ix)]["cos_q2"]) >= 0.96
+        )
+        if not rec_q2 and len(ranked_bf16) > rec_k:
+            rec_q2 = sorted(ranked_bf16[-rec_k:])
+        save_layer_sensitivity_profile(
+            out_dir,
+            {
+                "format_version": SENSITIVITY_FORMAT_VERSION,
+                "source_model": sanitize_source_model_label(src_dir),
+                "metric": "bf16_weighted_cos",
+                "layers": bf16_layer_sensitivity,
+                "ranked_layers": ranked_bf16,
+                "recommended_q4_layers": rec_q4,
+                "recommended_q2_layers": rec_q2,
+            },
+        )
+
     total_disk_bytes = 0
     pages_disk_bytes = 0
     ple_disk_bytes = 0
@@ -1838,6 +1871,7 @@ def compile_streaming_moe_to_nvm(
     layer_manifest: Dict[str, Any] = {}
     moe_layer_indices: List[int] = []
     moe_layer_stats: List[Dict[str, Any]] = []
+    bf16_layer_sensitivity: Dict[str, Dict[str, Any]] = {}
     ngram_ple_entries: List[Dict[str, Any]] = []
     peak_layer_vram_mb = 0.0
 
@@ -2038,13 +2072,28 @@ def compile_streaming_moe_to_nvm(
             )
 
             # B. Stream and pack `E` experts in bounded GPU chunks (`expert_chunk_size = 16`)
+            from runtime.layer_sensitivity import measure_bf16_chunk_cosine_sensitivity
+
             layout = ContiguousExpertPageLayout.compute(d_model=D, d_ffn=I, group_size=expert_group_size)
             expert_pages_cpu = torch.empty((E, layout.page_bytes), dtype=torch.uint8, device="cpu")
+            cos_q4_all = torch.empty((E,), dtype=torch.float32, device="cpu")
+            cos_q3_all = torch.empty((E,), dtype=torch.float32, device="cpu")
+            cos_q2_all = torch.empty((E,), dtype=torch.float32, device="cpu")
             for s_e in range(0, E, expert_chunk_size):
                 e_e = min(E, s_e + expert_chunk_size)
                 w_gu_c, w_dn_c = _read_moe_expert_chunk(
                     reader, l_prefix, experts_rel, s_e, e_e, device=device, dtype=dtype
                 )
+                cq4, cq3, cq2 = measure_bf16_chunk_cosine_sensitivity(
+                    gate_up_bf16=w_gu_c,
+                    down_bf16=w_dn_c,
+                    input_salience_ms=x_ms,
+                    group_size=expert_group_size,
+                    use_rht64=True,
+                )
+                cos_q4_all[s_e:e_e].copy_(cq4)
+                cos_q3_all[s_e:e_e].copy_(cq3)
+                cos_q2_all[s_e:e_e].copy_(cq2)
                 pages_c, _ = quantize_pack_moe_experts_uint4(
                     gate_up_weight=w_gu_c,
                     down_weight=w_dn_c,
@@ -2055,6 +2104,37 @@ def compile_streaming_moe_to_nvm(
                 )
                 expert_pages_cpu[s_e:e_e].copy_(pages_c)
                 del w_gu_c, w_dn_c, pages_c
+
+            # Frequency-weighted layer BF16 -> {UINT4, UINT3+RHT64, UINT2+RHT64} cosine sensitivity
+            exp_w_cpu = exp_counts.detach().cpu().float()
+            if float(exp_w_cpu.sum().item()) > 0.0:
+                exp_w_norm = exp_w_cpu / exp_w_cpu.sum().clamp_min(1e-8)
+            else:
+                exp_w_norm = torch.full((E,), 1.0 / float(max(1, E)), dtype=torch.float32)
+            l_cos_q4 = float((cos_q4_all * exp_w_norm).sum().item())
+            l_cos_q3 = float((cos_q3_all * exp_w_norm).sum().item())
+            l_cos_q2 = float((cos_q2_all * exp_w_norm).sum().item())
+            # Identify rare-but-sensitive specialist experts (bottom 50% frequency & high Q2 sensitivity)
+            rare_half = [int(e) for e in freq_rank.tolist()[E // 2 :]]
+            q2_med = float(cos_q2_all.median().item()) if E > 0 else 1.0
+            rare_scored = sorted(
+                (
+                    (float(cos_q2_all[e].item()), e)
+                    for e in rare_half
+                    if float(cos_q2_all[e].item()) < min(0.95, q2_med)
+                ),
+                key=lambda t: (t[0], t[1]),
+            )
+            max_prot = max(1, min(32, E // 8))
+            protected_rare = [e for _, e in rare_scored[:max_prot]]
+            bf16_layer_sensitivity[str(idx)] = {
+                "cos_q4": round(l_cos_q4, 6),
+                "cos_q3": round(l_cos_q3, 6),
+                "cos_q2": round(l_cos_q2, 6),
+                "score": round(max(0.0, 1.0 - l_cos_q3), 8),
+                "min_expert_cos_q2": round(float(cos_q2_all.min().item()), 6),
+                "protected_rare_experts": protected_rare,
+            }
 
             _evict_module_to_meta(experts_mod)
 
@@ -2170,6 +2250,39 @@ def compile_streaming_moe_to_nvm(
             device=device,
             dtype=dtype,
             lut_pool=lut_pool,
+        )
+
+    if bf16_layer_sensitivity:
+        from runtime.layer_sensitivity import (
+            SENSITIVITY_FORMAT_VERSION,
+            save_layer_sensitivity_profile,
+        )
+
+        ranked_bf16 = sorted(
+            (int(k) for k in bf16_layer_sensitivity.keys()),
+            key=lambda ix: (-float(bf16_layer_sensitivity[str(ix)]["score"]), ix),
+        )
+        for rank_pos, ix in enumerate(ranked_bf16, start=1):
+            bf16_layer_sensitivity[str(ix)]["rank"] = rank_pos
+        rec_k = max(2, min(len(ranked_bf16), int(round(len(ranked_bf16) * 0.20))))
+        rec_q4 = sorted(ranked_bf16[:rec_k])
+        rec_q2 = sorted(
+            ix for ix in ranked_bf16[rec_k:]
+            if float(bf16_layer_sensitivity[str(ix)]["cos_q2"]) >= 0.96
+        )
+        if not rec_q2 and len(ranked_bf16) > rec_k:
+            rec_q2 = sorted(ranked_bf16[-rec_k:])
+        save_layer_sensitivity_profile(
+            out_dir,
+            {
+                "format_version": SENSITIVITY_FORMAT_VERSION,
+                "source_model": sanitize_source_model_label(src_dir),
+                "metric": "bf16_weighted_cos",
+                "layers": bf16_layer_sensitivity,
+                "ranked_layers": ranked_bf16,
+                "recommended_q4_layers": rec_q4,
+                "recommended_q2_layers": rec_q2,
+            },
         )
 
     total_disk_bytes = 0
@@ -2458,6 +2571,31 @@ def load_nvm_cartridge(
 
         moe_experts_by_layer: Dict[int, Any] = {}
         num_total_layers = int(manifest["num_total_layers"])
+        from runtime.layer_sensitivity import (
+            format_mixed_l1_summary,
+            get_protected_experts_by_layer,
+            resolve_layer_l1_bits,
+        )
+
+        compiled_moe_indices = [int(i) for i in manifest.get("compiled_layer_indices", [])]
+        cfg_layer_types = getattr(getattr(model, "config", None), "layer_types", None)
+        if cfg_layer_types is None and hasattr(getattr(model, "config", None), "text_config"):
+            cfg_layer_types = getattr(model.config.text_config, "layer_types", None)
+        layer_l1_bits = resolve_layer_l1_bits(
+            cart_dir=cart_dir,
+            compiled_layer_indices=compiled_moe_indices,
+            layer_types=cfg_layer_types,
+        )
+        protected_by_layer = get_protected_experts_by_layer(cart_dir)
+        if len(set(layer_l1_bits.values())) > 1:
+            print(f"[TensorMMU] L1 Expert Precision: {format_mixed_l1_summary(layer_l1_bits)}", flush=True)
+        if protected_by_layer:
+            tot_prot = sum(len(v) for v in protected_by_layer.values())
+            print(
+                f"[TensorMMU] Rare Specialist Protection: {tot_prot} sensitive rare experts across "
+                f"{len(protected_by_layer)} layers pinned to lossless UINT4 L2 / shielded from cold-drop",
+                flush=True,
+            )
         for idx in range(num_total_layers):
             l_info = manifest["layers"][str(idx)]
             layer_mod = decoder_layers[idx]
@@ -2689,6 +2827,8 @@ def load_nvm_cartridge(
                     shared_dma_stream=shared_dma_stream,
                     layer_idx=idx,
                     use_fused_kernels=use_phase_c_kernels,
+                    l1_bits=layer_l1_bits.get(idx),
+                    protected_experts=protected_by_layer.get(idx),
                 )
                 exp_parent, exp_attr = _get_parent_and_attr(layer_mod, l_info["experts_rel_name"])
                 setattr(exp_parent, exp_attr, moe_vm)

@@ -4049,6 +4049,7 @@ class CUDAGraphDecodeRunner:
             wina_keep_ratio=moe_mod.tlb_cache.wina_keep_ratio,
             l1_is_wina_q3=(getattr(moe_mod.tlb_cache, "l1_bits", 4) == 3),
             l1_is_rht64=bool(getattr(moe_mod.tlb_cache, "rht64_enabled", False)),
+            l1_is_wina_q2=(getattr(moe_mod.tlb_cache, "l1_bits", 4) == 2),
         )
         return out_bf
 
