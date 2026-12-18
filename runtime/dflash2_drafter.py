@@ -1365,9 +1365,21 @@ class DFlash2DraftModule(nn.Module):
 
         if self._graph_pool is None:
             self._graph_pool = torch.cuda.graph_pool_handle()
+        torch.cuda.synchronize(self.device)
         g_c = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g_c, pool=self._graph_pool, stream=cap_stream):
-            _run_commit()
+        try:
+            with torch.cuda.graph(g_c, pool=self._graph_pool, stream=cap_stream):
+                _run_commit()
+        except RuntimeError:
+            # Stale CUDA graph pool handle (e.g. PyTorch CUDACachingAllocator use_count==0 after cache trim);
+            # retry with a fresh private pool handle so capture never crashes live requests.
+            torch.cuda.synchronize(self.device)
+            g_c = torch.cuda.CUDAGraph()
+            fresh_pool = torch.cuda.graph_pool_handle()
+            with torch.cuda.graph(g_c, pool=fresh_pool, stream=cap_stream):
+                _run_commit()
+            if not self._commit_plans and not getattr(self, "_draft_plans", {}):
+                self._graph_pool = fresh_pool
         torch.cuda.current_stream(self.device).wait_stream(cap_stream)
 
         for i, (ks, vs) in enumerate(kv_snaps):
@@ -1406,15 +1418,24 @@ class DFlash2DraftModule(nn.Module):
         ):
             c_plan = self._commit_plans.get(T_ctx)
             if c_plan is None:
-                c_plan = self._capture_commit_graph(T_ctx)
-            g_c, aux_buf, ctrl_pin, ctrl_gpu = c_plan
-            aux_buf.copy_(aux_gpu)
-            pkt = [pos0, *[pos0 + j for j in range(T_ctx)]]
-            ctrl_pin.copy_(torch.tensor(pkt, dtype=torch.long))
-            ctrl_gpu.copy_(ctrl_pin, non_blocking=True)
-            g_c.replay()
-            self.cur_seq_len = max(self.cur_seq_len, pos0 + T_ctx)
-            return
+                try:
+                    c_plan = self._capture_commit_graph(T_ctx)
+                except RuntimeError as exc:
+                    print(
+                        f"[DFlash2] Warning: commit graph capture failed for T_ctx={T_ctx} ({exc}); "
+                        "falling back to eager commit.",
+                        flush=True,
+                    )
+                    c_plan = None
+            if c_plan is not None:
+                g_c, aux_buf, ctrl_pin, ctrl_gpu = c_plan
+                aux_buf.copy_(aux_gpu)
+                pkt = [pos0, *[pos0 + j for j in range(T_ctx)]]
+                ctrl_pin.copy_(torch.tensor(pkt, dtype=torch.long))
+                ctrl_gpu.copy_(ctrl_pin, non_blocking=True)
+                g_c.replay()
+                self.cur_seq_len = max(self.cur_seq_len, pos0 + T_ctx)
+                return
 
         th_proj = self._rmsnorm(self.fc(aux_gpu), self.hidden_norm_w)
         pos_ids = torch.arange(pos0, pos0 + T_ctx, dtype=torch.long, device=self.device).unsqueeze(0)
