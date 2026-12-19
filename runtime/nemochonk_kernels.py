@@ -1624,9 +1624,30 @@ def _patched_nemochonk_gdp_forward(
     return self.o_proj(u_bf.reshape(bsz, seq_len, self.d_o).to(hidden_states.dtype))
 
 
+def _patched_nemochonk_causal_lm_forward(self: nn.Module, *args: Any, **kwargs: Any) -> Any:
+    tc = getattr(getattr(self, "config", None), "text_config", None)
+    if tc is not None and getattr(tc, "unemb_logits_in_fp32", False) and not hasattr(self.lm_head, "weight"):
+        tc.unemb_logits_in_fp32 = False
+        try:
+            out = self._orig_nemochonk_forward(*args, **kwargs)
+        finally:
+            tc.unemb_logits_in_fp32 = True
+        if hasattr(out, "logits") and out.logits is not None and out.logits.dtype != torch.float32:
+            out.logits = out.logits.float()
+        return out
+    return self._orig_nemochonk_forward(*args, **kwargs)
+
+
 def install_nemochonk_patches(model: nn.Module) -> int:
-    """Patches `NemoChonkShortcutMoE` (exposes `.experts`) and `NemoChonkGDP` (fused NVRTC CUDA kernel)."""
+    """Patches `NemoChonkForConditionalGeneration`, `NemoChonkShortcutMoE`, and `NemoChonkGDP`."""
     patched = 0
+    if model.__class__.__name__ == "NemoChonkForConditionalGeneration" and not getattr(
+        model, "_tmmu_lm_head_patched", False
+    ):
+        model._orig_nemochonk_forward = model.forward
+        model.forward = types.MethodType(_patched_nemochonk_causal_lm_forward, model)
+        model._tmmu_lm_head_patched = True
+        patched += 1
     for mod in model.modules():
         cls_name = mod.__class__.__name__
         if cls_name == "NemoChonkShortcutMoE":
