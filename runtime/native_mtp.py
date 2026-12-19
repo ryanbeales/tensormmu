@@ -919,6 +919,18 @@ class NativeMTPModule(nn.Module):
         with open(meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
 
+        if meta.get("format_version") == "tmmu_nemochonk_mtp_v1":
+            from runtime.nemochonk_mtp import NemoChonkMTPModule
+
+            return NemoChonkMTPModule.load_from_cartridge(  # type: ignore[return-value]
+                cartridge_dir=cartridge_dir,
+                main_model=main_model,
+                lut_pool=lut_pool,
+                device=device,
+                dtype=dtype,
+                tlb_slots_override=tlb_slots_override,
+            )
+
         dev = torch.device(device)
         # Instantiate a fresh 0-byte `meta` full-attention decoder layer skeleton (never deepcopy live ctypes!)
         from decompiler.nvm_serializer import _get_parent_and_attr, _set_tensor_by_qualname, resolve_decoder_layers

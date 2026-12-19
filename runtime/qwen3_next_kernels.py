@@ -1600,6 +1600,11 @@ def prepare_hybrid_cache_for_speculative_step(past_key_values: Any, num_draft_to
     """Enables past-state recording on `LinearAttentionLayer` entries before an `M = K + 1` speculative step."""
     if past_key_values is None or num_draft_tokens <= 0:
         return
+    if hasattr(past_key_values, "recur_states") and hasattr(past_key_values, "conv_states"):
+        past_key_values._nemochonk_record_spec = True
+        past_key_values._step_recur_states = [None] * int(getattr(past_key_values, "num_layers", 0))
+        past_key_values._step_conv_xfull = [None] * int(getattr(past_key_values, "num_layers", 0))
+        return
     layers = getattr(past_key_values, "layers", None)
     if not layers:
         return
@@ -1615,6 +1620,24 @@ def finalize_or_rollback_hybrid_cache(past_key_values: Any, total_step_tokens: i
     if past_key_values is None:
         return
     n_reject = int(total_step_tokens) - int(valid_kv_added)
+    if hasattr(past_key_values, "recur_states") and hasattr(past_key_values, "conv_states"):
+        past_key_values._nemochonk_record_spec = False
+        if n_reject > 0:
+            keep_idx = max(0, int(valid_kv_added) - 1)
+            step_rec = getattr(past_key_values, "_step_recur_states", None)
+            step_conv = getattr(past_key_values, "_step_conv_xfull", None)
+            n_l = int(getattr(past_key_values, "num_layers", len(past_key_values.recur_states)))
+            for i in range(n_l):
+                if step_rec is not None and i < len(step_rec) and step_rec[i] is not None:
+                    past_key_values.recur_states[i] = step_rec[i][keep_idx].contiguous()
+                if step_conv is not None and i < len(step_conv) and step_conv[i] is not None and past_key_values.conv_states[i] is not None:
+                    pad_len = int(past_key_values.conv_states[i].shape[-1])
+                    past_key_values.conv_states[i] = step_conv[i][:, :, keep_idx + 1 : keep_idx + 1 + pad_len].contiguous()
+            cur_len = int(past_key_values.get_seq_length())
+            past_key_values.crop(max(0, cur_len - n_reject))
+        past_key_values._step_recur_states = None
+        past_key_values._step_conv_xfull = None
+        return
     layers = getattr(past_key_values, "layers", None)
     if not layers:
         if n_reject > 0:

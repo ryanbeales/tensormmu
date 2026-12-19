@@ -992,6 +992,23 @@ class TensorMMUEngine:
                 and (dflash_drafter is None or keep_mtp_with_dflash)
             )
             native_mtp: Optional[NativeMTPModule] = None
+            if (
+                need_mtp
+                and not NativeMTPModule.has_saved_mtp(cart_dir)
+                and model.__class__.__name__ == "NemoChonkForConditionalGeneration"
+                and os.environ.get("TMMU_NEMOCHONK_AUTO_FETCH_MTP", "1").strip().lower() not in ("0", "false", "off")
+            ):
+                try:
+                    from runtime.nemochonk_mtp import fetch_and_compile_nemochonk_mtp_via_range
+
+                    self.set_bootstrap_state("loading", f"Fetching & packing NemoChonk 3-token MTP weights for `{model_id}`...")
+                    fetch_and_compile_nemochonk_mtp_via_range(
+                        cartridge_dir=cart_dir,
+                        device=self.device,
+                        dtype=torch.bfloat16,
+                    )
+                except Exception as mtp_exc:
+                    print(f"[TensorMMU] NemoChonk MTP auto-fetch skipped: {mtp_exc}", flush=True)
             if need_mtp and NativeMTPModule.has_saved_mtp(cart_dir):
                 native_mtp = NativeMTPModule.load_from_cartridge(
                     cartridge_dir=cart_dir,

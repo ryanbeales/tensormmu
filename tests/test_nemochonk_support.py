@@ -223,6 +223,118 @@ class TestNemoChonkSupport(unittest.TestCase):
         self.assertEqual(r2, "step 1")
         self.assertEqual(ans2, "")
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for NVRTC kernels")
+    def test_nemochonk_gdp_speculative_rollback_exact(self) -> None:
+        torch.manual_seed(7)
+        dev = torch.device("cuda:0")
+        B, S, H, P, Dk, Dv = 1, 4, 4, 3, 128, 64
+        q = torch.randn((B, S, H, Dk), device=dev, dtype=torch.bfloat16)
+        k = torch.randn((B, S, H, P, Dk), device=dev, dtype=torch.bfloat16)
+        v = torch.randn((B, S, H, P, Dv), device=dev, dtype=torch.bfloat16)
+        z = torch.randn((B, S, H, Dv), device=dev, dtype=torch.bfloat16)
+        a = torch.randn((B, S, H), device=dev, dtype=torch.bfloat16)
+        b = torch.randn((B, S, H, P), device=dev, dtype=torch.bfloat16)
+        A_log = torch.randn((H,), device=dev, dtype=torch.bfloat16) * 0.1
+        dt_bias = torch.randn((H,), device=dev, dtype=torch.bfloat16) * 0.1
+        o_norm = torch.ones((H * Dv,), device=dev, dtype=torch.bfloat16)
+
+        st_full = torch.empty((B, H, Dv, Dk), device=dev, dtype=torch.float32)
+        step_st = torch.empty((S, B, H, Dv, Dk), device=dev, dtype=torch.float32)
+        nemochonk_gdp_recurrent_cuda(
+            q, k, v, z, a, b, A_log, dt_bias, o_norm, st_full,
+            has_init_state=False, decay_lower_bound=None, rms_norm_eps=1e-5, step_states_f32=step_st,
+        )
+
+        # Reference running only first 2 tokens (keep_idx = 1)
+        st_ref2 = torch.empty((B, H, Dv, Dk), device=dev, dtype=torch.float32)
+        nemochonk_gdp_recurrent_cuda(
+            q[:, :2], k[:, :2], v[:, :2], z[:, :2], a[:, :2], b[:, :2], A_log, dt_bias, o_norm, st_ref2,
+            has_init_state=False, decay_lower_bound=None, rms_norm_eps=1e-5,
+        )
+        max_diff = (step_st[1] - st_ref2).abs().max().item()
+        self.assertLess(max_diff, 1e-5, f"Speculative GDP rollback mismatch: {max_diff}")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for NVRTC kernels")
+    def test_nemochonk_mtp_draft_and_rollback(self) -> None:
+        from runtime.nemochonk_mtp import NemoChonkMTPModule
+
+        torch.manual_seed(99)
+        dev = torch.device("cuda:0")
+        d_model, d_lat, d_ffn, E, V = 256, 128, 256, 16, 128
+        n_q, n_kv, hd, dsa_h, dsa_d = 4, 1, 64, 2, 32
+
+        class _MiniMain(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.emb = torch.nn.Embedding(V, d_model).to(device=dev, dtype=torch.bfloat16)
+                self.lm_head = torch.nn.Linear(d_model, V, bias=False).to(device=dev, dtype=torch.bfloat16)
+
+            def get_input_embeddings(self):
+                return self.emb
+
+        main_m = _MiniMain()
+        w1 = torch.randn((E, d_ffn, d_lat), device=dev, dtype=torch.bfloat16) * 0.04
+        w2 = torch.randn((E, d_lat, d_ffn), device=dev, dtype=torch.bfloat16) * 0.04
+        pages_cpu, layout = quantize_pack_moe_experts_uint4(
+            w1, w2, group_size=64, compute_device="cuda:0", expert_chunk_size=8, is_gated=False
+        )
+        lut_pool = SharedQuantLUTPool(device=dev, dtype=torch.bfloat16)
+        moe = SparseMoETLBExperts(
+            num_experts=E, d_model=d_lat, d_ffn=d_ffn, layout=layout,
+            host_expert_pages=pages_cpu, lut_pool=lut_pool, act_fn=NemoChonkClampedRelu2(16.0),
+            device=dev, tlb_slots=E, mode="all_resident", use_fused_kernels=True, l1_bits=3,
+        )
+
+        def _rn(*sh):
+            return torch.randn(sh, dtype=torch.bfloat16) * 0.05
+
+        core_sd = {
+            "mtp_norm_e.weight": torch.ones(d_model, dtype=torch.bfloat16),
+            "mtp_norm_h.weight": torch.ones(d_model, dtype=torch.bfloat16),
+            "mtp_linear.weight": _rn(d_model, 2 * d_model),
+            "mtp_norm.weight": torch.ones(d_model, dtype=torch.bfloat16),
+            "mtp_layers.0.attention_norm.weight": torch.ones(d_model, dtype=torch.bfloat16),
+            "mtp_layers.0.attention.wq.weight": _rn(n_q * hd, d_model),
+            "mtp_layers.0.attention.wk.weight": _rn(n_kv * hd, d_model),
+            "mtp_layers.0.attention.wv.weight": _rn(n_kv * hd, d_model),
+            "mtp_layers.0.attention.wo.weight": _rn(d_model, n_q * hd),
+            "mtp_layers.0.attention.indexer.q_input_norm.weight": torch.ones(d_model, dtype=torch.bfloat16),
+            "mtp_layers.0.attention.indexer.q_input_norm.bias": torch.zeros(d_model, dtype=torch.bfloat16),
+            "mtp_layers.0.attention.indexer.wq_b.weight": _rn(dsa_h * dsa_d, d_model),
+            "mtp_layers.0.attention.indexer.wk.weight": _rn(dsa_d, d_model),
+            "mtp_layers.0.attention.indexer.k_norm.weight": torch.ones(dsa_d, dtype=torch.bfloat16),
+            "mtp_layers.0.attention.indexer.k_norm.bias": torch.zeros(dsa_d, dtype=torch.bfloat16),
+            "mtp_layers.0.attention.indexer.weights_proj.weight": _rn(dsa_h, d_model),
+            "mtp_layers.0.ffn_norm.weight": torch.ones(d_model, dtype=torch.bfloat16),
+            "mtp_layers.0.shortcut_moe_pre_norm.weight": torch.ones(d_model, dtype=torch.bfloat16),
+            "mtp_layers.0.gate.weight": _rn(E, d_model),
+            "mtp_layers.0.router_biases": torch.zeros(E, dtype=torch.float32),
+            "mtp_layers.0.routed_expert_down_proj.weight": _rn(d_lat, d_model),
+            "mtp_layers.0.routed_expert_norm.weight": torch.ones(d_lat, dtype=torch.bfloat16),
+            "mtp_layers.0.routed_expert_up_proj.weight": _rn(d_model, d_lat),
+            "mtp_layers.0.shared_experts.w1.weight": _rn(d_ffn, d_model),
+            "mtp_layers.0.shared_experts.w2.weight": _rn(d_model, d_ffn),
+        }
+        meta = {
+            "d_model": d_model, "num_q_heads": n_q, "num_kv_heads": n_kv, "head_dim": hd,
+            "dsa_n_heads": dsa_h, "dsa_head_dim": dsa_d, "top_k": 4, "expert_latent_dim": d_lat,
+        }
+        mtp = NemoChonkMTPModule(core_sd, moe, main_m, meta, device=dev, dtype=torch.bfloat16)
+
+        prompt_ids = torch.randint(0, V, (1, 6), device=dev)
+        h_all = torch.randn((1, 6, d_model), device=dev, dtype=torch.bfloat16)
+        mtp.prefill_from_hidden(prompt_ids, h_all)
+        self.assertEqual(mtp.kv_len, 5)
+        self.assertEqual(mtp._committed_kv_len, 5)
+
+        drafts, confs = mtp.draft_k_tokens(last_token_id=7, h_last=h_all[:, -1:, :], k=3, min_conf=0.0)
+        self.assertEqual(len(drafts), 3)
+        self.assertEqual(len(confs), 3)
+        self.assertEqual(mtp.kv_len, 8)
+        mtp.commit_verified_tokens(n_accepted_drafts=1)
+        self.assertEqual(mtp.kv_len, 7)
+        self.assertEqual(mtp._committed_kv_len, 7)
+
 
 if __name__ == "__main__":
     unittest.main()

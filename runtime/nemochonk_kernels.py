@@ -220,6 +220,7 @@ extern "C" __global__ void nemochonk_gdp_recurrent_kernel(
     const bf16_t* __restrict__ dt_bias_bf16,  // [H]
     const bf16_t* __restrict__ o_norm_bf16,   // [H * Dv]
     float* __restrict__ state_f32,            // [B, H, Dv, Dk] (in-place read/write)
+    float* __restrict__ step_states_f32,      // [S, B, H, Dv, Dk] or nullptr (speculative rollback)
     bf16_t* __restrict__ out_bf16,            // [B, S, H, Dv]
     int B,
     int S,
@@ -354,6 +355,12 @@ extern "C" __global__ void nemochonk_gdp_recurrent_kernel(
 
         if (tid < Dv) {
             out_bf16[bth * Dv + tid] = f32_to_bf16(u_val * s_inv * onorm_w);
+            if (step_states_f32 != nullptr) {
+                const long long step_row_off = ((long long)t * (long long)(B * H) + (long long)bh) * (long long)(Dv * Dk) + (long long)tid * Dk;
+                for (int d = 0; d < Dk; ++d) {
+                    step_states_f32[step_row_off + d] = s_row[d];
+                }
+            }
         }
         __syncthreads();
     }
@@ -1288,6 +1295,7 @@ def nemochonk_gdp_recurrent_cuda(
     has_init_state: bool,
     decay_lower_bound: Optional[float],
     rms_norm_eps: float,
+    step_states_f32: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Runs fused GDP recurrent update + Mamba2 gated per-head RMSNorm in 1 CUDA kernel launch."""
     B, S, H, Dk = q_bf16.shape
@@ -1317,6 +1325,7 @@ def nemochonk_gdp_recurrent_cuda(
         ctypes.c_uint64(dt_c.data_ptr()),
         ctypes.c_uint64(on_c.data_ptr()),
         ctypes.c_uint64(state_f32.data_ptr()),
+        ctypes.c_uint64(step_states_f32.data_ptr() if step_states_f32 is not None else 0),
         ctypes.c_uint64(out.data_ptr()),
         ctypes.c_int32(B),
         ctypes.c_int32(S),
@@ -1588,6 +1597,23 @@ def _patched_nemochonk_gdp_forward(
     a = self.decay_proj(hidden_states)
     b = self.beta_proj(hidden_states)
 
+    record_spec = bool(
+        past_key_values is not None
+        and seq_len > 1
+        and getattr(past_key_values, "_nemochonk_record_spec", False)
+    )
+    if record_spec:
+        # Snapshot pre-step conv window + current chunk so rollback restores exact conv_states[layer_idx]
+        pad_len = self.conv_kernel_size - 1
+        qkv_cat = torch.cat([q0, k0, v0], dim=-1).transpose(1, 2)  # [B, d_tot, seq_len]
+        prev_cs = past_key_values.conv_states[self.layer_idx]
+        if prev_cs is None:
+            prev_cs = qkv_cat.new_zeros((bsz, qkv_cat.shape[1], pad_len))
+        x_full_snap = torch.cat([prev_cs, qkv_cat], dim=-1).contiguous()
+        if not hasattr(past_key_values, "_step_conv_xfull") or past_key_values._step_conv_xfull is None:
+            past_key_values._step_conv_xfull = [None] * past_key_values.num_layers
+        past_key_values._step_conv_xfull[self.layer_idx] = x_full_snap
+
     q_tilde, k_tilde, v_tilde = self._causal_conv1d_silu(q0, k0, v0, past_key_values)
 
     H = self.n_heads
@@ -1610,6 +1636,12 @@ def _patched_nemochonk_gdp_forward(
     else:
         state = torch.empty((bsz, H, Dv, Dk), dtype=torch.float32, device=hidden_states.device)
 
+    step_states = (
+        torch.empty((seq_len, bsz, H, Dv, Dk), dtype=torch.float32, device=hidden_states.device)
+        if record_spec
+        else None
+    )
+
     u_bf = nemochonk_gdp_recurrent_cuda(
         q_bf, k_bf, v_bf, z_bf, a_bf, b_bf,
         self.A_log, self.dt_bias, self.o_norm,
@@ -1617,9 +1649,14 @@ def _patched_nemochonk_gdp_forward(
         has_init_state=has_init,
         decay_lower_bound=self.decay_lower_bound,
         rms_norm_eps=self.rms_norm_eps,
+        step_states_f32=step_states,
     )
     if past_key_values is not None:
         past_key_values.recur_states[self.layer_idx] = state
+        if record_spec:
+            if not hasattr(past_key_values, "_step_recur_states") or past_key_values._step_recur_states is None:
+                past_key_values._step_recur_states = [None] * past_key_values.num_layers
+            past_key_values._step_recur_states[self.layer_idx] = step_states
 
     return self.o_proj(u_bf.reshape(bsz, seq_len, self.d_o).to(hidden_states.dtype))
 
