@@ -327,7 +327,7 @@ class TestNemoChonkSupport(unittest.TestCase):
         self.assertEqual(mtp.kv_len, 5)
         self.assertEqual(mtp._committed_kv_len, 5)
 
-        drafts, confs = mtp.draft_k_tokens(last_token_id=7, h_last=h_all[:, -1:, :], k=3, min_conf=0.0)
+        drafts, confs = mtp.draft_k_tokens(last_tok_id=7, last_hidden=h_all[:, -1:, :], max_draft_tokens=3, min_conf=0.0)
         self.assertEqual(len(drafts), 3)
         self.assertEqual(len(confs), 3)
         self.assertEqual(mtp.kv_len, 8)

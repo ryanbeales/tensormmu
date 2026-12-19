@@ -258,28 +258,49 @@ class NemoChonkMTPModule(nn.Module):
     def prepare_streaming_prefill(
         self,
         total_prompt_len: int,
-        hit_kv_cpu: Optional[Tuple[torch.Tensor, ...]] = None,
+        start_offset: int = 0,
+        kv_cpu_snap: Optional[Tuple[torch.Tensor, ...]] = None,
     ) -> None:
-        self.ensure_kv_capacity(max(256, int(total_prompt_len) + 64))
+        self.ensure_kv_capacity(max(256, int(total_prompt_len) + 256))
         self.kv_len = 0
         self._committed_kv_len = 0
-        if hit_kv_cpu is not None and len(hit_kv_cpu) >= 2 and self.k_cache is not None and self.v_cache is not None:
-            k_c, v_c = hit_kv_cpu[0], hit_kv_cpu[1]
-            n = int(k_c.shape[2])
+        want_n = max(0, int(start_offset) - 1) if int(start_offset) > 0 else 0
+        if kv_cpu_snap is not None and len(kv_cpu_snap) >= 2 and self.k_cache is not None and self.v_cache is not None:
+            k_c, v_c = kv_cpu_snap[0], kv_cpu_snap[1]
+            n = min(int(k_c.shape[2]), want_n) if want_n > 0 else int(k_c.shape[2])
             if n > 0:
-                self.k_cache[:, :, :n, :].copy_(k_c.to(device=self.device, dtype=self.dtype))
-                self.v_cache[:, :, :n, :].copy_(v_c.to(device=self.device, dtype=self.dtype))
-                if len(hit_kv_cpu) >= 3 and self.idx_k_cache is not None:
-                    self.idx_k_cache[:, :n, :].copy_(hit_kv_cpu[2].to(device=self.device, dtype=self.dtype))
+                self.k_cache[:, :, :n, :].copy_(k_c[:, :, :n, :].to(device=self.device, dtype=self.dtype))
+                self.v_cache[:, :, :n, :].copy_(v_c[:, :, :n, :].to(device=self.device, dtype=self.dtype))
+                if len(kv_cpu_snap) >= 3 and self.idx_k_cache is not None:
+                    self.idx_k_cache[:, :n, :].copy_(kv_cpu_snap[2][:, :n, :].to(device=self.device, dtype=self.dtype))
                 self.kv_len = n
                 self._committed_kv_len = n
 
     @torch.no_grad()
     def append_streaming_prefill_chunk(
         self,
-        next_tok_ids: torch.Tensor,
-        prev_hidden: torch.Tensor,
+        full_input_ids: torch.Tensor,
+        h_prev_last_gpu: Optional[torch.Tensor],
+        h_chunk_gpu: torch.Tensor,
+        p_start: int,
+        p_end: int,
     ) -> None:
+        ps, pe = int(p_start), int(p_end)
+        if pe <= ps:
+            return
+        if ps == 0:
+            if pe <= 1:
+                return
+            next_tok_ids = full_input_ids[:, 1:pe]
+            prev_hidden = h_chunk_gpu[:, :-1, :]
+        else:
+            next_tok_ids = full_input_ids[:, ps:pe]
+            if pe - ps == 1:
+                assert h_prev_last_gpu is not None
+                prev_hidden = h_prev_last_gpu
+            else:
+                assert h_prev_last_gpu is not None
+                prev_hidden = torch.cat([h_prev_last_gpu, h_chunk_gpu[:, :-1, :]], dim=1)
         n_toks = int(next_tok_ids.shape[1])
         if n_toks <= 0:
             return
@@ -289,12 +310,12 @@ class NemoChonkMTPModule(nn.Module):
         self._committed_kv_len = self.kv_len
 
     @torch.no_grad()
-    def prefill_from_hidden(self, prompt_ids: torch.Tensor, h_all: torch.Tensor) -> None:
-        seq_len = int(prompt_ids.shape[1])
-        self.prepare_streaming_prefill(seq_len, hit_kv_cpu=None)
+    def prefill_from_hidden(self, input_ids: torch.Tensor, hidden_states: torch.Tensor) -> None:
+        seq_len = int(input_ids.shape[1])
+        self.prepare_streaming_prefill(seq_len, start_offset=0, kv_cpu_snap=None)
         if seq_len <= 1:
             return
-        self.append_streaming_prefill_chunk(prompt_ids[:, 1:], h_all[:, :-1, :])
+        self.append_streaming_prefill_chunk(input_ids, None, hidden_states, 0, seq_len)
 
     def snapshot_kv_cpu(self, upto_entries: Optional[int] = None) -> Optional[Tuple[torch.Tensor, ...]]:
         if self.k_cache is None or self.v_cache is None or self.idx_k_cache is None:
@@ -311,20 +332,21 @@ class NemoChonkMTPModule(nn.Module):
     @torch.no_grad()
     def draft_k_tokens(
         self,
-        last_token_id: int,
-        h_last: torch.Tensor,
-        k: int = 3,
-        min_conf: float = 0.55,
+        last_tok_id: int,
+        last_hidden: torch.Tensor,
+        max_draft_tokens: int = 3,
+        min_conf: float = 0.35,
+        eos_ids: Optional[Any] = None,
     ) -> Tuple[List[int], List[float]]:
-        k_req = max(0, min(int(k), 6))
+        k_req = max(0, min(int(max_draft_tokens), 6))
         if k_req == 0:
             return [], []
         self.kv_len = self._committed_kv_len
         lm_head = self._get_lm_head()
         drafts: List[int] = []
         confs: List[float] = []
-        cur_tok = int(last_token_id)
-        cur_h = h_last.to(device=self.device, dtype=self.dtype)
+        cur_tok = int(last_tok_id)
+        cur_h = last_hidden.to(device=self.device, dtype=self.dtype)
         if cur_h.ndim == 2:
             cur_h = cur_h.unsqueeze(1)
 
@@ -339,16 +361,16 @@ class NemoChonkMTPModule(nn.Module):
                 logits = lm_head(h_next).float()
             l_vec = logits[0, 0]
             top_val, top_id = torch.max(l_vec, dim=-1)
-            # Fast exact softmax confidence of argmax without full-vocab sort
             lse = torch.logsumexp(l_vec, dim=-1)
             conf = float(torch.exp(top_val - lse).item())
             tid = int(top_id.item())
             if step_i > 0 and conf < float(min_conf):
-                # Roll back this low-confidence step's KV write
                 self.kv_len -= 1
                 break
             drafts.append(tid)
             confs.append(conf)
+            if eos_ids is not None and tid in eos_ids:
+                break
             cur_tok = tid
             cur_h = h_next
         return drafts, confs
