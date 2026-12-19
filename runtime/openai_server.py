@@ -1001,7 +1001,7 @@ class TensorMMUEngine:
                 try:
                     from runtime.nemochonk_mtp import fetch_and_compile_nemochonk_mtp_via_range
 
-                    self.set_bootstrap_state("loading", f"Fetching & packing NemoChonk 3-token MTP weights for `{model_id}`...")
+                    self.set_bootstrap_state("loading", f"Fetching & packing NemoChonk 3-token MTP weights for `{os.path.basename(cart_dir)}`...")
                     fetch_and_compile_nemochonk_mtp_via_range(
                         cartridge_dir=cart_dir,
                         device=self.device,
