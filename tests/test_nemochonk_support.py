@@ -192,5 +192,37 @@ class TestNemoChonkSupport(unittest.TestCase):
                 self.assertTrue(torch.isfinite(out_pre).all())
 
 
+    def test_mistral_think_tag_splitting(self) -> None:
+        from runtime.openai_server import _split_thinking_and_answer
+
+        class _FakeMistralTok:
+            unk_token_id = 0
+            _vocab = {36: "[THINK]", 37: "[/THINK]", 100: "step 1", 101: "Final answer."}
+
+            def convert_tokens_to_ids(self, tok: str) -> int:
+                for k, v in self._vocab.items():
+                    if v == tok:
+                        return k
+                return 0
+
+            def decode(self, ids, skip_special_tokens: bool = False) -> str:
+                parts = []
+                for i in ids:
+                    s = self._vocab.get(int(i), "")
+                    if skip_special_tokens and s in ("[THINK]", "[/THINK]"):
+                        continue
+                    parts.append(s)
+                return "".join(parts)
+
+        tok = _FakeMistralTok()
+        r, ans, _ = _split_thinking_and_answer([36, 100, 37, 101], tok)
+        self.assertEqual(r, "step 1")
+        self.assertEqual(ans, "Final answer.")
+
+        r2, ans2, _ = _split_thinking_and_answer([36, 100], tok)
+        self.assertEqual(r2, "step 1")
+        self.assertEqual(ans2, "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -349,11 +349,14 @@ def _split_thinking_and_answer(
     gemma_close_id = _tok_id_or_none(tokenizer, "<channel|>")
     think_open_id = _tok_id_or_none(tokenizer, "<think>")
     think_close_id = _tok_id_or_none(tokenizer, "</think>")
+    mistral_open_id = _tok_id_or_none(tokenizer, "[THINK]")
+    mistral_close_id = _tok_id_or_none(tokenizer, "[/THINK]")
     tool_open_ids = {
         tid
         for tid in (
             _tok_id_or_none(tokenizer, "<tool_call>"),
             _tok_id_or_none(tokenizer, "<|tool_call>"),
+            _tok_id_or_none(tokenizer, "[TOOL_CALLS]"),
         )
         if tid is not None
     }
@@ -391,6 +394,20 @@ def _split_thinking_and_answer(
         rest_raw = tokenizer.decode(ans_ids, skip_special_tokens=False)
         return (thought_clean if thought_clean else None), rest_clean, rest_raw
 
+    # 2b. Exact special-token ID split for Mistral 5 / NemoChonk (`[THINK]` ... `[/THINK]`)
+    if mistral_close_id is not None and mistral_close_id in id_list:
+        pos = id_list.index(mistral_close_id)
+        t_ids = id_list[:pos]
+        if t_ids and mistral_open_id is not None and t_ids[0] == mistral_open_id:
+            t_ids = t_ids[1:]
+        ans_ids = id_list[pos + 1 :]
+        thought_clean = _strip_known_special(tokenizer.decode(t_ids, skip_special_tokens=True)).replace(
+            "[THINK]", ""
+        ).strip()
+        rest_clean = tokenizer.decode(ans_ids, skip_special_tokens=True).lstrip("\n")
+        rest_raw = tokenizer.decode(ans_ids, skip_special_tokens=False)
+        return (thought_clean if thought_clean else None), rest_clean, rest_raw
+
     raw_with_spec = tokenizer.decode(id_list, skip_special_tokens=False)
     clean_full = tokenizer.decode(id_list, skip_special_tokens=True)
 
@@ -419,24 +436,39 @@ def _split_thinking_and_answer(
             rest_clean = _strip_known_special(rest_raw).lstrip("\n")
         return (thought_clean if thought_clean else None), rest_clean, rest_raw
 
-    # 4. Unclosed thinking block (`</think>` omitted before `<tool_call>` or truncated at `max_tokens`/`<|im_end|>`)
+    if "[/THINK]" in raw_with_spec:
+        after_open_raw = raw_with_spec.split("[THINK]", 1)[1] if "[THINK]" in raw_with_spec else raw_with_spec
+        thought_raw, rest_raw = after_open_raw.split("[/THINK]", 1)
+        if "[/THINK]" in clean_full:
+            after_open_clean = clean_full.split("[THINK]", 1)[1] if "[THINK]" in clean_full else clean_full
+            thought_part, rest_part = after_open_clean.split("[/THINK]", 1)
+            thought_clean = thought_part.strip()
+            rest_clean = rest_part.lstrip("\n")
+        else:
+            thought_clean = _strip_known_special(thought_raw).strip()
+            rest_clean = _strip_known_special(rest_raw).lstrip("\n")
+        return (thought_clean if thought_clean else None), rest_clean, rest_raw
+
+    # 4. Unclosed thinking block (`</think>` / `[/THINK]` omitted before tool call or truncated at `max_tokens`)
     opened_thought = bool(
         prompt_opened_thought
         or (think_open_id is not None and id_list[0] == think_open_id)
+        or (mistral_open_id is not None and id_list[0] == mistral_open_id)
         or (gemma_open_id is not None and id_list[0] == gemma_open_id)
         or (gemma_channel_open_id is not None and id_list[0] == gemma_channel_open_id)
-        or raw_with_spec.lstrip().startswith(("<think>", "<|channel>thought"))
+        or raw_with_spec.lstrip().startswith(("<think>", "[THINK]", "<|channel>thought"))
     )
     if opened_thought:
         tc_pos = next((i for i, t in enumerate(id_list) if t in tool_open_ids), None)
         if tc_pos is not None:
             t_ids = id_list[:tc_pos]
-            if t_ids and t_ids[0] in (think_open_id, gemma_open_id):
+            if t_ids and t_ids[0] in (think_open_id, mistral_open_id, gemma_open_id):
                 t_ids = t_ids[1:]
             ans_ids = id_list[tc_pos:]
             thought_clean = (
                 _strip_known_special(tokenizer.decode(t_ids, skip_special_tokens=True))
                 .replace("<think>", "")
+                .replace("[THINK]", "")
                 .replace("<|channel>thought", "")
                 .strip()
             )
@@ -444,7 +476,7 @@ def _split_thinking_and_answer(
             rest_raw = tokenizer.decode(ans_ids, skip_special_tokens=False)
             return (thought_clean if thought_clean else None), rest_clean, rest_raw
 
-        for mk in ("<tool_call>", "<|tool_call>"):
+        for mk in ("<tool_call>", "<|tool_call>", "[TOOL_CALLS]"):
             mk_pos = raw_with_spec.find(mk)
             if mk_pos != -1:
                 thought_raw = raw_with_spec[:mk_pos]
@@ -452,6 +484,7 @@ def _split_thinking_and_answer(
                 thought_clean = (
                     _strip_known_special(thought_raw)
                     .replace("<think>", "")
+                    .replace("[THINK]", "")
                     .replace("<|channel>thought", "")
                     .strip()
                 )
@@ -460,6 +493,7 @@ def _split_thinking_and_answer(
         thought_clean = (
             _strip_known_special(clean_full)
             .replace("<think>", "")
+            .replace("[THINK]", "")
             .replace("<|channel>thought", "")
             .strip()
         )
@@ -1526,7 +1560,7 @@ class TensorMMUEngine:
         out: Set[int] = set()
         if self.tokenizer is not None and hasattr(self.tokenizer, "convert_tokens_to_ids"):
             unk = getattr(self.tokenizer, "unk_token_id", -1)
-            for tok_str in ("<think>", "<|channel>", "<|channel>thought"):
+            for tok_str in ("<think>", "[THINK]", "<|channel>", "<|channel>thought"):
                 tid = self.tokenizer.convert_tokens_to_ids(tok_str)
                 if isinstance(tid, int) and tid >= 0 and tid != unk:
                     out.add(int(tid))
@@ -1537,7 +1571,7 @@ class TensorMMUEngine:
         out: Set[int] = set()
         if self.tokenizer is not None and hasattr(self.tokenizer, "convert_tokens_to_ids"):
             unk = getattr(self.tokenizer, "unk_token_id", -1)
-            for tok_str in ("<tool_call>", "<|tool_call>"):
+            for tok_str in ("<tool_call>", "<|tool_call>", "[TOOL_CALLS]"):
                 tid = self.tokenizer.convert_tokens_to_ids(tok_str)
                 if isinstance(tid, int) and tid >= 0 and tid != unk:
                     out.add(int(tid))
@@ -1549,7 +1583,7 @@ class TensorMMUEngine:
             return False
         tail_ids = prompt_ids.reshape(-1)[-8:].tolist()
         tail_txt = self.tokenizer.decode(tail_ids, skip_special_tokens=False).rstrip()
-        return tail_txt.endswith("<think>") or tail_txt.endswith("<|channel>thought")
+        return tail_txt.endswith("<think>") or tail_txt.endswith("[THINK]") or tail_txt.endswith("<|channel>thought")
 
     def _resolve_thought_close_spec(self, enable_thinking: bool) -> Tuple[Optional[int], List[int]]:
         """Returns `(thought_end_token_id, force_close_token_ids)` for Gemma 4 or Qwen3-Next thinking budgets."""
@@ -1568,6 +1602,9 @@ class TensorMMUEngine:
                     return tid, ([*nl_ids, int(tid)] if nl_ids else [int(tid)])
                 close_ids = self.tokenizer.encode("\n</think>\n\n", add_special_tokens=False)
                 return tid, (close_ids if close_ids else [tid])
+            mid = self.tokenizer.convert_tokens_to_ids("[/THINK]")
+            if isinstance(mid, int) and mid >= 0 and mid != unk:
+                return int(mid), [int(mid)]
         return None, []
 
     def _resolve_tool_stop_token_ids(self, tools_active: bool) -> Set[int]:
@@ -3792,7 +3829,7 @@ def create_openai_web_app(
                 nonlocal strip_gemma_thought_hdr, gemma_hdr_buf
                 if not enable_thinking:
                     return ""
-                r_txt = raw_r.replace("<think>", "").replace("<|channel>thought", "")
+                r_txt = raw_r.replace("<think>", "").replace("[THINK]", "").replace("<|channel>thought", "")
                 if not strip_gemma_thought_hdr:
                     return r_txt
                 gemma_hdr_buf += r_txt
@@ -4258,7 +4295,7 @@ def create_openai_web_app(
                 nonlocal strip_gemma_thought_hdr, gemma_hdr_buf
                 if not enable_thinking:
                     return ""
-                r_txt = raw_r.replace("<think>", "").replace("<|channel>thought", "")
+                r_txt = raw_r.replace("<think>", "").replace("[THINK]", "").replace("<|channel>thought", "")
                 if not strip_gemma_thought_hdr:
                     return r_txt
                 gemma_hdr_buf += r_txt
