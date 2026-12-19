@@ -361,8 +361,21 @@ def _assess_manifest_fit(
         compiled_indices = manifest.get("compiled_layer_indices", [])
         layers_meta = manifest.get("layers", {})
         first_moe = layers_meta.get(str(compiled_indices[0]), {}) if compiled_indices else {}
-        num_experts = int(first_moe.get("num_experts") or tc.get("num_experts", 128))
-        top_k = int(tc.get("num_experts_per_tok") or tc.get("top_k_experts") or 8)
+        first_moe_meta = first_moe.get("moe_meta") or {}
+        num_experts = int(
+            first_moe.get("num_experts")
+            or first_moe_meta.get("num_experts")
+            or tc.get("num_experts")
+            or tc.get("n_routed_experts")
+            or tc.get("moe_num_experts")
+            or 128
+        )
+        top_k = int(
+            tc.get("num_experts_per_tok")
+            or tc.get("top_k_experts")
+            or tc.get("moe_num_experts_per_tok")
+            or 8
+        )
         from runtime.layer_sensitivity import resolve_layer_l1_bits
         from runtime.moe_tlb_kernels import WINAExpertPageLayout
 
@@ -375,18 +388,22 @@ def _assess_manifest_fit(
         bytes_per_slot_all_layers = 0
         for l_idx in compiled_indices:
             li = layers_meta.get(str(l_idx), {})
-            d_m_l = int(li.get("d_model") or tc.get("hidden_size", 2048))
-            d_i_l = int(li.get("d_ffn") or tc.get("moe_intermediate_size", 512))
+            li_meta = li.get("moe_meta") or {}
+            li_lay = li_meta.get("layout") or {}
+            d_m_l = int(li.get("d_model") or li_meta.get("d_model") or tc.get("moe_expert_latent_dim") or tc.get("hidden_size", 2048))
+            d_i_l = int(li.get("d_ffn") or li_meta.get("d_ffn") or tc.get("moe_intermediate_size") or tc.get("moe_expert_hidden_dim", 512))
+            is_gated_l = bool(li_lay.get("is_gated", True))
             l_bits = layer_l1_bits.get(int(l_idx), 4)
             if l_bits in (2, 3) and d_m_l % 64 == 0:
-                p_bytes = WINAExpertPageLayout.compute(d_m_l, d_i_l, bits=l_bits).page_bytes
+                p_bytes = WINAExpertPageLayout.compute(d_m_l, d_i_l, bits=l_bits, is_gated=is_gated_l).page_bytes
             else:
-                p_bytes = int(li.get("page_bytes", 0))
+                p_bytes = int(li.get("page_bytes") or li_lay.get("page_bytes") or 0)
                 if p_bytes <= 0:
                     lay = ContiguousExpertPageLayout.compute(
                         d_m_l,
                         d_i_l,
                         int(manifest.get("expert_group_size", 64)),
+                        is_gated=is_gated_l,
                     )
                     p_bytes = lay.page_bytes
             bytes_per_slot_all_layers += p_bytes
