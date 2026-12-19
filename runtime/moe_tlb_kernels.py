@@ -5309,6 +5309,7 @@ class MoETLBLayerLauncher:
 
         if not self.layout.is_gated:
             from runtime.nemochonk_kernels import (
+                launch_2mat_q3_or_q2_dp4a_forward_cuda,
                 launch_2mat_q3_or_q2_forward_cuda,
                 launch_2mat_u4_up_act_cuda,
             )
@@ -5324,23 +5325,58 @@ class MoETLBLayerLauncher:
                 eff_rht = 1 if l1_is_rht64 else 0
                 self._use_rht64.value = eff_rht
                 l2_ptr_eff = int(l2_wina_dev_ptr) if int(l2_wina_dev_ptr) != 0 else int(l2_zero_copy_dev_ptr)
-                launch_2mat_q3_or_q2_forward_cuda(
-                    bits=bits,
-                    x_bf16=x_bf16,
-                    tlb_pages=tlb_pages,
-                    l2_dev_ptr=l2_ptr_eff,
-                    top_k_weights=top_k_w_f32,
-                    active_slots=self._ws.active_slots,
-                    active_counts=self._ws.active_counts,
-                    active_tok_ids=self._ws.active_tok_ids,
-                    active_pair_ids=self._ws.active_pair_ids,
-                    num_unique_ptr=self._ws.num_unique,
-                    inter_f32=self._ws.inter_f32,
-                    partial_f32=self._ws.out_f32,
-                    wina_layout=self.wina_layout,
-                    max_unique=max_u,
-                    use_rht64=bool(eff_rht),
+                use_dp4a_2mat = (
+                    self.dp4a_enabled
+                    and (T >= self.dp4a_min_m)
+                    and (T <= MAX_FUSED_DECODE_TOKENS)
+                    and (self.layout.group_size == 64)
+                    and (self._args_quant_x is not None)
                 )
+                if use_dp4a_2mat:
+                    self._dp4a_write_nat.value = 1
+                    grid_qx = (T * self.layout.n_groups_d + 3) // 4
+                    rqx = libcuda.cuLaunchKernel(
+                        self._kd["moe_quantize_x_int8_grp64_kernel"].func,
+                        grid_qx, 1, 1, 128, 1, 1, 0, stream_h, self._args_quant_x, None,
+                    )
+                    if rqx != 0:
+                        raise RuntimeError(f"MoE 2-mat quantize_x failed: rqx={rqx}")
+                    launch_2mat_q3_or_q2_dp4a_forward_cuda(
+                        bits=bits,
+                        x_q8_nat=self._ws.x_q8_nat_buf,
+                        x_scale=self._ws.x_scale_buf,
+                        x_sum=self._ws.x_sum_buf,
+                        tlb_pages=tlb_pages,
+                        l2_dev_ptr=l2_ptr_eff,
+                        top_k_weights=top_k_w_f32,
+                        active_slots=self._ws.active_slots,
+                        active_counts=self._ws.active_counts,
+                        active_tok_ids=self._ws.active_tok_ids,
+                        active_pair_ids=self._ws.active_pair_ids,
+                        num_unique_ptr=self._ws.num_unique,
+                        inter_f32=self._ws.inter_f32,
+                        partial_f32=self._ws.out_f32,
+                        wina_layout=self.wina_layout,
+                        max_unique=max_u,
+                    )
+                else:
+                    launch_2mat_q3_or_q2_forward_cuda(
+                        bits=bits,
+                        x_bf16=x_bf16,
+                        tlb_pages=tlb_pages,
+                        l2_dev_ptr=l2_ptr_eff,
+                        top_k_weights=top_k_w_f32,
+                        active_slots=self._ws.active_slots,
+                        active_counts=self._ws.active_counts,
+                        active_tok_ids=self._ws.active_tok_ids,
+                        active_pair_ids=self._ws.active_pair_ids,
+                        num_unique_ptr=self._ws.num_unique,
+                        inter_f32=self._ws.inter_f32,
+                        partial_f32=self._ws.out_f32,
+                        wina_layout=self.wina_layout,
+                        max_unique=max_u,
+                        use_rht64=bool(eff_rht),
+                    )
                 grid_ep = (((tot_el >> 1) + 255) // 256) if eff_rht else ((tot_el + 255) // 256)
             else:
                 self._use_rht64.value = 0

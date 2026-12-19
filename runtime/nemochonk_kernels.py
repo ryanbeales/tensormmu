@@ -1231,6 +1231,308 @@ extern "C" __global__ void moe_2mat_q2_down_gather_kernel(
         dst[(lane << 1) + 1] = sum1;
     }
 }
+__device__ __forceinline__ int dp4a_u8_s8(unsigned int a_u8x4, unsigned int b_s8x4, int acc) {
+    int out;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a_u8x4), "r"(b_s8x4), "r"(acc));
+    return out;
+}
+
+__device__ __forceinline__ float half_warp_sum16(float v) {
+    #pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffU, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ void unpack_q3_half32_to_u8x4(
+    unsigned int w0,
+    unsigned int w1,
+    unsigned int w2,
+    uint2 out_u2[4]
+) {
+    unsigned int u[8];
+    u[0] = ((w0 >>  0) & 7U) | (((w0 >>  3) & 7U) << 8) | (((w0 >>  6) & 7U) << 16) | (((w0 >>  9) & 7U) << 24);
+    u[1] = ((w0 >> 12) & 7U) | (((w0 >> 15) & 7U) << 8) | (((w0 >> 18) & 7U) << 16) | (((w0 >> 21) & 7U) << 24);
+    unsigned int q10 = ((w0 >> 30) & 3U) | ((w1 & 1U) << 2);
+    u[2] = ((w0 >> 24) & 7U) | (((w0 >> 27) & 7U) << 8) | (q10 << 16) | (((w1 >> 1) & 7U) << 24);
+    u[3] = ((w1 >>  4) & 7U) | (((w1 >>  7) & 7U) << 8) | (((w1 >> 10) & 7U) << 16) | (((w1 >> 13) & 7U) << 24);
+    u[4] = ((w1 >> 16) & 7U) | (((w1 >> 19) & 7U) << 8) | (((w1 >> 22) & 7U) << 16) | (((w1 >> 25) & 7U) << 24);
+    unsigned int q21 = ((w1 >> 31) & 1U) | ((w2 & 3U) << 1);
+    u[5] = ((w1 >> 28) & 7U) | (q21 << 8) | (((w2 >> 2) & 7U) << 16) | (((w2 >> 5) & 7U) << 24);
+    u[6] = ((w2 >>  8) & 7U) | (((w2 >> 11) & 7U) << 8) | (((w2 >> 14) & 7U) << 16) | (((w2 >> 17) & 7U) << 24);
+    u[7] = ((w2 >> 20) & 7U) | (((w2 >> 23) & 7U) << 8) | (((w2 >> 26) & 7U) << 16) | (((w2 >> 29) & 7U) << 24);
+    out_u2[0] = make_uint2(u[0], u[1]);
+    out_u2[1] = make_uint2(u[2], u[3]);
+    out_u2[2] = make_uint2(u[4], u[5]);
+    out_u2[3] = make_uint2(u[6], u[7]);
+}
+
+__device__ __forceinline__ uint2 unpack_q2_8_to_u8x4(unsigned int w16) {
+    unsigned int lo = ((w16 >> 0) & 3U) | (((w16 >> 2) & 3U) << 8) | (((w16 >> 4) & 3U) << 16) | (((w16 >> 6) & 3U) << 24);
+    unsigned int hi = ((w16 >> 8) & 3U) | (((w16 >> 10) & 3U) << 8) | (((w16 >> 12) & 3U) << 16) | (((w16 >> 14) & 3U) << 24);
+    return make_uint2(lo, hi);
+}
+
+#define TILE_DP4A_GROUPS 16
+
+// 2h. W3A8-dp4a 2-Matrix Up + Clamped ReLU^2 * weight Kernel (2 rows/warp, L1 VRAM + L2 Zero-Copy RAM!)
+extern "C" __global__ void moe_2mat_q3_dp4a_up_act_kernel(
+    const uint2* __restrict__ x_q8_nat,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ x_sum,
+    const uint8_t* __restrict__ tlb_pages,
+    const uint8_t* __restrict__ l2_pages,
+    const float* __restrict__ top_k_weights,
+    const int* __restrict__ active_slots,
+    const int* __restrict__ active_counts,
+    const int* __restrict__ active_tok_ids,
+    const int* __restrict__ active_pair_ids,
+    const int* __restrict__ num_unique_ptr,
+    float* __restrict__ inter_f32,
+    int d_ffn,
+    int n_groups_d,
+    int row_bytes,
+    int page_bytes
+) {
+    const int u = blockIdx.y;
+    if (u >= __ldg(num_unique_ptr)) return;
+    const int m_cnt = __ldg(&active_counts[u]);
+    if (m_cnt <= 0) return;
+
+    __shared__ uint2 s_xq8[MAX_M][8][TILE_DP4A_GROUPS];
+    __shared__ float s_xsc[MAX_M][TILE_DP4A_GROUPS];
+    __shared__ float s_xsum[MAX_M][TILE_DP4A_GROUPS];
+    __shared__ int s_toks[MAX_M];
+    __shared__ float s_w[MAX_M];
+
+    const int tid = threadIdx.x;
+    const int half_warp = tid >> 4;   // 0..15 (16 rows per 256-thread block!)
+    const int gt = tid & 15;          // group index 0..15 within tile
+    const int row = blockIdx.x * (blockDim.x >> 4) + half_warp;
+
+    if (tid < m_cnt) {
+        s_toks[tid] = __ldg(&active_tok_ids[u * MAX_M + tid]);
+        s_w[tid] = __ldg(&top_k_weights[active_pair_ids[u * MAX_M + tid]]);
+    }
+    __syncthreads();
+
+    const int slot = __ldg(&active_slots[u]);
+    const uint8_t* page = (slot >= 0)
+        ? (tlb_pages + (size_t)slot * (size_t)page_bytes)
+        : (l2_pages + (size_t)(-2 - slot) * (size_t)page_bytes);
+    const uint8_t* w_ptr = (row < d_ffn) ? (page + (size_t)row * (size_t)row_bytes) : nullptr;
+    const unsigned int* w_u32 = (const unsigned int*)w_ptr;
+    const unsigned int* w_ms = (row < d_ffn) ? (const unsigned int*)(w_ptr + n_groups_d * 24) : nullptr;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int base_g = 0; base_g < n_groups_d; base_g += TILE_DP4A_GROUPS) {
+        const int g_cnt = (base_g + TILE_DP4A_GROUPS <= n_groups_d) ? TILE_DP4A_GROUPS : (n_groups_d - base_g);
+        const int g8 = g_cnt << 3;
+        const int total_u2 = m_cnt * g8;
+        for (int idx = tid; idx < total_u2; idx += blockDim.x) {
+            const int m = idx / g8;
+            const int rem = idx - m * g8;
+            const int g_loc = rem >> 3;
+            const int p = rem & 7;
+            const size_t g_abs = (size_t)s_toks[m] * (size_t)n_groups_d + (size_t)(base_g + g_loc);
+            s_xq8[m][p][g_loc ^ ((p << 1) & 15)] = __ldg(&x_q8_nat[(g_abs << 3) + (size_t)p]);
+        }
+        const int total_mg = m_cnt * g_cnt;
+        for (int idx = tid; idx < total_mg; idx += blockDim.x) {
+            const int m = idx / g_cnt;
+            const int g_loc = idx - m * g_cnt;
+            const size_t g_abs = (size_t)s_toks[m] * (size_t)n_groups_d + (size_t)(base_g + g_loc);
+            s_xsc[m][g_loc] = __ldg(&x_scale[g_abs]);
+            s_xsum[m][g_loc] = __ldg(&x_sum[g_abs]);
+        }
+        __syncthreads();
+
+        if (row < d_ffn && gt < g_cnt) {
+            const int g = base_g + gt;
+            const unsigned int wm = ld_cs_u32(&w_ms[g]);
+            const float mn = bf16_to_f32((bf16_t)(wm & 0xFFFFU));
+            const float sc = bf16_to_f32((bf16_t)(wm >> 16));
+            const unsigned int* wq = w_u32 + g * 6;
+            const unsigned int words[6] = {
+                ld_cs_u32(wq + 0), ld_cs_u32(wq + 1), ld_cs_u32(wq + 2),
+                ld_cs_u32(wq + 3), ld_cs_u32(wq + 4), ld_cs_u32(wq + 5)
+            };
+
+            int idot[MAX_M];
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) idot[m] = 0;
+
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint2 qw_vec[4];
+                unpack_q3_half32_to_u8x4(words[h * 3 + 0], words[h * 3 + 1], words[h * 3 + 2], qw_vec);
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < m_cnt) {
+                        #pragma unroll
+                        for (int sub = 0; sub < 4; ++sub) {
+                            const int p = (h << 2) + sub;
+                            const uint2 xv = s_xq8[m][p][gt ^ ((p << 1) & 15)];
+                            idot[m] = dp4a_u8_s8(qw_vec[sub].x, xv.x, idot[m]);
+                            idot[m] = dp4a_u8_s8(qw_vec[sub].y, xv.y, idot[m]);
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < m_cnt) {
+                    acc[m] += (float)idot[m] * (sc * s_xsc[m][gt]) + mn * s_xsum[m][gt];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < d_ffn) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) {
+                float gv = half_warp_sum16(acc[m]);
+                if (gt == 0) {
+                    inter_f32[((size_t)u * MAX_M + (size_t)m) * (size_t)d_ffn + row] = clamped_relu2_f32(gv) * s_w[m];
+                }
+            }
+        }
+    }
+}
+
+// 2i. W2A8-dp4a 2-Matrix Up + Clamped ReLU^2 * weight Kernel (2 rows/warp, L1 VRAM + L2 Zero-Copy RAM!)
+extern "C" __global__ void moe_2mat_q2_dp4a_up_act_kernel(
+    const uint2* __restrict__ x_q8_nat,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ x_sum,
+    const uint8_t* __restrict__ tlb_pages,
+    const uint8_t* __restrict__ l2_pages,
+    const float* __restrict__ top_k_weights,
+    const int* __restrict__ active_slots,
+    const int* __restrict__ active_counts,
+    const int* __restrict__ active_tok_ids,
+    const int* __restrict__ active_pair_ids,
+    const int* __restrict__ num_unique_ptr,
+    float* __restrict__ inter_f32,
+    int d_ffn,
+    int n_groups_d,
+    int row_bytes,
+    int page_bytes
+) {
+    const int u = blockIdx.y;
+    if (u >= __ldg(num_unique_ptr)) return;
+    const int m_cnt = __ldg(&active_counts[u]);
+    if (m_cnt <= 0) return;
+
+    __shared__ uint2 s_xq8[MAX_M][8][TILE_DP4A_GROUPS];
+    __shared__ float s_xsc[MAX_M][TILE_DP4A_GROUPS];
+    __shared__ float s_xsum[MAX_M][TILE_DP4A_GROUPS];
+    __shared__ int s_toks[MAX_M];
+    __shared__ float s_w[MAX_M];
+
+    const int tid = threadIdx.x;
+    const int half_warp = tid >> 4;
+    const int gt = tid & 15;
+    const int row = blockIdx.x * (blockDim.x >> 4) + half_warp;
+
+    if (tid < m_cnt) {
+        s_toks[tid] = __ldg(&active_tok_ids[u * MAX_M + tid]);
+        s_w[tid] = __ldg(&top_k_weights[active_pair_ids[u * MAX_M + tid]]);
+    }
+    __syncthreads();
+
+    const int slot = __ldg(&active_slots[u]);
+    const uint8_t* page = (slot >= 0)
+        ? (tlb_pages + (size_t)slot * (size_t)page_bytes)
+        : (l2_pages + (size_t)(-2 - slot) * (size_t)page_bytes);
+    const uint8_t* w_ptr = (row < d_ffn) ? (page + (size_t)row * (size_t)row_bytes) : nullptr;
+    const unsigned int* w_u32 = (const unsigned int*)w_ptr;
+    const unsigned int* w_ms = (row < d_ffn) ? (const unsigned int*)(w_ptr + n_groups_d * 16) : nullptr;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int base_g = 0; base_g < n_groups_d; base_g += TILE_DP4A_GROUPS) {
+        const int g_cnt = (base_g + TILE_DP4A_GROUPS <= n_groups_d) ? TILE_DP4A_GROUPS : (n_groups_d - base_g);
+        const int g8 = g_cnt << 3;
+        const int total_u2 = m_cnt * g8;
+        for (int idx = tid; idx < total_u2; idx += blockDim.x) {
+            const int m = idx / g8;
+            const int rem = idx - m * g8;
+            const int g_loc = rem >> 3;
+            const int p = rem & 7;
+            const size_t g_abs = (size_t)s_toks[m] * (size_t)n_groups_d + (size_t)(base_g + g_loc);
+            s_xq8[m][p][g_loc ^ ((p << 1) & 15)] = __ldg(&x_q8_nat[(g_abs << 3) + (size_t)p]);
+        }
+        const int total_mg = m_cnt * g_cnt;
+        for (int idx = tid; idx < total_mg; idx += blockDim.x) {
+            const int m = idx / g_cnt;
+            const int g_loc = idx - m * g_cnt;
+            const size_t g_abs = (size_t)s_toks[m] * (size_t)n_groups_d + (size_t)(base_g + g_loc);
+            s_xsc[m][g_loc] = __ldg(&x_scale[g_abs]);
+            s_xsum[m][g_loc] = __ldg(&x_sum[g_abs]);
+        }
+        __syncthreads();
+
+        if (row < d_ffn && gt < g_cnt) {
+            const int g = base_g + gt;
+            const unsigned int wm = ld_cs_u32(&w_ms[g]);
+            const float mn = bf16_to_f32((bf16_t)(wm & 0xFFFFU));
+            const float sc = bf16_to_f32((bf16_t)(wm >> 16));
+            const unsigned int* wq = w_u32 + g * 4;
+
+            int idot[MAX_M];
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) idot[m] = 0;
+
+            #pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                const unsigned int ww = ld_cs_u32(wq + wi);
+                const uint2 q_lo = unpack_q2_8_to_u8x4(ww & 0xFFFFU);
+                const uint2 q_hi = unpack_q2_8_to_u8x4(ww >> 16);
+                const int p0 = wi * 2;
+                const int p1 = wi * 2 + 1;
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < m_cnt) {
+                        const uint2 xv0 = s_xq8[m][p0][gt ^ ((p0 << 1) & 15)];
+                        const uint2 xv1 = s_xq8[m][p1][gt ^ ((p1 << 1) & 15)];
+                        idot[m] = dp4a_u8_s8(q_lo.x, xv0.x, idot[m]);
+                        idot[m] = dp4a_u8_s8(q_lo.y, xv0.y, idot[m]);
+                        idot[m] = dp4a_u8_s8(q_hi.x, xv1.x, idot[m]);
+                        idot[m] = dp4a_u8_s8(q_hi.y, xv1.y, idot[m]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < m_cnt) {
+                    acc[m] += (float)idot[m] * (sc * s_xsc[m][gt]) + mn * s_xsum[m][gt];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < d_ffn) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) {
+                float gv = half_warp_sum16(acc[m]);
+                if (gt == 0) {
+                    inter_f32[((size_t)u * MAX_M + (size_t)m) * (size_t)d_ffn + row] = clamped_relu2_f32(gv) * s_w[m];
+                }
+            }
+        }
+    }
+}
 """
 
 _KERNEL_NAMES = (
@@ -1244,6 +1546,8 @@ _KERNEL_NAMES = (
     "moe_2mat_q2_up_act_kernel",
     "moe_2mat_q3_down_gather_kernel",
     "moe_2mat_q2_down_gather_kernel",
+    "moe_2mat_q3_dp4a_up_act_kernel",
+    "moe_2mat_q2_dp4a_up_act_kernel",
 )
 
 _COMPILED_CACHE: Dict[int, Tuple[Any, Dict[str, Any]]] = {}
@@ -1519,6 +1823,71 @@ def launch_2mat_q3_or_q2_forward_cuda(
         ctypes.c_int32(wina_layout.row_bytes),
         ctypes.c_int32(wina_layout.page_bytes),
         ctypes.c_int32(1 if use_rht64 else 0),
+    ]
+    _launch(cu, up_fn, (grid_x_up, max_unique, 1), (256, 1, 1), args_up, stream)
+
+    args_dn = [
+        ctypes.c_uint64(inter_f32.data_ptr()),
+        ctypes.c_uint64(tlb_pages.data_ptr()),
+        ctypes.c_uint64(int(l2_dev_ptr)),
+        ctypes.c_uint64(active_slots.data_ptr()),
+        ctypes.c_uint64(active_counts.data_ptr()),
+        ctypes.c_uint64(active_pair_ids.data_ptr()),
+        ctypes.c_uint64(num_unique_ptr.data_ptr()),
+        ctypes.c_uint64(partial_f32.data_ptr()),
+        ctypes.c_int32(wina_layout.d_model),
+        ctypes.c_int32(wina_layout.d_ffn),
+        ctypes.c_int32(wina_layout.n_groups_d),
+        ctypes.c_int32(wina_layout.row_bytes),
+        ctypes.c_int32(wina_layout.page_bytes),
+        ctypes.c_int32(wina_layout.off_slabs),
+    ]
+    _launch(cu, dn_fn, (wina_layout.n_groups_d, max_unique, 1), (256, 1, 1), args_dn, stream)
+
+
+@torch.no_grad()
+def launch_2mat_q3_or_q2_dp4a_forward_cuda(
+    bits: int,
+    x_q8_nat: torch.Tensor,
+    x_scale: torch.Tensor,
+    x_sum: torch.Tensor,
+    tlb_pages: torch.Tensor,
+    l2_dev_ptr: int,
+    top_k_weights: torch.Tensor,
+    active_slots: torch.Tensor,
+    active_counts: torch.Tensor,
+    active_tok_ids: torch.Tensor,
+    active_pair_ids: torch.Tensor,
+    num_unique_ptr: torch.Tensor,
+    inter_f32: torch.Tensor,
+    partial_f32: torch.Tensor,
+    wina_layout: Any,
+    max_unique: int,
+) -> None:
+    """Runs hardware `dp4a` INT8-act 2-matrix up+clamped_relu2 (16 rows/block) + down_gather across L1/L2."""
+    cu, funcs = _get_nemochonk_kernels(tlb_pages.device)
+    stream = torch.cuda.current_stream(tlb_pages.device)._as_parameter_
+    up_fn = funcs["moe_2mat_q2_dp4a_up_act_kernel" if bits == 2 else "moe_2mat_q3_dp4a_up_act_kernel"]
+    dn_fn = funcs["moe_2mat_q2_down_gather_kernel" if bits == 2 else "moe_2mat_q3_down_gather_kernel"]
+
+    grid_x_up = (wina_layout.d_ffn + 15) // 16
+    args_up = [
+        ctypes.c_uint64(x_q8_nat.data_ptr()),
+        ctypes.c_uint64(x_scale.data_ptr()),
+        ctypes.c_uint64(x_sum.data_ptr()),
+        ctypes.c_uint64(tlb_pages.data_ptr()),
+        ctypes.c_uint64(int(l2_dev_ptr)),
+        ctypes.c_uint64(top_k_weights.data_ptr()),
+        ctypes.c_uint64(active_slots.data_ptr()),
+        ctypes.c_uint64(active_counts.data_ptr()),
+        ctypes.c_uint64(active_tok_ids.data_ptr()),
+        ctypes.c_uint64(active_pair_ids.data_ptr()),
+        ctypes.c_uint64(num_unique_ptr.data_ptr()),
+        ctypes.c_uint64(inter_f32.data_ptr()),
+        ctypes.c_int32(wina_layout.d_ffn),
+        ctypes.c_int32(wina_layout.n_groups_d),
+        ctypes.c_int32(wina_layout.row_bytes),
+        ctypes.c_int32(wina_layout.page_bytes),
     ]
     _launch(cu, up_fn, (grid_x_up, max_unique, 1), (256, 1, 1), args_up, stream)
 

@@ -2984,10 +2984,18 @@ def load_nvm_cartridge(
             else:
                 install_fast_moe_core_kernels(model)
 
-            graph_runner = CUDAGraphDecodeRunner(model, moe_experts_by_layer)
-            if graph_runner.is_supported:
-                model._nvm_graph_runner = graph_runner  # type: ignore[attr-defined]
-                cuda_graph_mode = graph_runner.active_graph_mode
+            if model.__class__.__name__ == "NemoChonkForConditionalGeneration":
+                from runtime.nemochonk_graph_decode import NemoChonkGraphDecodeRunner
+
+                graph_runner: Any = NemoChonkGraphDecodeRunner(model, moe_experts_by_layer, device=dev)
+                if getattr(graph_runner, "_supported", False):
+                    model._nvm_graph_runner = graph_runner  # type: ignore[attr-defined]
+                    cuda_graph_mode = graph_runner.active_graph_mode
+            else:
+                graph_runner = CUDAGraphDecodeRunner(model, moe_experts_by_layer)
+                if graph_runner.is_supported:
+                    model._nvm_graph_runner = graph_runner  # type: ignore[attr-defined]
+                    cuda_graph_mode = graph_runner.active_graph_mode
 
         model.eval()
         if torch.cuda.is_available() and dev.type == "cuda":
