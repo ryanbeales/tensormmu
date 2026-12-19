@@ -974,6 +974,8 @@ _SHARED_WORKSPACES_BY_DEVICE: Dict[int, "PhaseCWorkspace"] = {}
 def detect_act_kind(act_fn: nn.Module) -> int:
     """Maps standard HuggingFace/PyTorch gated-MLP activations to Phase C device `act_kind`."""
     cls_name = type(act_fn).__name__.lower()
+    if "clampedrelu2" in cls_name or "relu2" in cls_name or "squaredrelu" in cls_name:
+        return 3
     if "silu" in cls_name or "swish" in cls_name:
         return 2
     if "gelutanh" in cls_name or "newgelu" in cls_name or "fastgelu" in cls_name:

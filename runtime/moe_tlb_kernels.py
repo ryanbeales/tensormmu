@@ -67,14 +67,23 @@ class ContiguousExpertPageLayout:
     off_dn_scale: int
     bytes_dn_scale: int
     page_bytes: int
+    is_gated: bool = True
 
     @classmethod
-    def compute(cls, d_model: int, d_ffn: int, group_size: int = 64) -> "ContiguousExpertPageLayout":
+    def compute(
+        cls,
+        d_model: int,
+        d_ffn: int,
+        group_size: int = 64,
+        is_gated: bool = True,
+    ) -> "ContiguousExpertPageLayout":
         if group_size <= 0 or (group_size % 2) != 0:
             raise ValueError(f"group_size must be positive and even, got {group_size}.")
         d_m = int(d_model)
         d_i = int(d_ffn)
         g = int(group_size)
+        gated = bool(is_gated)
+        n_up_rows = (2 * d_i) if gated else d_i
 
         d_pad = _align_up(d_m, g)
         d_pad_half = d_pad // 2
@@ -85,16 +94,16 @@ class ContiguousExpertPageLayout:
         n_groups_i = i_pad // g
 
         off_gu_q4 = 0
-        bytes_gu_q4 = (2 * d_i) * d_pad_half
+        bytes_gu_q4 = n_up_rows * d_pad_half
 
         off_dn_q4 = _align_up(off_gu_q4 + bytes_gu_q4, SUBTENSOR_ALIGN_BYTES)
         bytes_dn_q4 = d_m * i_pad_half
 
         off_gu_wmin = _align_up(off_dn_q4 + bytes_dn_q4, SUBTENSOR_ALIGN_BYTES)
-        bytes_gu_wmin = (2 * d_i) * n_groups_d * 2  # bf16
+        bytes_gu_wmin = n_up_rows * n_groups_d * 2  # bf16
 
         off_gu_scale = _align_up(off_gu_wmin + bytes_gu_wmin, SUBTENSOR_ALIGN_BYTES)
-        bytes_gu_scale = (2 * d_i) * n_groups_d * 2  # bf16
+        bytes_gu_scale = n_up_rows * n_groups_d * 2  # bf16
 
         off_dn_wmin = _align_up(off_gu_scale + bytes_gu_scale, SUBTENSOR_ALIGN_BYTES)
         bytes_dn_wmin = d_m * n_groups_i * 2  # bf16
@@ -126,10 +135,15 @@ class ContiguousExpertPageLayout:
             off_dn_scale=off_dn_scale,
             bytes_dn_scale=bytes_dn_scale,
             page_bytes=page_bytes,
+            is_gated=gated,
         )
 
-    def to_dict(self) -> Dict[str, int]:
-        return {k: int(getattr(self, k)) for k in self.__dataclass_fields__}
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k in self.__dataclass_fields__:
+            v = getattr(self, k)
+            out[k] = bool(v) if k == "is_gated" else int(v)
+        return out
 
 
 @dataclass(frozen=True)
@@ -146,25 +160,28 @@ class WINAExpertPageLayout:
     off_slabs: int
     page_bytes: int
     bits: int = 4
+    is_gated: bool = True
 
     @classmethod
-    def compute(cls, d_model: int, d_ffn: int, bits: int = 4) -> "WINAExpertPageLayout":
+    def compute(cls, d_model: int, d_ffn: int, bits: int = 4, is_gated: bool = True) -> "WINAExpertPageLayout":
         d_m = int(d_model)
         d_i = int(d_ffn)
         b = int(bits)
         b = 2 if b == 2 else (3 if b == 3 else 4)
+        gated = bool(is_gated)
         assert d_m % 64 == 0, f"WINAExpertPageLayout requires d_model % 64 == 0, got {d_m}"
         n_groups = d_m // 64
-        # Per-row layout (128B GPU cacheline aligned — zero 256B padding waste!):
+        # Per-row layout:
         #   bits=4: [n_groups * 32 B of UINT4] + [n_groups * 4 B of (wmin_bf16, scale_bf16)] = n_groups * 36 B
         #   bits=3: [n_groups * 24 B of packed UINT3 (32w -> 3 uint32)] + [n_groups * 4 B of (wmin_bf16, scale_bf16)] = n_groups * 28 B
         #   bits=2: [n_groups * 16 B of packed UINT2 (32w -> 2 uint32)] + [n_groups * 4 B of (wmin_bf16, scale_bf16)] = n_groups * 20 B
         bytes_per_grp = 20 if b == 2 else (28 if b == 3 else 36)
-        row_b = _align_up(n_groups * bytes_per_grp, 128)
-        slab_b = 2 * row_b  # [up_row[j], down_col[j]] contiguous per intermediate neuron j
+        row_align = 128 if gated else 16
+        row_b = _align_up(n_groups * bytes_per_grp, row_align)
+        slab_b = (2 * row_b) if gated else row_b
         off_gate = 0
         off_wina = _align_up(d_i * row_b, SUBTENSOR_ALIGN_BYTES)
-        off_slabs = _align_up(off_wina + d_i * 2, SUBTENSOR_ALIGN_BYTES)
+        off_slabs = _align_up(off_wina + (d_i * 2 if gated else 0), SUBTENSOR_ALIGN_BYTES)
         page_b = _align_up(off_slabs + d_i * slab_b, OS_PAGE_ALIGN_BYTES)
         return cls(
             d_model=d_m,
@@ -177,6 +194,7 @@ class WINAExpertPageLayout:
             off_slabs=off_slabs,
             page_bytes=page_b,
             bits=b,
+            is_gated=gated,
         )
 
 
@@ -314,7 +332,11 @@ __device__ __forceinline__ bf16_t f32_to_bf16(float f) {
 }
 
 __device__ __forceinline__ float apply_moe_act(float x, int act_kind) {
-    if (act_kind == 2) {
+    if (act_kind == 3) {
+        float c = 16.0f * tanhf(x * 0.0625f);
+        float r = c > 0.0f ? c : 0.0f;
+        return r * r;
+    } else if (act_kind == 2) {
         return x / (1.0f + __expf(-x));
     } else if (act_kind == 1) {
         return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
@@ -5284,6 +5306,70 @@ class MoETLBLayerLauncher:
 
         max_u = min(self.num_experts, T * K, MAX_ACTIVE_UNIQUE)
         smem_bytes = min(T, MAX_FUSED_DECODE_TOKENS) * 1024 * 4
+
+        if not self.layout.is_gated:
+            from runtime.nemochonk_kernels import (
+                launch_2mat_q3_or_q2_forward_cuda,
+                launch_2mat_u4_up_act_cuda,
+            )
+
+            r0 = libcuda.cuLaunchKernel(
+                self._kd["moe_pack_routes_kernel"].func,
+                1, 1, 1, 256, 1, 1, 0, stream_h, self._args_pack, None,
+            )
+            if r0 != 0:
+                raise RuntimeError(f"MoE 2-mat pack_routes failed: r0={r0}")
+            if (l1_is_wina_q3 or l1_is_wina_q2) and self.wina_layout is not None:
+                bits = 2 if l1_is_wina_q2 else 3
+                eff_rht = 1 if l1_is_rht64 else 0
+                self._use_rht64.value = eff_rht
+                l2_ptr_eff = int(l2_wina_dev_ptr) if int(l2_wina_dev_ptr) != 0 else int(l2_zero_copy_dev_ptr)
+                launch_2mat_q3_or_q2_forward_cuda(
+                    bits=bits,
+                    x_bf16=x_bf16,
+                    tlb_pages=tlb_pages,
+                    l2_dev_ptr=l2_ptr_eff,
+                    top_k_weights=top_k_w_f32,
+                    active_slots=self._ws.active_slots,
+                    active_counts=self._ws.active_counts,
+                    active_tok_ids=self._ws.active_tok_ids,
+                    active_pair_ids=self._ws.active_pair_ids,
+                    num_unique_ptr=self._ws.num_unique,
+                    inter_f32=self._ws.inter_f32,
+                    partial_f32=self._ws.out_f32,
+                    wina_layout=self.wina_layout,
+                    max_unique=max_u,
+                    use_rht64=bool(eff_rht),
+                )
+                grid_ep = (((tot_el >> 1) + 255) // 256) if eff_rht else ((tot_el + 255) // 256)
+            else:
+                self._use_rht64.value = 0
+                launch_2mat_u4_up_act_cuda(
+                    x_bf16=x_bf16,
+                    tlb_pages=tlb_pages,
+                    l2_dev_ptr=int(l2_zero_copy_dev_ptr),
+                    active_slots=self._ws.active_slots,
+                    active_counts=self._ws.active_counts,
+                    active_tok_ids=self._ws.active_tok_ids,
+                    num_unique_ptr=self._ws.num_unique,
+                    inter_f32=self._ws.inter_f32,
+                    layout=self.layout,
+                    max_unique=max_u,
+                )
+                r2 = libcuda.cuLaunchKernel(
+                    self._kd["moe_uint4_down_accum_kernel"].func,
+                    self._grid_dn_x, max_u, 1, 128, 1, 1, smem_bytes, stream_h, self._args_dn, None,
+                )
+                if r2 != 0:
+                    raise RuntimeError(f"MoE 2-mat uint4 down_accum failed: r2={r2}")
+                grid_ep = (tot_el + 255) // 256
+            r3 = libcuda.cuLaunchKernel(
+                self._kd["moe_f32_to_bf16_kernel"].func,
+                grid_ep, 1, 1, 256, 1, 1, 0, stream_h, self._args_ep, None,
+            )
+            if r3 != 0:
+                raise RuntimeError(f"MoE 2-mat epilogue failed: r3={r3}")
+            return
         use_dp4a = (
             self.dp4a_enabled
             and (T >= self.dp4a_min_m)
@@ -5565,6 +5651,44 @@ class MoETLBLayerLauncher:
         self._l2_ptr.value = int(l2_zero_copy_dev_ptr)
         self._partial_ptr.value = int(partial_f32_ptr)
         smem_bytes = max(1, min(int(max_m_in_wave), MAX_FUSED_DECODE_TOKENS)) * 1024 * 4
+
+        if not self.layout.is_gated:
+            from runtime.nemochonk_kernels import launch_2mat_u4_up_act_cuda
+
+            tlb_dummy = torch.empty((0,), dtype=torch.uint8, device=self.device)
+            # Launch 2-matrix up_act directly using raw pointers via wrapper tensor view
+            # Note: launch_wave_items passes tlb_pages_ptr; construct direct ctypes call
+            from runtime.nemochonk_kernels import _get_nemochonk_kernels, _launch
+
+            cu, funcs = _get_nemochonk_kernels(self.device)
+            grid_x = (self.layout.d_ffn + 7) // 8
+            args_up = [
+                ctypes.c_uint64(x_bf16.data_ptr()),
+                ctypes.c_uint64(int(tlb_pages_ptr)),
+                ctypes.c_uint64(int(l2_zero_copy_dev_ptr)),
+                ctypes.c_uint64(self._ws.active_slots.data_ptr()),
+                ctypes.c_uint64(self._ws.active_counts.data_ptr()),
+                ctypes.c_uint64(self._ws.active_tok_ids.data_ptr()),
+                ctypes.c_uint64(self._ws.num_unique.data_ptr()),
+                ctypes.c_uint64(self._ws.inter_f32.data_ptr()),
+                ctypes.c_int32(self.layout.d_model),
+                ctypes.c_int32(self.layout.d_ffn),
+                ctypes.c_int32(self.layout.d_pad_half),
+                ctypes.c_int32(self.layout.n_groups_d),
+                ctypes.c_int32(self.layout.group_size),
+                ctypes.c_int32(self.layout.page_bytes),
+                ctypes.c_int32(self.layout.off_gu_q4),
+                ctypes.c_int32(self.layout.off_gu_wmin),
+                ctypes.c_int32(self.layout.off_gu_scale),
+            ]
+            _launch(cu, funcs["moe_2mat_u4_up_act_kernel"], (grid_x, int(num_items), 1), (256, 1, 1), args_up, stream_h)
+            r2 = libcuda.cuLaunchKernel(
+                self._kd["moe_uint4_down_accum_kernel"].func,
+                self._grid_dn_x, int(num_items), 1, 128, 1, 1, smem_bytes, stream_h, self._args_dn, None,
+            )
+            if r2 != 0:
+                raise RuntimeError(f"MoE 2-mat wave down_accum failed: r2={r2}")
+            return
 
         r1 = libcuda.cuLaunchKernel(
             self._kd["moe_uint4_gate_up_act_kernel"].func,

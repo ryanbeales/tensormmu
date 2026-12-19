@@ -112,16 +112,22 @@ def quantize_pack_moe_experts_uint4(
     compute_device: str = "cuda:0",
     expert_chunk_size: int = 16,
     pin_host_memory: bool = False,
+    is_gated: bool = True,
 ) -> Tuple[torch.Tensor, ContiguousExpertPageLayout]:
-    """Packs `[E, 2*I, D]` & `[E, D, I]` into 4KB-aligned contiguous `uint8[E, page_bytes]` expert pages."""
-    E, two_i, d_model = int(gate_up_weight.shape[0]), int(gate_up_weight.shape[1]), int(gate_up_weight.shape[2])
-    assert two_i % 2 == 0
-    d_ffn = two_i // 2
+    """Packs `[E, 2*I, D]` (gated) or `[E, I, D]` (2-matrix) & `[E, D, I]` into 4KB-aligned `uint8[E, page_bytes]`."""
+    E, up_rows, d_model = int(gate_up_weight.shape[0]), int(gate_up_weight.shape[1]), int(gate_up_weight.shape[2])
+    if is_gated:
+        assert up_rows % 2 == 0
+        d_ffn = up_rows // 2
+    else:
+        d_ffn = up_rows
     assert tuple(down_weight.shape) == (E, d_model, d_ffn), (
         f"Expected down_weight shape {(E, d_model, d_ffn)}, got {tuple(down_weight.shape)}."
     )
 
-    layout = ContiguousExpertPageLayout.compute(d_model=d_model, d_ffn=d_ffn, group_size=group_size)
+    layout = ContiguousExpertPageLayout.compute(
+        d_model=d_model, d_ffn=d_ffn, group_size=group_size, is_gated=is_gated
+    )
     dev = torch.device(compute_device)
     sal_gpu = input_salience_ms.to(device=dev, dtype=torch.float32) if input_salience_ms is not None else None
 
@@ -137,7 +143,7 @@ def quantize_pack_moe_experts_uint4(
         dn_f32 = down_weight[s:e_end].to(device=dev, dtype=torch.float32)
 
         gu_p, gu_mn, gu_sc = _quantize_uint4_2d_with_salience(
-            gu_f32.reshape(b_cnt * two_i, d_model),
+            gu_f32.reshape(b_cnt * up_rows, d_model),
             group_size=group_size,
             col_salience=sal_gpu,
         )
@@ -182,8 +188,8 @@ def unpack_moe_expert_page_to_bf16(
     layout: ContiguousExpertPageLayout,
     lut_uint4: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Unpacks a single GPU `uint8[page_bytes]` expert page into `(gate_up_bf16 [2*I, D], down_bf16 [D, I])`."""
-    two_i = 2 * layout.d_ffn
+    """Unpacks a single GPU `uint8[page_bytes]` expert page into `(gate_up_or_w1_bf16, down_bf16 [D, I])`."""
+    two_i = (2 * layout.d_ffn) if layout.is_gated else layout.d_ffn
     gu_q4 = page_u8_gpu[layout.off_gu_q4 : layout.off_gu_q4 + layout.bytes_gu_q4].view(two_i, layout.d_pad_half)
     dn_q4 = page_u8_gpu[layout.off_dn_q4 : layout.off_dn_q4 + layout.bytes_dn_q4].view(layout.d_model, layout.i_pad_half)
 
@@ -475,12 +481,22 @@ class GPUExpertTLBCache(nn.Module):
             3 if get_default_l2_wina_bits() == 3 else 4
         )
         self.wina_layout: Optional[WINAExpertPageLayout] = (
-            WINAExpertPageLayout.compute(layout.d_model, layout.d_ffn, bits=(req_l1_bits if req_l1_bits in (2, 3) else req_l2_bits))
+            WINAExpertPageLayout.compute(
+                layout.d_model,
+                layout.d_ffn,
+                bits=(req_l1_bits if req_l1_bits in (2, 3) else req_l2_bits),
+                is_gated=layout.is_gated,
+            )
             if (layout.d_model % 64 == 0)
             else None
         )
         self.l2_wina_layout: Optional[WINAExpertPageLayout] = (
-            WINAExpertPageLayout.compute(layout.d_model, layout.d_ffn, bits=req_l2_bits)
+            WINAExpertPageLayout.compute(
+                layout.d_model,
+                layout.d_ffn,
+                bits=(req_l1_bits if (not layout.is_gated and req_l1_bits in (2, 3)) else req_l2_bits),
+                is_gated=layout.is_gated,
+            )
             if (layout.d_model % 64 == 0)
             else None
         )
@@ -604,7 +620,12 @@ class GPUExpertTLBCache(nn.Module):
         req_l1_bits = 2 if int(new_l1_bits) == 2 else (3 if int(new_l1_bits) == 3 else 4)
         req_l2_bits = req_l1_bits if req_l1_bits in (2, 3) else get_default_l2_wina_bits()
         new_wina_layout: Optional[WINAExpertPageLayout] = (
-            WINAExpertPageLayout.compute(self.layout.d_model, self.layout.d_ffn, bits=req_l2_bits)
+            WINAExpertPageLayout.compute(
+                self.layout.d_model,
+                self.layout.d_ffn,
+                bits=req_l2_bits,
+                is_gated=self.layout.is_gated,
+            )
             if (self.layout.d_model % 64 == 0)
             else None
         )
@@ -753,10 +774,15 @@ class GPUExpertTLBCache(nn.Module):
         if lut_uint4 is not None:
             self._l2_lut_uint4 = lut_uint4
         l2_wl = self.l2_wina_layout if self.l2_wina_layout is not None else self.wina_layout
-        use_wina = (
-            l2_wl is not None
-            and ((0.0 < eff_ratio < 1.0) or l2_wl.bits == 3 or self.l1_bits in (2, 3))
-        )
+        if not self.layout.is_gated:
+            use_wina = l2_wl is not None and self.l1_bits in (2, 3)
+            if use_wina:
+                l2_wl = self.wina_layout
+        else:
+            use_wina = (
+                l2_wl is not None
+                and ((0.0 < eff_ratio < 1.0) or l2_wl.bits == 3 or self.l1_bits in (2, 3))
+            )
 
         max_useful = max(0, self.num_experts - self.tlb_slots)
         target = int(max(0, min(l2_slots, max_useful)))
@@ -813,15 +839,36 @@ class GPUExpertTLBCache(nn.Module):
                             break
                 for idx_l2, exp_id in enumerate(chosen):
                     if use_wina and l2_wl is not None:
-                        buf[idx_l2].copy_(
-                            repack_uint4_page_to_wina_q4(
-                                self.host_expert_pages[exp_id],
-                                self.layout,
-                                l2_wl,
-                                self.device,
-                                lut_uint4=self._l2_lut_uint4,
+                        if not self.layout.is_gated:
+                            from runtime.nemochonk_kernels import (
+                                launch_repack_2mat_u4_to_q2_cuda,
+                                launch_repack_2mat_u4_to_q3_cuda,
                             )
-                        )
+
+                            ws = get_shared_moe_workspace(self.device)
+                            if ws.repack_u4_scratch.numel() < self.bytes_per_page:
+                                ws.ensure_capacity(self.layout.d_model, self.layout.d_ffn, self.bytes_per_page)
+                            scratch = ws.repack_u4_scratch[: self.bytes_per_page]
+                            scratch.copy_(self.host_expert_pages[exp_id], non_blocking=False)
+                            dst_gpu = torch.zeros((l2_wl.page_bytes,), dtype=torch.uint8, device=self.device)
+                            repack_fn = (
+                                launch_repack_2mat_u4_to_q2_cuda
+                                if l2_wl.bits == 2
+                                else launch_repack_2mat_u4_to_q3_cuda
+                            )
+                            repack_fn(scratch, dst_gpu, self.layout, l2_wl, use_rht64=self.rht64_enabled)
+                            buf[idx_l2].copy_(dst_gpu.cpu())
+                            del dst_gpu
+                        else:
+                            buf[idx_l2].copy_(
+                                repack_uint4_page_to_wina_q4(
+                                    self.host_expert_pages[exp_id],
+                                    self.layout,
+                                    l2_wl,
+                                    self.device,
+                                    lut_uint4=self._l2_lut_uint4,
+                                )
+                            )
                     else:
                         buf[idx_l2].copy_(self.host_expert_pages[exp_id])
                     self._expert_l2_home[exp_id] = idx_l2
@@ -916,6 +963,16 @@ class GPUExpertTLBCache(nn.Module):
     @property
     def rht64_enabled(self) -> bool:
         """True when all L1 `W3A8`/`W2A8` (`3-bit`/`2-bit`) expert pages are stored with `RHT64` orthogonal Hadamard outlier rotation."""
+        if not self.layout.is_gated:
+            return (
+                self._rht64_requested
+                and self.l1_bits in (2, 3)
+                and self.wina_layout is not None
+                and self.wina_layout.bits == self.l1_bits
+                and self.layout.group_size == 64
+                and (self.layout.d_model % 64) == 0
+                and self.device.type == "cuda"
+            )
         return (
             self._rht64_requested
             and self._dp4a_requested
@@ -944,11 +1001,23 @@ class GPUExpertTLBCache(nn.Module):
                     ws.ensure_capacity(self.layout.d_model, self.layout.d_ffn, self.bytes_per_page)
                 scratch = ws.repack_u4_scratch[: self.bytes_per_page]
                 scratch.copy_(src, non_blocking=True)
-                repack_fn = (
-                    launch_repack_u4_page_to_wina_q2_cuda
-                    if self.l1_bits == 2
-                    else launch_repack_u4_page_to_wina_q3_cuda
-                )
+                if not self.layout.is_gated:
+                    from runtime.nemochonk_kernels import (
+                        launch_repack_2mat_u4_to_q2_cuda,
+                        launch_repack_2mat_u4_to_q3_cuda,
+                    )
+
+                    repack_fn = (
+                        launch_repack_2mat_u4_to_q2_cuda
+                        if self.l1_bits == 2
+                        else launch_repack_2mat_u4_to_q3_cuda
+                    )
+                else:
+                    repack_fn = (
+                        launch_repack_u4_page_to_wina_q2_cuda
+                        if self.l1_bits == 2
+                        else launch_repack_u4_page_to_wina_q3_cuda
+                    )
                 repack_fn(
                     scratch,
                     self.tlb_pages[slot],
@@ -976,8 +1045,8 @@ class GPUExpertTLBCache(nn.Module):
     ) -> None:
         """Copies `exp_id` into `tlb_pages[slot]` via L2 pinned memory or the 22.9 GB/s pinned DMA staging ring."""
         l2_h = self._expert_l2_home[exp_id]
-        if self.l1_bits == 3 and l2_h >= 0 and self.l2_wina_pinned_pages is not None:
-            # Zero-repack direct DMA promotion from L2 UINT3-WINA RAM -> L1 UINT3 VRAM!
+        if self.l1_bits in (2, 3) and l2_h >= 0 and self.l2_wina_pinned_pages is not None and int(self.l2_wina_pinned_pages.shape[1]) == self.l1_page_bytes:
+            # Zero-repack direct DMA promotion from L2 UINT3/UINT2 RAM -> L1 VRAM!
             self.tlb_pages[slot].copy_(self.l2_wina_pinned_pages[l2_h], non_blocking=True)
             return
         if self.l1_bits == 4 and l2_h >= 0 and self.l2_pinned_pages is not None:
@@ -1873,7 +1942,9 @@ class SparseMoETLBExperts(nn.Module):
         protected_experts: Optional[Sequence[int]] = None,
     ) -> "SparseMoETLBExperts":
         ld = meta["layout"]
-        layout = ContiguousExpertPageLayout(**{k: int(v) for k, v in ld.items()})
+        layout = ContiguousExpertPageLayout(
+            **{k: (bool(v) if k == "is_gated" else int(v)) for k, v in ld.items()}
+        )
         eff_slots = (
             int(tlb_slots_override)
             if tlb_slots_override is not None
@@ -2328,7 +2399,7 @@ class SparseMoETLBExperts(nn.Module):
             top_k_pos, token_idx = torch.where(expert_mask[e_id])
             cur_x = flat_x[token_idx].to(torch.bfloat16)
 
-            slot = e2s[e_id] if self.tlb_cache._is_allocated else -1
+            slot = e2s[e_id] if (self.tlb_cache._is_allocated and self.tlb_cache.l1_bits == 4) else -1
             if slot >= 0:
                 self.tlb_cache._page_hits += 1
                 self.tlb_cache._access_clock += 1
@@ -2349,8 +2420,11 @@ class SparseMoETLBExperts(nn.Module):
                     page_gpu = self.tlb_cache.host_expert_pages[e_id].to(flat_x.device)
 
             w_gu, w_dn = unpack_moe_expert_page_to_bf16(page_gpu, self.layout, self.lut_pool.lut_uint4)
-            gate, up = F.linear(cur_x, w_gu).chunk(2, dim=-1)
-            inter = self.act_fn(gate) * up
+            if self.layout.is_gated:
+                gate, up = F.linear(cur_x, w_gu).chunk(2, dim=-1)
+                inter = self.act_fn(gate) * up
+            else:
+                inter = self.act_fn(F.linear(cur_x, w_gu))
             cur_out = F.linear(inter, w_dn).float()
             w_scale = top_k_weights[token_idx, top_k_pos].float().unsqueeze(-1)
             out_f32.index_add_(0, token_idx, cur_out * w_scale)
@@ -2373,6 +2447,25 @@ class SparseMoETLBExperts(nn.Module):
 
         if self.mode == "core_only":
             return torch.zeros_like(hidden_states)
+
+        if (
+            not self.layout.is_gated
+            and T > MAX_FUSED_DECODE_TOKENS
+            and K <= 16
+            and self.use_fused_kernels
+            and self._cuda_launcher is not None
+            and flat_x.is_cuda
+            and (self.tlb_cache.tlb_slots > 0 or self.tlb_cache.has_l2_mapped)
+        ):
+            outs = [
+                self.forward(
+                    flat_x[s : s + MAX_FUSED_DECODE_TOKENS],
+                    top_k_index[s : s + MAX_FUSED_DECODE_TOKENS],
+                    top_k_weights[s : s + MAX_FUSED_DECODE_TOKENS],
+                )
+                for s in range(0, T, MAX_FUSED_DECODE_TOKENS)
+            ]
+            return torch.cat(outs, dim=0).view(orig_shape).to(orig_dtype)
 
         if (
             1 <= T <= MAX_FUSED_DECODE_TOKENS

@@ -251,13 +251,13 @@ def download_and_compile_model(
 
     raw_cfg = fetch_or_load_hf_config(model_id_or_path)
     tc = _extract_text_cfg_dict(raw_cfg)
-    num_experts = int(tc.get("num_experts") or tc.get("n_routed_experts") or 0)
+    num_experts = int(tc.get("num_experts") or tc.get("n_routed_experts") or tc.get("moe_num_experts") or 0)
     tied_emb = bool(tc.get("tie_word_embeddings", False))
 
     snap_dir = download_hf_checkpoint_if_needed(model_id_or_path, on_progress=on_progress)
 
     _emit_progress(on_progress, "compiling", f"Preparing contrastive calibration bundle for `{fit.model_label}`...", 10.0)
-    tokenizer = AutoTokenizer.from_pretrained(snap_dir, local_files_only=True)
+    tokenizer = AutoTokenizer.from_pretrained(snap_dir, local_files_only=True, trust_remote_code=True)
     # Try cached/online datasets if allowed, automatically falling back to deterministic built-in traces offline
     allow_dl = os.environ.get("HF_DATASETS_OFFLINE", "0") != "1"
     try:

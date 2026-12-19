@@ -192,6 +192,10 @@ def _estimate_kv_and_gdn_from_config(cfg: Dict[str, Any]) -> Tuple[float, float]
     if full_interval > 1:
         n_attn_layers = n_layers // full_interval
         n_gdn_layers = n_layers - n_attn_layers
+    elif isinstance(tc.get("hybrid_layer_pattern"), str) and tc.get("hybrid_layer_pattern"):
+        pat = str(tc.get("hybrid_layer_pattern"))
+        n_attn_layers = max(1, pat.count("*"))
+        n_gdn_layers = pat.count("M")
     elif isinstance(layer_types, list) and layer_types:
         n_attn_layers = max(1, len(layer_types) - num_kv_shared)
         n_gdn_layers = 0
@@ -684,31 +688,40 @@ def assess_compile_fit(
     n_layers = int(tc.get("num_hidden_layers", 32))
     d_model = int(tc.get("hidden_size", 4096))
     vocab = int(tc.get("vocab_size", 151936))
-    num_experts = int(tc.get("num_experts") or tc.get("n_routed_experts") or 0)
-    top_k = int(tc.get("num_experts_per_tok") or tc.get("top_k_experts") or 8)
-    moe_inter = int(tc.get("moe_intermediate_size") or tc.get("intermediate_size", 2048))
-    shared_inter = int(tc.get("shared_expert_intermediate_size") or tc.get("intermediate_size", 2048))
+    is_nemochonk = str(tc.get("model_type", "")).lower().startswith("nemochonk") or str(raw_cfg.get("model_type", "")).lower().startswith("nemochonk")
+    num_experts = int(tc.get("num_experts") or tc.get("n_routed_experts") or tc.get("moe_num_experts") or 0)
+    top_k = int(tc.get("num_experts_per_tok") or tc.get("top_k_experts") or tc.get("moe_num_experts_per_tok") or 8)
+    moe_inter = int(tc.get("moe_intermediate_size") or tc.get("moe_expert_hidden_dim") or tc.get("intermediate_size", 2048))
+    moe_d_in = int(tc.get("moe_expert_latent_dim") or d_model)
+    n_moe_layers = str(tc.get("hybrid_layer_pattern", "")).count("E") if is_nemochonk else n_layers
+    if n_moe_layers <= 0:
+        n_moe_layers = n_layers
+    is_gated_moe = not is_nemochonk
+    shared_inter = int(tc.get("shared_expert_intermediate_size") or tc.get("moe_expert_hidden_dim") or tc.get("intermediate_size", 2048))
     tied_emb = bool(tc.get("tie_word_embeddings", False))
 
     kv_per_1k_mb, gdn_state_gb = _estimate_kv_and_gdn_from_config(raw_cfg)
 
-    # Estimate parameter counts for BF16 download vs UINT4/INT8 compiled `.tmmu` cartridge
+    # Estimate parameter counts for BF16/MXFP4 download vs UINT4/INT8 compiled `.tmmu` cartridge
     emb_params = vocab * d_model * (1 if tied_emb else 2)
     attn_params_per_layer = 4 * d_model * d_model
     if num_experts > 1:
-        routed_params_per_layer = num_experts * 3 * d_model * moe_inter
-        shared_params_per_layer = 3 * d_model * shared_inter
-        total_params = emb_params + n_layers * (attn_params_per_layer + shared_params_per_layer + routed_params_per_layer)
-        # Single-layer streaming compile loads 1 BF16 layer onto GPU at a time (`O(1)` VRAM!)
-        single_layer_bf16_gb = ((attn_params_per_layer + shared_params_per_layer + routed_params_per_layer) * 2) / float(
+        mat_mult = 3 if is_gated_moe else 2
+        routed_params_per_layer = num_experts * mat_mult * moe_d_in * moe_inter
+        shared_params_per_layer = mat_mult * d_model * shared_inter
+        total_routed_params = n_moe_layers * routed_params_per_layer
+        total_non_routed_params = emb_params + n_layers * (attn_params_per_layer + shared_params_per_layer)
+        total_params = total_non_routed_params + total_routed_params
+        # Single-layer streaming compile loads 1 layer core + 16-expert chunk onto GPU at a time (`O(1)` VRAM!)
+        chunk_bf16_gb = ((attn_params_per_layer + shared_params_per_layer + min(16, num_experts) * mat_mult * moe_d_in * moe_inter) * 2) / float(
             1024 ** 3
         )
         compile_peak_vram_gb = max(
             (emb_params * 2) / float(1024 ** 3) + 1.2,
-            single_layer_bf16_gb * 1.25 + 1.2,
+            chunk_bf16_gb * 1.35 + 1.5,
         )
-        lay = ContiguousExpertPageLayout.compute(d_model, moe_inter, 64)
-        gb_per_slot = (n_layers * lay.page_bytes) / float(1024 ** 3)
+        lay = ContiguousExpertPageLayout.compute(moe_d_in, moe_inter, 64, is_gated=is_gated_moe)
+        gb_per_slot = (n_moe_layers * lay.page_bytes) / float(1024 ** 3)
         # Trunk: bf16 embed + uint4 lm_head + uint4/int8 attn & shared_mlp
         core_disk_gb = (
             (vocab * d_model * 2)
@@ -744,7 +757,10 @@ def assess_compile_fit(
         # equals `ngram_base * ple_dim` elements per PLE layer (~95.37 GiB in BF16 for Qwen3.8-Flash-Next).
         ngram_ple_disk_gb = (len(ple_layer_ids) * ngram_base * ple_dim * 2) / float(1024 ** 3)
 
-    est_dl_gb = (total_params * 2) / float(1024 ** 3) + ngram_ple_disk_gb
+    if num_experts > 1 and bool(tc.get("moe_packed_mxfp4", False)):
+        est_dl_gb = (total_non_routed_params * 2 + total_routed_params * 0.53125) / float(1024 ** 3) + ngram_ple_disk_gb
+    else:
+        est_dl_gb = (total_params * 2) / float(1024 ** 3) + ngram_ple_disk_gb
     est_cart_gb = est_cart_gb + ngram_ple_disk_gb
     is_local_src = os.path.isdir(model_id_or_path)
     if not is_local_src:

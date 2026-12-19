@@ -429,27 +429,33 @@ def _create_empty_skeleton(
     from transformers import AutoConfig, AutoModelForCausalLM
 
     try:
-        config = AutoConfig.from_pretrained(config_dir, local_files_only=True)
+        config = AutoConfig.from_pretrained(config_dir, local_files_only=True, trust_remote_code=True)
     except Exception:
-        config = AutoConfig.from_pretrained(config_dir)
+        config = AutoConfig.from_pretrained(config_dir, trust_remote_code=True)
 
     archs = getattr(config, "architectures", None) or []
     is_cond_gen = any("ForConditionalGeneration" in str(a) for a in archs)
+    is_nemochonk = str(getattr(config, "model_type", "")).lower().startswith("nemochonk")
+    inc_bufs = True if is_nemochonk else False
 
     model = None
     if is_cond_gen:
         try:
             from transformers import AutoModelForImageTextToText
 
-            if type(config) in getattr(AutoModelForImageTextToText, "_model_mapping", {}):
-                with init_empty_weights(include_buffers=False):
-                    model = AutoModelForImageTextToText.from_config(config, dtype=dtype)
+            if is_nemochonk or type(config) in getattr(AutoModelForImageTextToText, "_model_mapping", {}):
+                with init_empty_weights(include_buffers=inc_bufs):
+                    model = AutoModelForImageTextToText.from_config(
+                        config, dtype=dtype, trust_remote_code=True
+                    )
         except Exception:
             model = None
 
     if model is None:
-        with init_empty_weights(include_buffers=False):
-            model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+        with init_empty_weights(include_buffers=inc_bufs):
+            model = AutoModelForCausalLM.from_config(
+                config, dtype=dtype, trust_remote_code=True
+            )
 
     stripped = _strip_unused_multimodal_towers(model) if skip_multimodal else []
     return model, stripped
@@ -638,6 +644,30 @@ def _quantize_layer_self_attn(
                     "has_bias": qlin.bias is not None,
                     "has_wmin": qlin.wmin is not None,
                 }
+    if hasattr(layer, "mixer") and layer.mixer is not None:
+        mixer = layer.mixer
+        eff_mix_mode = "int8" if quant_mode in ("int8", "hybrid_int8_int4") else quant_mode
+        for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj", "o_gate_proj"):
+            lin = getattr(mixer, proj_name, None)
+            if isinstance(lin, nn.Linear):
+                qlin = PhaseCQuantLinear.from_linear(
+                    lin,
+                    quant_mode=eff_mix_mode,
+                    group_size=group_size,
+                    target_device=target_device,
+                    scale_dtype=scale_dtype,
+                    lut_pool=lut_pool,
+                )
+                setattr(mixer, proj_name, qlin)
+                del lin
+                quant_meta[f"mixer.{proj_name}"] = {
+                    "in_features": qlin.in_features,
+                    "out_features": qlin.out_features,
+                    "quant_mode": qlin.quant_mode,
+                    "group_size": qlin.group_size,
+                    "has_bias": qlin.bias is not None,
+                    "has_wmin": qlin.wmin is not None,
+                }
     return quant_meta
 
 
@@ -655,7 +685,7 @@ def _quantize_layer_mlp_linear(
     if quant_mode == "none":
         return {}
     quant_meta: Dict[str, Dict[str, Any]] = {}
-    for proj_name in ("gate_proj", "up_proj", "down_proj"):
+    for proj_name in ("gate_proj", "up_proj", "down_proj", "w1", "w2", "shared_w1", "shared_w2"):
         lin = getattr(mlp, proj_name, None)
         if isinstance(lin, nn.Linear):
             qlin = PhaseCQuantLinear.from_linear(
@@ -714,6 +744,7 @@ def _copy_tokenizer_and_configs(src_dir: str, dst_dir: str) -> None:
         "tokenizer_config.json",
         "special_tokens_map.json",
         "added_tokens.json",
+        "tekken.json",
         "chat_template.jinja",
         "merges.txt",
         "vocab.json",
@@ -731,7 +762,7 @@ def _copy_tokenizer_and_configs(src_dir: str, dst_dir: str) -> None:
             shutil.copy2(sp, os.path.join(dst_dir, fn))
     if os.path.isdir(src_dir):
         for fn in os.listdir(src_dir):
-            if fn.endswith(".py") and fn.startswith(("tokenization_", "encoding_", "configuration_", "processing_")):
+            if fn.endswith(".py") and fn.startswith(("tokenization_", "encoding_", "configuration_", "processing_", "modeling_")):
                 sp = os.path.join(src_dir, fn)
                 dp = os.path.join(dst_dir, fn)
                 if os.path.isfile(sp) and not os.path.exists(dp):
@@ -788,6 +819,9 @@ def compile_streaming_to_nvm(
     reader = SafetensorShardReader(src_dir)
     model, stripped_towers = _create_empty_skeleton(src_dir, dtype=dtype, skip_multimodal=skip_multimodal)
     install_qwen4_exp_patches(model)
+    from runtime.nemochonk_kernels import install_nemochonk_patches
+
+    install_nemochonk_patches(model)
     if torch.cuda.is_available() and dev.type == "cuda":
         if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
@@ -1364,6 +1398,37 @@ def _locate_layer_moe_components(layer_mod: nn.Module) -> Optional[Dict[str, Any
             shared_mlp_mod = layer_mod.mlp.shared_experts
             shared_mlp_rel = "mlp.shared_experts"
 
+    elif (
+        hasattr(layer_mod, "ffn")
+        and layer_mod.ffn is not None
+        and layer_mod.ffn.__class__.__name__ == "NemoChonkShortcutMoE"
+        and getattr(layer_mod.ffn, "experts", None) is not None
+    ):
+        from runtime.nemochonk_kernels import NemoChonkClampedRelu2
+
+        ffn = layer_mod.ffn
+        experts_mod = ffn.experts
+        return {
+            "experts_mod": experts_mod,
+            "experts_rel": "ffn.experts",
+            "router_rel": "ffn.gate",
+            "shared_mlp_mod": ffn,
+            "shared_mlp_rel": "ffn",
+            "num_experts": int(getattr(ffn, "num_experts", 512)),
+            "d_model": int(getattr(ffn, "expert_latent_dim", 768)),
+            "d_ffn": int(getattr(ffn, "expert_hidden_dim", 4096)),
+            "act_fn": NemoChonkClampedRelu2(float(getattr(ffn, "clamp_scale", 16.0))),
+            "has_stacked_3d_params": False,
+            "is_gated": False,
+            "experts_format": "mxfp4_2mat",
+            "extra_expert_keys": [
+                "ffn.experts_w1_weight",
+                "ffn.experts_w1_scale",
+                "ffn.experts_w2_weight",
+                "ffn.experts_w2_scale",
+            ],
+        }
+
     if experts_mod is None:
         return None
 
@@ -1417,7 +1482,25 @@ def _read_moe_expert_chunk(
     device: str = "cpu",
     dtype: torch.dtype = torch.bfloat16,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Reads experts `[start_e:end_e]` as `(w_gu [C, 2*I, D], w_dn [C, D, I])` across 3D or per-expert 2D shards."""
+    """Reads experts `[start_e:end_e]` as `(w_gu, w_dn)` across 3D, MXFP4 2-matrix, or per-expert 2D shards."""
+    # NemoChonk stacked MXFP4 2-matrix experts (`ffn.experts_w1_weight/scale`, `ffn.experts_w2_weight/scale`)
+    mxfp4_parent = experts_rel.rsplit(".", 1)[0] if "." in experts_rel else ""
+    mxfp4_pref = f"{l_prefix}{mxfp4_parent}." if mxfp4_parent else l_prefix
+    w1_key = f"{mxfp4_pref}experts_w1_weight"
+    w1_sc_key = f"{mxfp4_pref}experts_w1_scale"
+    w2_key = f"{mxfp4_pref}experts_w2_weight"
+    w2_sc_key = f"{mxfp4_pref}experts_w2_scale"
+    if reader.has_key(w1_key) and reader.has_key(w1_sc_key) and reader.has_key(w2_key) and reader.has_key(w2_sc_key):
+        from runtime.nemochonk_kernels import dequantize_mxfp4_gpu
+
+        w1_u8 = reader.get_tensor_dim0_slice(w1_key, start_e, end_e, device=device, dtype=torch.uint8)
+        w1_sc = reader.get_tensor_dim0_slice(w1_sc_key, start_e, end_e, device=device, dtype=torch.uint8)
+        w2_u8 = reader.get_tensor_dim0_slice(w2_key, start_e, end_e, device=device, dtype=torch.uint8)
+        w2_sc = reader.get_tensor_dim0_slice(w2_sc_key, start_e, end_e, device=device, dtype=torch.uint8)
+        w1_dq = dequantize_mxfp4_gpu(w1_u8, w1_sc, out_dtype=dtype)
+        w2_dq = dequantize_mxfp4_gpu(w2_u8, w2_sc, out_dtype=dtype)
+        return w1_dq, w2_dq
+
     gu_3d_key = f"{l_prefix}{experts_rel}.gate_up_proj"
     dn_3d_key = f"{l_prefix}{experts_rel}.down_proj"
     if reader.has_key(gu_3d_key) and reader.has_key(dn_3d_key):
@@ -1698,6 +1781,9 @@ def compile_streaming_moe_to_nvm(
     reader = SafetensorShardReader(src_dir)
     model, stripped_towers = _create_empty_skeleton(src_dir, dtype=dtype, skip_multimodal=skip_multimodal)
     install_qwen4_exp_patches(model)
+    from runtime.nemochonk_kernels import install_nemochonk_patches
+
+    install_nemochonk_patches(model)
     if torch.cuda.is_available() and dev.type == "cuda":
         if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
@@ -1943,7 +2029,11 @@ def compile_streaming_moe_to_nvm(
         valid_all = {k for k, _ in layer_mod.named_parameters()} | {k for k, _ in layer_mod.named_buffers()}
         if moe_info is not None:
             exp_rel = moe_info["experts_rel"]
-            non_exp_keys = {k for k in valid_all if not (k == exp_rel or k.startswith(exp_rel + "."))}
+            extra_skip = set(moe_info.get("extra_expert_keys") or ())
+            non_exp_keys = {
+                k for k in valid_all
+                if not (k == exp_rel or k.startswith(exp_rel + ".") or k in extra_skip)
+            }
         else:
             non_exp_keys = valid_all
         if layer_ngram_skip_subs:
@@ -1965,15 +2055,18 @@ def compile_streaming_moe_to_nvm(
         q_meta = _quantize_layer_self_attn(layer_mod, attn_quant, attn_group_size, device, dtype, lut_pool)
 
         if moe_info is None:
-            # Dense non-MoE layer (e.g., hybrid early dense layers)
+            # Dense non-MoE layer (e.g., hybrid early dense layers or mixer-only NemoChonk layers)
             if shared_mlp_quant != "none":
-                dense_mlp = get_target_mlp(model, idx)
-                dense_mlp_rel = _find_module_qualname(layer_mod, dense_mlp)
-                q_meta.update(
-                    _quantize_layer_mlp_linear(
-                        layer_mod, dense_mlp, dense_mlp_rel, shared_mlp_quant, attn_group_size, device, dtype, lut_pool
+                dense_mlp = getattr(layer_mod, "mlp", None)
+                if dense_mlp is None:
+                    dense_mlp = getattr(layer_mod, "ffn", None)
+                if dense_mlp is not None:
+                    dense_mlp_rel = _find_module_qualname(layer_mod, dense_mlp)
+                    q_meta.update(
+                        _quantize_layer_mlp_linear(
+                            layer_mod, dense_mlp, dense_mlp_rel, shared_mlp_quant, attn_group_size, device, dtype, lut_pool
+                        )
                     )
-                )
             if idx < num_total_layers - 1:
                 for b_i, env in enumerate(envelopes):
                     H_student_cpu[b_i] = _call_single_layer(
@@ -2074,7 +2167,10 @@ def compile_streaming_moe_to_nvm(
             # B. Stream and pack `E` experts in bounded GPU chunks (`expert_chunk_size = 16`)
             from runtime.layer_sensitivity import measure_bf16_chunk_cosine_sensitivity
 
-            layout = ContiguousExpertPageLayout.compute(d_model=D, d_ffn=I, group_size=expert_group_size)
+            is_gated_moe = bool(moe_info.get("is_gated", True))
+            layout = ContiguousExpertPageLayout.compute(
+                d_model=D, d_ffn=I, group_size=expert_group_size, is_gated=is_gated_moe
+            )
             expert_pages_cpu = torch.empty((E, layout.page_bytes), dtype=torch.uint8, device="cpu")
             cos_q4_all = torch.empty((E,), dtype=torch.float32, device="cpu")
             cos_q3_all = torch.empty((E,), dtype=torch.float32, device="cpu")
@@ -2101,6 +2197,7 @@ def compile_streaming_moe_to_nvm(
                     input_salience_ms=x_ms,
                     compute_device=device,
                     expert_chunk_size=expert_chunk_size,
+                    is_gated=is_gated_moe,
                 )
                 expert_pages_cpu[s_e:e_e].copy_(pages_c)
                 del w_gu_c, w_dn_c, pages_c
@@ -2171,6 +2268,8 @@ def compile_streaming_moe_to_nvm(
             setattr(exp_parent, exp_attr, nn.Identity())
 
             non_exp_tensors = _export_module_cpu_tensors(layer_mod, skip_submodules=(experts_rel,))
+            for ek in (moe_info.get("extra_expert_keys") or ()):
+                non_exp_tensors.pop(ek, None)
             combined_core: Dict[str, torch.Tensor] = {}
             for k_ne, t_ne in non_exp_tensors.items():
                 combined_core[f"layer.{k_ne}"] = t_ne
@@ -2381,10 +2480,10 @@ def load_nvm_cartridge(
         from transformers import AutoTokenizer
 
         try:
-            tokenizer = AutoTokenizer.from_pretrained(cart_dir, local_files_only=True)
+            tokenizer = AutoTokenizer.from_pretrained(cart_dir, local_files_only=True, trust_remote_code=True)
         except Exception:
             src_snap = resolve_hf_snapshot_dir(manifest["source_model"])
-            tokenizer = AutoTokenizer.from_pretrained(src_snap, local_files_only=True)
+            tokenizer = AutoTokenizer.from_pretrained(src_snap, local_files_only=True, trust_remote_code=True)
 
     model, _ = _create_empty_skeleton(
         cart_dir,
@@ -2392,6 +2491,9 @@ def load_nvm_cartridge(
         skip_multimodal=bool(manifest.get("stripped_multimodal_towers")),
     )
     install_qwen4_exp_patches(model)
+    from runtime.nemochonk_kernels import install_nemochonk_patches
+
+    install_nemochonk_patches(model)
     decoder_layers = resolve_decoder_layers(model)
     layers_qualname = manifest["layers_qualname"]
     lut_pool = SharedQuantLUTPool(device=dev, dtype=dtype)
@@ -2794,8 +2896,9 @@ def load_nvm_cartridge(
                 for k, t_cpu in layer_sd.items():
                     if k in consumed:
                         continue
+                    keep_f32 = t_cpu.dtype == torch.float32 and "router_biases" in k
                     t_gpu = (
-                        t_cpu.to(device=dev, dtype=dtype, non_blocking=True).contiguous()
+                        t_cpu.to(device=dev, dtype=(torch.float32 if keep_f32 else dtype), non_blocking=True).contiguous()
                         if t_cpu.is_floating_point()
                         else t_cpu.to(device=dev, non_blocking=True).contiguous()
                     )
@@ -3166,6 +3269,9 @@ def evaluate_streaming_dense_bf16_ppl(
     reader = SafetensorShardReader(src_dir)
     model, stripped_towers = _create_empty_skeleton(src_dir, dtype=dtype, skip_multimodal=skip_multimodal)
     install_qwen4_exp_patches(model)
+    from runtime.nemochonk_kernels import install_nemochonk_patches
+
+    install_nemochonk_patches(model)
     if torch.cuda.is_available() and dev.type == "cuda":
         if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
@@ -3431,6 +3537,9 @@ def measure_layer_offload_kv_decode(
     reader = SafetensorShardReader(src_dir)
     model, stripped_towers = _create_empty_skeleton(src_dir, dtype=dtype, skip_multimodal=skip_multimodal)
     install_qwen4_exp_patches(model)
+    from runtime.nemochonk_kernels import install_nemochonk_patches
+
+    install_nemochonk_patches(model)
     if torch.cuda.is_available() and dev.type == "cuda":
         if any(m.__class__.__name__ == "Qwen3NextGatedDeltaNet" for m in model.modules()):
             from runtime.qwen3_next_kernels import install_qwen3_next_fast_gdn
