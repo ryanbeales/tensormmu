@@ -139,6 +139,7 @@ print(resp.choices[0].message.content)
 
 - **[`docs/QWEN4.md`](docs/QWEN4.md)** — `Qwen/Qwen4-35B-A3B` mixed-precision table, `v0.6.8` RTX 4090 benchmarks (single-stream, stochastic `temp=0.7`, multi-agent batching, `55K` context), `VisionSidecar`, and 8 GB–80 GB GPU scaling.
 - **[`docs/GEMMA4.md`](docs/GEMMA4.md)** — `google/gemma-4-26B-A4B-it` setup, **RTX 5060 Ti 16 GB (`sm_120`)** install & VRAM headroom tuning, bidirectional `DFlash` v1, and Kubernetes/Docker examples.
+- **[`docs/NEMOCHONK.md`](docs/NEMOCHONK.md)** — `NemoChonk-Nano-95B-A7B-Preview` (Mistral 5) native GDP + 2-matrix `dp4a` + `full_graph` CUDA Graph experiments, per-layer bit-depth sensitivity (`UINT3` vs `UINT2`), and RTX 4090 speed/quality trade-offs.
 - **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** — 3-tier virtual memory internals (`L1/L2/L3`, `WINA`, `vAttention` VMM, `RHT32-INT4` KV, `RHT64` W3A8), 80B/167B optimization tables, AWS/K8s scaling, and comparisons with Magnitude, Strata, Colibrì, `llama.cpp`, and KTransformers.
 - **[`docs/index.html`](docs/index.html)** — Standalone visual architecture overview (also served live at `GET /about`).
 - **[`benchmarks/README.md`](benchmarks/README.md)** — Historical Phase 1–H research scripts and archived RTX 4090 JSON telemetry.
