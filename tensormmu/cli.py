@@ -88,6 +88,8 @@ def pick_default_cartridge(checkpoints_dir: str) -> Optional[str]:
 def _cmd_check(args: argparse.Namespace) -> int:
     os.environ["TMMU_GDN_IN_PROJ_DTYPE"] = str(args.gdn_in_proj_dtype).strip().lower()
     os.environ["TMMU_KV_CACHE_DTYPE"] = str(args.kv_cache_dtype).strip().lower()
+    if getattr(args, "lossless_bf16", None) is not None:
+        os.environ["TMMU_LOSSLESS_BF16"] = str(args.lossless_bf16).strip().lower()
     if getattr(args, "l1_mixed_q4_layers", None) is not None:
         os.environ["TMMU_L1_MIXED_Q4_LAYERS"] = str(args.l1_mixed_q4_layers).strip()
     if getattr(args, "l1_mixed_q2_layers", None) is not None:
@@ -189,6 +191,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     os.environ["TMMU_COLD_DROP_WEIGHT"] = str(max(0.0, min(0.20, float(args.cold_drop_weight))))
     os.environ["TMMU_GDN_IN_PROJ_DTYPE"] = str(args.gdn_in_proj_dtype).strip().lower()
     os.environ["TMMU_KV_CACHE_DTYPE"] = str(args.kv_cache_dtype).strip().lower()
+    if getattr(args, "lossless_bf16", None) is not None:
+        os.environ["TMMU_LOSSLESS_BF16"] = str(args.lossless_bf16).strip().lower()
     if getattr(args, "l1_mixed_q4_layers", None) is not None:
         os.environ["TMMU_L1_MIXED_Q4_LAYERS"] = str(args.l1_mixed_q4_layers).strip()
     if getattr(args, "l1_mixed_q2_layers", None) is not None:
@@ -485,6 +489,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("TMMU_KV_CACHE_DTYPE", "int8"),
         choices=["int8", "int4", "bf16"],
         help="Active GPU & CPU-prefix KV cache dtype: int8 (default), int4 (WHT32 outlier-free ~3.6x compression), or bf16.",
+    )
+    p_srv.add_argument(
+        "--lossless-bf16",
+        type=str,
+        default=os.environ.get("TMMU_LOSSLESS_BF16", "off"),
+        choices=["off", "core", "lm_head", "all"],
+        help="Bit-exact lossless BF16 exponent compression ('GPU zram', ~31-33%% VRAM savings, 0 bit diffs) for unquantized BF16 linears (default: off).",
     )
     p_srv.add_argument(
         "--l1-mixed-q4-layers",

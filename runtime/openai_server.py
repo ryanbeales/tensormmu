@@ -62,6 +62,10 @@ from runtime.qwen3_next_kernels import (
     get_gdn_in_proj_dtype,
     hot_quantize_model_gdn_in_proj,
 )
+from runtime.lossless_bf16_kernels import (
+    compress_model_bf16_linears,
+    get_lossless_bf16_mode,
+)
 from runtime.speculative_vm import (
     EagleLiteDraftHead,
     PromptLookupDrafter,
@@ -941,6 +945,7 @@ class TensorMMUEngine:
                 load_tokenizer=True,
             )
             self._apply_warm_tlb_profile(cart_dir, paged_layers)
+            self._lossless_bf16_stats = compress_model_bf16_linears(model)
 
             draft_head: Optional[EagleLiteDraftHead] = None
             if _has_eagle_draft_head(cart_dir):
@@ -1428,6 +1433,7 @@ class TensorMMUEngine:
             "cuda_graph_mode": graph_mode,
             "kv_cache_dtype": get_kv_cache_dtype(),
             "gdn_in_proj_dtype": get_gdn_in_proj_dtype(),
+            "lossless_bf16": getattr(self, "_lossless_bf16_stats", {"mode": get_lossless_bf16_mode()}),
             "max_pages_per_layer": max_pages,
             "tlb_strategy": self.tlb_strategy,
             "page_storage": self.page_storage,
