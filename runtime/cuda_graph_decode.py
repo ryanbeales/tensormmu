@@ -3258,7 +3258,10 @@ class CUDAGraphDecodeRunner:
                 self.max_qsa_blocks = 0
                 self.max_seq_cap = req_cap
 
-        mapped_caps: List[int] = []
+        # Phase A: Collect layer metadata and allocate/map ALL KV slabs BEFORE mutating `past_key_values`.
+        # If VMM mapping or VRAM allocation fails on a later layer, `past_key_values` remains 100% intact
+        # for eager decode fallback (preventing `keys=None` with `is_initialized=True` crashes).
+        attn_specs: List[Tuple[int, int, int, int, bool, bool]] = []
         gdn_indices: List[int] = []
         for idx in range(self.num_layers):
             if idx in self.kv_shared_src_layer:
@@ -3272,40 +3275,65 @@ class CUDAGraphDecodeRunner:
                 _, H_kv, L_kept, D = k_src.shape
                 layer_int4 = self.use_int4_kv and (D <= 512) and ((D % 64) == 0)
                 layer_int8 = self.use_int8_kv or (self.use_int4_kv and not layer_int4)
-                if self.vmm_enabled:
+                attn_specs.append((idx, int(H_kv), int(L_kept), int(D), bool(layer_int4), bool(layer_int8)))
+            elif hasattr(lyr, "linear_attn") and lyr.linear_attn is not None:
+                gdn_indices.append(idx)
+
+        mapped_caps: List[int] = []
+        if self.vmm_enabled:
+            target_virt = max(DEFAULT_VMM_VIRTUAL_SEQ_CAP, max_cap, req_cap)
+            for idx, H_kv, _L_kept, D, layer_int4, layer_int8 in attn_specs:
+                if idx not in self._k_vmm_slabs:
                     kv_dtype = torch.uint8 if layer_int4 else (torch.int8 if layer_int8 else torch.bfloat16)
                     kv_dim = (D // 2) if layer_int4 else D
                     kv_fill = 136.0 if layer_int4 else 0.0  # 0x88 -> both nibbles = 8 -> exact 0.0f
-                    target_virt = max(DEFAULT_VMM_VIRTUAL_SEQ_CAP, max_cap, req_cap)
-                    if idx not in self._k_vmm_slabs:
-                        k_sl = CuVMMHeadedSlab(self.device, H_kv, target_virt, kv_dim, kv_dtype, fill_value=kv_fill)
-                        v_sl = CuVMMHeadedSlab(self.device, H_kv, target_virt, kv_dim, kv_dtype, fill_value=kv_fill)
-                        self._k_vmm_slabs[idx] = k_sl
-                        self._v_vmm_slabs[idx] = v_sl
-                        assert k_sl.tensor is not None and v_sl.tensor is not None
-                        self.k_bufs[idx] = k_sl.tensor
-                        self.v_bufs[idx] = v_sl.tensor
-                        self.virtual_seq_cap = k_sl.virtual_seq_cap
-                        if layer_int4:
-                            self.k_scales[idx] = torch.zeros(
-                                (1, H_kv, self.virtual_seq_cap, D // 32), dtype=torch.bfloat16, device=self.device
-                            )
-                            self.v_scales[idx] = torch.zeros(
-                                (1, H_kv, self.virtual_seq_cap, D // 32), dtype=torch.bfloat16, device=self.device
-                            )
-                        elif layer_int8:
-                            self.k_scales[idx] = torch.ones(
-                                (1, H_kv, self.virtual_seq_cap), dtype=torch.float32, device=self.device
-                            )
-                            self.v_scales[idx] = torch.ones(
-                                (1, H_kv, self.virtual_seq_cap), dtype=torch.float32, device=self.device
-                            )
+                    k_sl = CuVMMHeadedSlab(self.device, H_kv, target_virt, kv_dim, kv_dtype, fill_value=kv_fill)
+                    v_sl = CuVMMHeadedSlab(self.device, H_kv, target_virt, kv_dim, kv_dtype, fill_value=kv_fill)
+                    self._k_vmm_slabs[idx] = k_sl
+                    self._v_vmm_slabs[idx] = v_sl
+                    assert k_sl.tensor is not None and v_sl.tensor is not None
+                    self.k_bufs[idx] = k_sl.tensor
+                    self.v_bufs[idx] = v_sl.tensor
+                    self.virtual_seq_cap = k_sl.virtual_seq_cap
+                    if layer_int4:
+                        self.k_scales[idx] = torch.zeros(
+                            (1, H_kv, self.virtual_seq_cap, D // 32), dtype=torch.bfloat16, device=self.device
+                        )
+                        self.v_scales[idx] = torch.zeros(
+                            (1, H_kv, self.virtual_seq_cap, D // 32), dtype=torch.bfloat16, device=self.device
+                        )
+                    elif layer_int8:
+                        self.k_scales[idx] = torch.ones(
+                            (1, H_kv, self.virtual_seq_cap), dtype=torch.float32, device=self.device
+                        )
+                        self.v_scales[idx] = torch.ones(
+                            (1, H_kv, self.virtual_seq_cap), dtype=torch.float32, device=self.device
+                        )
+
+            map_target = req_cap
+            map_ok = True
+            for idx, _H_kv, _L_kept, _D, _l4, _l8 in attn_specs:
+                k_sl = self._k_vmm_slabs[idx]
+                v_sl = self._v_vmm_slabs[idx]
+                if not k_sl.ensure_mapped_tokens(map_target) or not v_sl.ensure_mapped_tokens(map_target):
+                    map_ok = False
+                    break
+            if not map_ok and min_req < map_target:
+                # Retry mapping all layers at the tighter `min_req` ceiling before giving up on CUDA Graph decode
+                map_ok = True
+                for idx, _H_kv, _L_kept, _D, _l4, _l8 in attn_specs:
                     k_sl = self._k_vmm_slabs[idx]
                     v_sl = self._v_vmm_slabs[idx]
-                    if not k_sl.ensure_mapped_tokens(req_cap) or not v_sl.ensure_mapped_tokens(req_cap):
-                        return False
-                    mapped_caps.append(min(k_sl.mapped_seq_cap, v_sl.mapped_seq_cap))
-                elif idx not in self.k_bufs:
+                    if not k_sl.ensure_mapped_tokens(min_req) or not v_sl.ensure_mapped_tokens(min_req):
+                        map_ok = False
+                        break
+            if not map_ok:
+                return False
+            for idx, _H_kv, _L_kept, _D, _l4, _l8 in attn_specs:
+                mapped_caps.append(min(self._k_vmm_slabs[idx].mapped_seq_cap, self._v_vmm_slabs[idx].mapped_seq_cap))
+        else:
+            for idx, H_kv, _L_kept, D, layer_int4, layer_int8 in attn_specs:
+                if idx not in self.k_bufs:
                     kv_dtype = torch.uint8 if layer_int4 else (torch.int8 if layer_int8 else torch.bfloat16)
                     kv_dim = (D // 2) if layer_int4 else D
                     if layer_int4:
@@ -3335,51 +3363,42 @@ class CUDAGraphDecodeRunner:
                             self.v_scales[idx] = torch.ones(
                                 (1, H_kv, self.max_seq_cap), dtype=torch.float32, device=self.device
                             )
-                start_pos = max(0, int(seq_len) - int(L_kept))
-                end_pos = start_pos + int(L_kept)
-                if layer_int4:
-                    write_kv_pair_int4_wht_cuda(
-                        k_src_bf16=k_src,
-                        v_src_bf16=v_src,
-                        k_buf_u8=self.k_bufs[idx],
-                        v_buf_u8=self.v_bufs[idx],
-                        k_scale_bf16=self.k_scales[idx],
-                        v_scale_bf16=self.v_scales[idx],
-                        start_pos=start_pos,
-                    )
-                    if evict_source:
-                        c_layer.keys = None
-                        c_layer.values = None
-                        del k_src, v_src
-                elif layer_int8:
-                    k_f = k_src.float()
-                    if evict_source:
-                        c_layer.keys = None
-                        del k_src
-                    k_sc = (k_f.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
-                    k_q = torch.round(k_f / k_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
-                    self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_q)
-                    self.k_scales[idx][:, :, start_pos:end_pos].copy_(k_sc)
-                    del k_f, k_sc, k_q
 
-                    v_f = v_src.float()
-                    if evict_source:
-                        c_layer.values = None
-                        del v_src
-                    v_sc = (v_f.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
-                    v_q = torch.round(v_f / v_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
-                    self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_q)
-                    self.v_scales[idx][:, :, start_pos:end_pos].copy_(v_sc)
-                    del v_f, v_sc, v_q
-                else:
-                    self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_src)
-                    self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_src)
-                    if evict_source:
-                        c_layer.keys = None
-                        c_layer.values = None
-                        del k_src, v_src
-            elif hasattr(lyr, "linear_attn") and lyr.linear_attn is not None:
-                gdn_indices.append(idx)
+        # Phase B: Copy prefill KV into the already-allocated static slabs (leaving `past_key_values` intact until Phase C)
+        for idx, _H_kv, L_kept, _D, layer_int4, layer_int8 in attn_specs:
+            c_layer = pkv_layers[idx]
+            k_src = c_layer.keys
+            v_src = c_layer.values
+            assert k_src is not None and v_src is not None
+            start_pos = max(0, int(seq_len) - int(L_kept))
+            end_pos = start_pos + int(L_kept)
+            if layer_int4:
+                write_kv_pair_int4_wht_cuda(
+                    k_src_bf16=k_src,
+                    v_src_bf16=v_src,
+                    k_buf_u8=self.k_bufs[idx],
+                    v_buf_u8=self.v_bufs[idx],
+                    k_scale_bf16=self.k_scales[idx],
+                    v_scale_bf16=self.v_scales[idx],
+                    start_pos=start_pos,
+                )
+            elif layer_int8:
+                k_f = k_src.float()
+                k_sc = (k_f.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
+                k_q = torch.round(k_f / k_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+                self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_q)
+                self.k_scales[idx][:, :, start_pos:end_pos].copy_(k_sc)
+                del k_f, k_sc, k_q
+
+                v_f = v_src.float()
+                v_sc = (v_f.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
+                v_q = torch.round(v_f / v_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+                self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_q)
+                self.v_scales[idx][:, :, start_pos:end_pos].copy_(v_sc)
+                del v_f, v_sc, v_q
+            else:
+                self.k_bufs[idx][:, :, start_pos:end_pos, :].copy_(k_src)
+                self.v_bufs[idx][:, :, start_pos:end_pos, :].copy_(v_src)
 
         if self.vmm_enabled and mapped_caps:
             self.max_seq_cap = min(mapped_caps)
@@ -3531,15 +3550,26 @@ class CUDAGraphDecodeRunner:
                 if n_complete > 0 and comp_src is not None:
                     n_copy = min(n_complete, int(comp_src.shape[1]), self.max_qsa_blocks)
                     self.qsa_block_keys[l_idx][:n_copy].copy_(comp_src[0, :n_copy])
-                if evict_source and isinstance(comp_dict, dict) and "indexer" in comp_dict:
-                    comp_dict["indexer"] = None
-                    del comp_src
                 self.qsa_tail_slab[q_pos].zero_()
                 if tail_len > 0 and tail_src is not None:
                     self.qsa_tail_slab[q_pos, :tail_len].copy_(tail_src[0, :tail_len])
 
         self.cur_seq_len = int(seq_len)
         self._pkv_skeleton_cpu = self._build_pkv_skeleton_cpu(past_key_values)
+
+        # Phase C: Commit `evict_source` only after all allocations and copies succeed so failed binds never corrupt `pkv`
+        if evict_source:
+            for idx, _H_kv, _L_kept, _D, _l4, _l8 in attn_specs:
+                c_layer = pkv_layers[idx]
+                c_layer.keys = None
+                c_layer.values = None
+                if hasattr(c_layer, "is_initialized"):
+                    c_layer.is_initialized = False
+            for l_idx in qsa_indices:
+                comp_dict = getattr(pkv_layers[l_idx], "compressed_states", None)
+                if isinstance(comp_dict, dict) and "indexer" in comp_dict:
+                    comp_dict["indexer"] = None
+
         return True
 
     @staticmethod
@@ -3569,6 +3599,8 @@ class CUDAGraphDecodeRunner:
                             "_nvm_step_recurrent_states",
                         ):
                             l_d[lk] = None
+                        elif lk == "is_initialized":
+                            l_d[lk] = False
                         elif lk in ("conv_states", "recurrent_states") and isinstance(lv, dict):
                             l_d[lk] = {sk: None for sk in lv.keys()}
                         elif lk in ("compressed_states", "compression_tails") and isinstance(lv, dict):

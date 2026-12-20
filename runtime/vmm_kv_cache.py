@@ -340,49 +340,56 @@ class CuVMMHeadedSlab:
             return True
 
         newly_mapped: List[Tuple[int, int, int, int]] = []
-        try:
-            with torch.cuda.device(self.dev_idx):
-                for h in range(self.num_heads):
-                    h_base = self.va_ptr + h * self.head_virtual_bytes
-                    for c_idx in range(cur_chunks, target_chunks):
-                        va_off = h_base + c_idx * self.chunk_bytes
-                        ph = ctypes.c_uint64(0)
-                        rc1 = self._libcuda.cuMemCreate(
-                            ctypes.byref(ph),
-                            ctypes.c_size_t(self.chunk_bytes),
-                            ctypes.byref(self._prop),
-                            ctypes.c_uint64(0),
-                        )
-                        if rc1 != 0 or not ph.value:
-                            raise RuntimeError(f"cuMemCreate({self.chunk_bytes}) failed with CUDA error {rc1}")
-                        rc2 = self._libcuda.cuMemMap(
-                            ctypes.c_uint64(va_off),
-                            ctypes.c_size_t(self.chunk_bytes),
-                            ctypes.c_size_t(0),
-                            ph,
-                            ctypes.c_uint64(0),
-                        )
-                        if rc2 != 0:
-                            self._libcuda.cuMemRelease(ph)
-                            raise RuntimeError(f"cuMemMap failed with CUDA error {rc2}")
-                        rc3 = self._libcuda.cuMemSetAccess(
-                            ctypes.c_uint64(va_off),
-                            ctypes.c_size_t(self.chunk_bytes),
-                            ctypes.byref(self._acc),
-                            ctypes.c_size_t(1),
-                        )
-                        if rc3 != 0:
-                            self._libcuda.cuMemUnmap(ctypes.c_uint64(va_off), ctypes.c_size_t(self.chunk_bytes))
-                            self._libcuda.cuMemRelease(ph)
-                            raise RuntimeError(f"cuMemSetAccess failed with CUDA error {rc3}")
-                        newly_mapped.append((h, va_off, self.chunk_bytes, int(ph.value)))
-        except Exception:
-            # Roll back partial mapping cleanly on OOM so state remains consistent
-            with torch.cuda.device(self.dev_idx):
-                for _, va_off, cb, ph_val in reversed(newly_mapped):
-                    self._libcuda.cuMemUnmap(ctypes.c_uint64(va_off), ctypes.c_size_t(cb))
-                    self._libcuda.cuMemRelease(ctypes.c_uint64(ph_val))
-            return False
+        for attempt in range(2):
+            newly_mapped = []
+            try:
+                with torch.cuda.device(self.dev_idx):
+                    for h in range(self.num_heads):
+                        h_base = self.va_ptr + h * self.head_virtual_bytes
+                        for c_idx in range(cur_chunks, target_chunks):
+                            va_off = h_base + c_idx * self.chunk_bytes
+                            ph = ctypes.c_uint64(0)
+                            rc1 = self._libcuda.cuMemCreate(
+                                ctypes.byref(ph),
+                                ctypes.c_size_t(self.chunk_bytes),
+                                ctypes.byref(self._prop),
+                                ctypes.c_uint64(0),
+                            )
+                            if rc1 != 0 or not ph.value:
+                                raise RuntimeError(f"cuMemCreate({self.chunk_bytes}) failed with CUDA error {rc1}")
+                            rc2 = self._libcuda.cuMemMap(
+                                ctypes.c_uint64(va_off),
+                                ctypes.c_size_t(self.chunk_bytes),
+                                ctypes.c_size_t(0),
+                                ph,
+                                ctypes.c_uint64(0),
+                            )
+                            if rc2 != 0:
+                                self._libcuda.cuMemRelease(ph)
+                                raise RuntimeError(f"cuMemMap failed with CUDA error {rc2}")
+                            rc3 = self._libcuda.cuMemSetAccess(
+                                ctypes.c_uint64(va_off),
+                                ctypes.c_size_t(self.chunk_bytes),
+                                ctypes.byref(self._acc),
+                                ctypes.c_size_t(1),
+                            )
+                            if rc3 != 0:
+                                self._libcuda.cuMemUnmap(ctypes.c_uint64(va_off), ctypes.c_size_t(self.chunk_bytes))
+                                self._libcuda.cuMemRelease(ph)
+                                raise RuntimeError(f"cuMemSetAccess failed with CUDA error {rc3}")
+                            newly_mapped.append((h, va_off, self.chunk_bytes, int(ph.value)))
+                break
+            except Exception:
+                # Roll back partial mapping cleanly on OOM so state remains consistent
+                with torch.cuda.device(self.dev_idx):
+                    for _, va_off, cb, ph_val in reversed(newly_mapped):
+                        self._libcuda.cuMemUnmap(ctypes.c_uint64(va_off), ctypes.c_size_t(cb))
+                        self._libcuda.cuMemRelease(ctypes.c_uint64(ph_val))
+                if attempt == 0:
+                    # Flush PyTorch's caching allocator so the CUDA driver can reclaim reserved prefill scratch VRAM
+                    torch.cuda.empty_cache()
+                    continue
+                return False
 
         old_cap = self.mapped_seq_cap
         for h, va_off, cb, ph_val in newly_mapped:
