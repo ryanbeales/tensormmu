@@ -2479,11 +2479,19 @@ def load_nvm_cartridge(
     if load_tokenizer:
         from transformers import AutoTokenizer
 
+        def _load_tok_safe(path_or_dir: str):
+            try:
+                return AutoTokenizer.from_pretrained(path_or_dir, local_files_only=True, trust_remote_code=True)
+            except ImportError as imp_err:
+                if "xgrammar" in str(imp_err).lower():
+                    return AutoTokenizer.from_pretrained(path_or_dir, local_files_only=True, trust_remote_code=False)
+                raise
+
         try:
-            tokenizer = AutoTokenizer.from_pretrained(cart_dir, local_files_only=True, trust_remote_code=True)
+            tokenizer = _load_tok_safe(cart_dir)
         except Exception:
             src_snap = resolve_hf_snapshot_dir(manifest["source_model"])
-            tokenizer = AutoTokenizer.from_pretrained(src_snap, local_files_only=True, trust_remote_code=True)
+            tokenizer = _load_tok_safe(src_snap)
 
     model, _ = _create_empty_skeleton(
         cart_dir,
