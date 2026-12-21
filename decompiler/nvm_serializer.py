@@ -2953,7 +2953,8 @@ def load_nvm_cartridge(
                 del layer_sd, moe_core_sd
 
         _move_cpu_buffers_to_device(model, dev)
-        if manifest.get("tie_word_embeddings", False) and not isinstance(getattr(model, "lm_head", None), PhaseCQuantLinear):
+        from runtime.hot_vocab_lm_head import HotVocabLMHead
+        if manifest.get("tie_word_embeddings", False) and not isinstance(getattr(model, "lm_head", None), (PhaseCQuantLinear, HotVocabLMHead)):
             model.tie_weights()
 
         # Re-attach any NVMe-mmap sharded N-gram PLE tables (`~1 ms`, `0 B` VRAM, `~0 B` RSS!)
@@ -3181,7 +3182,8 @@ def load_nvm_cartridge(
             del layer_sd, mlp_core_sd
 
     _move_cpu_buffers_to_device(model, dev)
-    if manifest.get("tie_word_embeddings", False) and not isinstance(getattr(model, "lm_head", None), PhaseCQuantLinear):
+    from runtime.hot_vocab_lm_head import HotVocabLMHead
+    if manifest.get("tie_word_embeddings", False) and not isinstance(getattr(model, "lm_head", None), (PhaseCQuantLinear, HotVocabLMHead)):
         model.tie_weights()
 
     if (
