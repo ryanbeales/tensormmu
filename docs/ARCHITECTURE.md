@@ -14,9 +14,11 @@ Modern CPUs do not require an entire binary to fit in L1/L2 cache before executi
   - Keeps the always-active trunk + hottest `K` 4 KB-aligned `UINT4` or `UINT3` (`TMMU_L1_BITS=3`) expert pages resident in GPU VRAM, with 2-hit scan-resistant L1 admission and persistent warm TLB profiles (`warm_tlb_profile.json`).
   - Uses PTX `ld.global.cs` (`L2::evict_first`) streaming weight loads + `49.5 MiB` hardware L2 SRAM persistence (`CU_ACCESS_PROPERTY_PERSISTING`) for `GatedDeltaNet` recurrent state (`1,234–1,302 GB/s` effective bandwidth).
   - Zero-bank-conflict `dp4a.u32.s32` / `INT8` MMA decode kernels (**`2.08×–3.01×` faster** on `UINT4` and **`1.53×–1.98×` faster** on `UINT3` across `M = 1..8` on RTX 4090) with optional `RHT64` 64-point Hadamard outlier rotation for 3-bit expert accuracy.
-- **L2 Zero-Copy Pinned DDR5 (`cuMemHostAlloc` + `UINT4-WINA` / `UINT3-WINA`):**
+- **L2 Zero-Copy Pinned DDR5 (`cuMemHostAlloc` + `UINT4-WINA` / `UINT3-WINA` + Rank-16 Gate Sketch):**
   - Allocates exact-byte device-mapped pinned RAM (eliminating PyTorch `CachingHostAllocator` power-of-2 slab waste).
-  - Runs **Gate-First conditional neuron-major PCIe fetch**: computes `gate_proj` first on L2 Zero-Copy hits, scores neuron salience (`|SiLU(gate)| · ||W_down[:,j]||`), and fetches only the top-`k` `(up_j, down_j)` neuron slabs over PCIe.
+  - Runs **Gate-First conditional neuron-major PCIe fetch** (inspired by [WINA](https://arxiv.org/abs/2505.19427)): scores neuron salience (`|act(gate)| · ||W_down[:,j]||`) and fetches only the top-`k` `(up_j, down_j)` neuron slabs over PCIe, with offline exact **Co-Activation Strip Permutation** (`TMMU_WINA_STRIP_PERM=1`) grouping correlated neurons into 16-neuron bursts.
+  - **In-VRAM Rank-16 Gate Sketch (`TMMU_L2_WINA_SKETCH_RANK=16`):** Pins a tiny low-rank SVD sketch `W_gate ≈ A @ B` (`+209 MiB` VRAM for 30×128 Gemma 4 experts) so Phase-1 neuron scoring runs in VRAM with **0 B PCIe reads**, and `moe_wina_gate_up_down_q3_kernel` streams only the `k_keep` selected neurons' `(gate, up, down)` rows over PCIe with exact gate activation — pushing Gemma 4 26B on RTX 5060 Ti (PCIe Gen4 x8) to **`65.4 tok/s` avg / `69.9 tok/s` peak GSM8K (`5/5`)**.
+  - **Router-Tiered Tail Expert Skipping (`TMMU_TAIL_DROP_WEIGHT`, `TMMU_TAIL_DROP_MIN_K`):** Zero-sync CUDA-Graph-safe GPU route pruning that drops tiny-weight tail experts (e.g., `< 6%`) across both L1 and L2 while strictly preserving at least the top-`min_k` experts per token and renormalizing weights.
   - `UINT3-WINA` (`--l2-wina-bits 3`, `32-weights-into-3-uint32`) shrinks L2 pages **`-30%`** (`1.875 -> 1.316 MiB`), fitting `206` experts/layer on 80B or `143` experts/layer on 167B in `13–14 GiB` RAM, and `100%` of `Gemma-4-26B-A4B-it` / `Qwen4-35B-A3B` across L1+L2 with zero NVMe stalls on 8–16 GB GPUs.
 - **L3 NVMe Pinned DMA Ring + Zero-VRAM NVMe-Mmap N-gram PLE (`runtime/mmap_ngram.py`):**
   - Streams unmapped cold expert misses behind Shared-MLP compute with CUDA-Graphed `prune_cold_l3_routes` (`--cold-drop-weight`).
@@ -26,6 +28,10 @@ Modern CPUs do not require an entire binary to fit in L1/L2 cache before executi
 
 ## 2. Core Runtime Subsystems
 
+- **Bit-Exact Lossless `BF16` GPU-zram (`ZipServ-TC4`, `--lossless-bf16 core`, `runtime/lossless_bf16_kernels.py`):**
+  - Inspired by [ZipServ](https://arxiv.org/abs/2603.17435), replaces variable-length entropy bitstreams with a warp-coalesced **4-bit top-15 exponent bitmap** (`[K/64, N, 64]` `sign_mant` + `[K/64, N, 8]` `exp_4bit` + sorted per-row outlier list for `<0.02%` outliers), achieving **`12.02 bpw` (`-24.9%` VRAM, `0` bit diffs)**.
+  - Fuses on-the-fly exponent reconstruction directly into a self-contained NVRTC **PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` Tensor Core kernel** (`1 <= M <= 16`, `1,079 GB/s` effective on RTX 4090 Cold-L2 DRAM — **`1.12×–1.48×` faster than `cuBLAS` BF16**).
+  - Hooks directly into Qwen4 `GatedDeltaNet` fused `qkvz` projections (`171.6 tok/s` in `17.90 GiB` VRAM), dense core layers, and GPU-resident Vision/Audio towers (`-493 MiB` across 271 layers on `Gemma-4-E4B-it`).
 - **`vAttention` Zero-Recapture CUDA VMM + `INT8` / `RHT32-INT4` KV Cache (`--kv-cache-dtype int8|int4`):**
   - Decouples 64-bit GPU virtual address reservation (`cuMemAddressReserve`) from `2 MiB` physical page mapping (`cuMemMap`) so KV slabs grow (`4K -> 256K+`) and trim (`trim_physical_kv`) with **zero CUDA Graph recaptures** and zero double-allocation copy spikes.
   - Supports symmetric `INT8` (`10.16 MiB / 1K` on `Qwen4-35B-A3B`) and in-register 32-point Randomized Walsh-Hadamard **`RHT32-INT4`** (`--kv-cache-dtype int4`: **`5.62 MiB / 1K`** on Qwen4, `3.56×` smaller & `1.26×` faster 32K Split-K GQA decode than `BF16`, `7.2×` lower outlier-KV error than naive INT4, plus `3.56×` smaller CPU RAM prefix snapshots).
@@ -111,6 +117,15 @@ TensorMMU automatically scales `vm_mode`, L1 `tlb_slots`, and L2 Zero-Copy pinne
 - **[Adaptive KV Streaming (`RaymondHuang210129/llama.cpp-adaptive-kv-streaming`)](https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming):** Orthogonal and complementary — pages long-context KV blocks from System RAM when weights fit in VRAM, whereas TensorMMU pages MoE weights while growing a `vAttention` GPU-resident `INT8`/`RHT32-INT4` KV cache on demand.
 - **`llama.cpp` (`-ot` expert offload) & `KTransformers`:** Offload cold MoE experts to host CPU cores (`AVX-512` / `AMX`). Great on 8–12 channel server CPUs; TensorMMU executes 100% of active experts on NVIDIA GPU SMs via L1 TLB + L2 Zero-Copy so 2-channel DDR5 desktops aren't bottlenecked by CPU GEMV threads.
 - **Unified-Memory Engines (`Halogen Flash Server`, `MLX`):** Achieve `~37–45+ tok/s` on 80B MoEs when the entire model sits in 128 GB+ unified memory (AMD Strix Halo / Apple M-series Ultra). TensorMMU brings tiered virtual memory to discrete NVIDIA GPUs (`8 GB`–`141 GB`).
+
+### Research Lineage & Cited Papers
+
+TensorMMU builds on and adapts several key hardware-aware LLM inference papers into self-contained NVRTC kernels:
+
+- **ZipServ ([arXiv:2603.17435](https://arxiv.org/abs/2603.17435)):** *ZipServ: Fast and Memory-Efficient LLM Inference with Hardware-Aware Lossless Compression* — inspired TensorMMU's bit-exact 4-bit Tensor Core lossless `BF16` GPU-zram (`ZipServ-TC4`, `runtime/lossless_bf16_kernels.py`).
+- **WINA ([arXiv:2505.19427](https://arxiv.org/abs/2505.19427), [microsoft/wina](https://github.com/microsoft/wina)):** *WINA: Weight Informed Neuron Activation for Accelerating Large Language Model Inference* — foundation for TensorMMU's Gate-First `UINT3/4-WINA` L2 Zero-Copy paging, extended with Co-Activation Strip Permutation and In-VRAM Rank-16 Gate Sketches (`runtime/moe_tlb_kernels.py`).
+- **DFlash ([arXiv:2602.06036](https://arxiv.org/abs/2602.06036)):** *DFlash: Block Diffusion for Flash Speculative Decoding* — powers TensorMMU's bidirectional `DFlash` v1 (Gemma 4) and causal `DFlash2` (Qwen4) parallel block-diffusion drafters (`runtime/dflash2_drafter.py`).
+- **vAttention ([arXiv:2405.04437](https://arxiv.org/abs/2405.04437)):** *vAttention: Dynamic Memory Management for Serving LLMs without PagedAttention* — inspires TensorMMU's zero-recapture CUDA VMM growable KV cache (`runtime/vattention_kv.py`).
 
 ### From `NeuralVM` to `TensorMMU`
 

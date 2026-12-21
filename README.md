@@ -7,21 +7,22 @@
 Modern CPUs do not require an entire binary to fit in L1 cache before executing — they rely on an **MMU**, a **TLB**, and tiered memory (`L1 -> L2 -> RAM -> NVMe`). **TensorMMU** applies that exact architecture to Sparse Mixture-of-Experts (`MoE`) and hybrid LLMs like **`Qwen/Qwen4-35B-A3B`**, **`google/gemma-4-26B-A4B-it`**, **`google/gemma-4-E4B-it`**, **`Qwen/Qwen3-Next-80B-A3B-Instruct`**, and **`Qwen/Qwen3.8-Flash-Next` (`167B`)**.
 
 ### Why TensorMMU?
-- **100% GPU-Executed Tiered MoE (`L1 VRAM TLB -> L2 Zero-Copy DDR5 WINA -> L3 NVMe DMA`):** Runs every active expert on GPU SMs inside CUDA Graphs — with graceful VRAM pressure relief & automatic OOM recovery (`v0.6.21`) and no server-CPU `AVX-512` bottleneck on 2-channel consumer desktops.
-- **Precision-First Mixed Bit-Depth (`BF16`/`FP32` Core + Zero-VRAM `BF16` PLE):** Compiles directly from Hugging Face `.safetensors` (or pulls pre-compiled `.tmmu` cartridges), keeping `GatedDeltaNet` recurrent cores, routers, sparse-attention indexers, and `38–95 GiB` NVMe-mmap N-gram PLE tables unquantized while packing cold experts in `UINT4`/`UINT3` + `RHT64` Hadamard rotation (plus `ResidentW4MLP` `uint4_vec16` for dense `all_resident` cartridges like Gemma-4-E4B).
+- **100% GPU-Executed Tiered MoE (`L1 VRAM TLB -> L2 Zero-Copy DDR5 WINA -> L3 NVMe DMA`):** Runs every active expert on GPU SMs inside CUDA Graphs — with In-VRAM Rank-16 Gate Sketches, Co-Activation Strip Permutation, Router-Tiered Tail Expert Skipping (`TMMU_TAIL_DROP_WEIGHT`), graceful VRAM pressure relief & automatic OOM recovery, and no server-CPU `AVX-512` bottleneck on 2-channel consumer desktops.
+- **Bit-Exact Lossless `BF16` GPU-zram (`ZipServ-TC4`) & Mixed Bit-Depth:** Compiles directly from Hugging Face `.safetensors` (or pulls pre-compiled `.tmmu` cartridges), keeping `GatedDeltaNet` recurrent cores, routers, sparse-attention indexers, Vision/Audio towers, and `38–95 GiB` NVMe-mmap N-gram PLE tables unquantized — with opt-in ZipServ-inspired bit-exact 4-bit exponent compression (`--lossless-bf16 core`: `-24.9%` VRAM, `0` bit diffs, fused PTX `mma.sync.m16n8k16` Tensor Core kernel `1.12×–1.48×` faster than `cuBLAS`) alongside `UINT4`/`UINT3` + `RHT64` experts.
 - **Agent-Ready Speed & Multimodal Features Out of the Box:** Lossless greedy & stochastic (`temp > 0`) `DFlash`/`DFlash2` + `MTP` speculative decoding, `vAttention` zero-recapture growable `INT8`/`RHT32-INT4` KV caches, Radix prefix caching, CUDA-graphed multi-agent batching, zero-recompile `VisionSidecar` (Qwen4 & Gemma 4 SigLIP vision with 1-image GPU micro-batching + Gemma 4 native `input_audio` / `audio_url`), GPU JSON-schema bitmasking, and native OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) tool calling.
 
 ---
 
 ## Headline Benchmarks
 
-Measured live on single consumer NVIDIA GPUs (`TensorMMU v0.6.8` for `Qwen4-35B-A3B` and `Gemma-4-26B-A4B-it` RTX 5060 Ti; full breakdowns in [`docs/QWEN4.md`](docs/QWEN4.md), [`docs/GEMMA4.md`](docs/GEMMA4.md), and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)):
+Measured live on single consumer NVIDIA GPUs (`TensorMMU v0.6.50` for `Qwen4-35B-A3B`, `Gemma-4-26B-A4B-it`, and `Gemma-4-E4B-it`; full breakdowns in [`docs/QWEN4.md`](docs/QWEN4.md), [`docs/GEMMA4.md`](docs/GEMMA4.md), and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)):
 
 | Model | GPU / RAM | Allocated VRAM | TTFT | Batch=1 Decode | Batch=4 Aggregate | Highlights |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** *(35B / 3B active + 38.2 GiB PLE)* | 1× **RTX 4090 24 GB** + 23.5 GB RAM | **19.12 GiB** *(w/ GPU Vision)* / **18.10 GiB** *(text)* | **`0.39–0.41 s`** | **`143.9 – 239.7 tok/s`** (**`372 tok/s` peak** Math CoT) · **`123.2 tok/s`** *(`temp=0.7`)* | **`157.3 tok/s`** wall (**`188.0 tok/s` peak decode**, `47.0`/stream) | **`60.2 tok/s`** @ 55K warm ctx, `BF16` GDN + `VisionSidecar` |
-| **`Gemma-4-26B-A4B-it`** *(26B / 3.8B active, 128E)* | 1× **RTX 5060 Ti 16 GB** (`sm_120`) + 32 GB RAM | **11.63 GiB** | **`0.38–0.40 s`** | **`31.3 – 64.1 tok/s`** (**`64.1 tok/s` peak** Math CoT, `8.7 tok/step` `DFlash`) | — | `78/128` L1 `UINT3` + `50` L2 `UINT3-WINA`, `RHT32-INT4` KV, `0` NVMe misses |
+| **`Qwen4-35B-A3B`** *(35B / 3B active + 38.2 GiB PLE)* | 1× **RTX 4090 24 GB** + 23.5 GB RAM | **17.90 GiB** *(w/ `ZipServ-TC4` + Vision)* | **`0.39–0.41 s`** | **`171.6 – 239.7 tok/s`** (**`372 tok/s` peak** Math CoT) · **`123.2 tok/s`** *(`temp=0.7`)* | **`157.3 tok/s`** wall (**`188.0 tok/s` peak decode**, `47.0`/stream) | Lossless `BF16` GDN (`-24.9%`, `0` bit diffs), **`60.2 tok/s`** @ 55K warm ctx |
+| **`Gemma-4-26B-A4B-it`** *(26B / 3.8B active, 128E)* | 1× **RTX 5060 Ti 16 GB** (`sm_120`) + 32 GB RAM | **9.82 GiB** | **`0.38–0.40 s`** | **`34.4 – 65.4 tok/s`** (**`69.9 tok/s` peak** GSM8K CoT, **100% 5/5**) | — | `64/128` L1 + `64` L2 `UINT3-WINA` (`0.35`) + **Rank-16 Gate Sketch** + `tail_drop=0.06` |
 | **`Gemma-4-26B-A4B-it`** *(26B / 3.8B active, 128E)* | 1× **RTX 4090 24 GB** + 32 GB RAM | **8.15 GiB** | **`0.52 s`** | **`49.1 – 55.2 tok/s`** | — | `48` L1 + `80` L2 Zero-Copy, **100% GSM8K (5/5)** |
+| **`Gemma-4-E4B-it`** *(Dense + Vision + Audio)* | 1× **RTX 3060 12 GB** (`sm_86`) | **4.77 GiB** | **`0.40 s`** | **`42.1 – 51.4 tok/s`** | — | `all_resident` + **`ZipServ-TC4`** lossless BF16 on Text+Vision+Audio (`-493 MiB`, `0` bit diffs) |
 | **`Qwen3-Next-80B-A3B`** *(80B / 3B active, 512E)* | 1× **RTX 4090 24 GB** + 32 GB RAM | **18.80 GiB** | **`2.6 s`** | **`39.7 tok/s`** (**`62.3` peak**) | — | `99.8%` TLB hit, **100% GSM8K (5/5)** *(vs. `0.38 tok/s` naive BF16 offload)* |
 | **`Qwen3.8-Flash-Next`** *(167B / 6B + 95.4 GiB PLE)* | 1× **RTX 4090 24 GB** + 23.5 GB RAM | **17.82 GiB** | `22.4 s` *(cold)* | **`9.04 tok/s`** (`2.55 tok/step`) | — | Runs a `335 GiB` BF16 model in `47.5 GiB` total VRAM+RAM (`81.8%` MTP) |
 
@@ -49,14 +50,15 @@ tmmu check google/gemma-4-26B-A4B-it
 
 ### 2. Run `Qwen/Qwen4-35B-A3B` (24 GB RTX 3090/4090 or 32 GB RTX 5090)
 
-Serves full `BF16` `GatedDeltaNet` + `256/256` `UINT3` L1 + `DFlash2` block-diffusion drafting + zero-recompile `VisionSidecar` (`~19.1 GiB` VRAM, `144–240 tok/s` mean / **`372 tok/s` peak** on RTX 4090):
+Serves bit-exact lossless `BF16` `GatedDeltaNet` (`ZipServ-TC4`, `-24.9%` VRAM) + `256/256` `UINT3` L1 + `DFlash2` block-diffusion drafting + zero-recompile `VisionSidecar` (`~17.9 GiB` VRAM, **`171.6–240 tok/s`** / **`372 tok/s` peak** on RTX 4090):
 
 ```bash
 # Python CLI (Linux/WSL2):
 TMMU_L1_BITS=3 TMMU_TLB_SLOTS=256 TMMU_CPU_EMBED=1 TMMU_MAX_BATCH_SIZE=4 \
+TMMU_LOSSLESS_BF16=core \
 tmmu serve --model Qwen/Qwen4-35B-A3B \
   --draft-mode dflash --dflash-model incoai/Qwen4-35B-A3B-DFlash2 \
-  --gdn-in-proj-dtype bf16 --host 0.0.0.0 --port 8000
+  --gdn-in-proj-dtype bf16 --lossless-bf16 core --host 0.0.0.0 --port 8000
 ```
 
 ```bash
@@ -68,6 +70,7 @@ docker run --gpus all --shm-size=8g -p 8000:8000 \
   -e TMMU_DRAFT_MODE="dflash" \
   -e TMMU_DFLASH_MODEL="incoai/Qwen4-35B-A3B-DFlash2" \
   -e TMMU_GDN_IN_PROJ_DTYPE="bf16" \
+  -e TMMU_LOSSLESS_BF16="core" \
   -e TMMU_L1_BITS="3" -e TMMU_TLB_SLOTS="256" -e TMMU_CPU_EMBED="1" \
   -e TMMU_MAX_BATCH_SIZE="4" \
   ghcr.io/ryanbeales/tensormmu:latest
@@ -79,15 +82,17 @@ docker run --gpus all --shm-size=8g -p 8000:8000 \
 
 ### 3. Run `google/gemma-4-26B-A4B-it` (16 GB RTX 5060 Ti or 24 GB RTX 4090)
 
-Serves `Gemma-4-26B-A4B-it` with `UINT3` L1 + `UINT3-WINA` L2 Zero-Copy, `RHT32-INT4` KV compression, and bidirectional `DFlash` (`z-lab/gemma-4-26B-A4B-it-DFlash`):
+Serves `Gemma-4-26B-A4B-it` with `UINT3` L1 + `UINT3-WINA` (`0.35`) L2 Zero-Copy + In-VRAM Rank-16 Gate Sketch + Router-Tiered Tail Drop (`0.06`), `RHT32-INT4` KV compression, and bidirectional `DFlash` (`z-lab/gemma-4-26B-A4B-it-DFlash`) at **`65.4 tok/s` avg / `69.9 tok/s` peak GSM8K (5/5)** in **`9.82 GiB` VRAM**:
 
 ```bash
 # Python CLI — RTX 5060 Ti 16 GB (use TMMU_TLB_SLOTS=64 on shared 16 GB cards, or omit on 24 GB+):
 TMMU_L1_BITS=3 TMMU_TLB_SLOTS=64 TMMU_CPU_EMBED=1 TMMU_VISION_DEVICE=auto \
-TMMU_PREFIX_CACHE_RAM_MB=1024 TMMU_MAX_BATCH_SIZE=2 \
+TMMU_LOSSLESS_BF16=core TMMU_L2_WINA_SKETCH_RANK=16 \
+TMMU_TAIL_DROP_WEIGHT=0.06 TMMU_TAIL_DROP_MIN_K=4 \
+TMMU_PREFIX_CACHE_RAM_MB=1024 TMMU_MAX_BATCH_SIZE=1 \
 tmmu serve --model google/gemma-4-26B-A4B-it \
   --draft-mode dflash --dflash-model z-lab/gemma-4-26B-A4B-it-DFlash \
-  --kv-cache-dtype int4 --l2-wina-bits 3 --l2-wina-ratio 0.50 --cold-drop-weight 0.0 \
+  --kv-cache-dtype int4 --l2-wina-bits 3 --l2-wina-ratio 0.35 --cold-drop-weight 0.0 \
   --host 0.0.0.0 --port 8000
 ```
 
@@ -100,10 +105,12 @@ docker run --gpus all --shm-size=2g -p 8000:8000 \
   -e TMMU_MODEL="google/gemma-4-26B-A4B-it" \
   -e TMMU_DRAFT_MODE="dflash" \
   -e TMMU_DFLASH_MODEL="z-lab/gemma-4-26B-A4B-it-DFlash" \
+  -e TMMU_LOSSLESS_BF16="core" \
   -e TMMU_L1_BITS="3" -e TMMU_TLB_SLOTS="64" -e TMMU_KV_CACHE_DTYPE="int4" \
   -e TMMU_CPU_EMBED="1" -e TMMU_VISION_DEVICE="auto" \
-  -e TMMU_L2_WINA_BITS="3" -e TMMU_L2_WINA_RATIO="0.50" -e TMMU_COLD_DROP_WEIGHT="0.0" \
-  -e TMMU_PREFIX_CACHE_RAM_MB="1024" -e TMMU_MAX_BATCH_SIZE="2" \
+  -e TMMU_L2_WINA_BITS="3" -e TMMU_L2_WINA_RATIO="0.35" -e TMMU_L2_WINA_SKETCH_RANK="16" \
+  -e TMMU_TAIL_DROP_WEIGHT="0.06" -e TMMU_TAIL_DROP_MIN_K="4" -e TMMU_COLD_DROP_WEIGHT="0.0" \
+  -e TMMU_PREFIX_CACHE_RAM_MB="1024" -e TMMU_MAX_BATCH_SIZE="1" \
   ghcr.io/ryanbeales/tensormmu:latest
 ```
 
@@ -137,10 +144,10 @@ print(resp.choices[0].message.content)
 
 ## Documentation & Guides
 
-- **[`docs/QWEN4.md`](docs/QWEN4.md)** — `Qwen/Qwen4-35B-A3B` mixed-precision table, `v0.6.8` RTX 4090 benchmarks (single-stream, stochastic `temp=0.7`, multi-agent batching, `55K` context), `VisionSidecar`, and 8 GB–80 GB GPU scaling.
-- **[`docs/GEMMA4.md`](docs/GEMMA4.md)** — `google/gemma-4-26B-A4B-it` setup, **RTX 5060 Ti 16 GB (`sm_120`)** install & VRAM headroom tuning, bidirectional `DFlash` v1, and Kubernetes/Docker examples.
+- **[`docs/QWEN4.md`](docs/QWEN4.md)** — `Qwen/Qwen4-35B-A3B` mixed-precision table, `v0.6.50` RTX 4090 benchmarks (`ZipServ-TC4` lossless BF16, stochastic `temp=0.7`, multi-agent batching, `55K` context), `VisionSidecar`, and 8 GB–80 GB GPU scaling.
+- **[`docs/GEMMA4.md`](docs/GEMMA4.md)** — `google/gemma-4-26B-A4B-it` & `E4B-it` setup, **RTX 5060 Ti 16 GB (`sm_120`)** & **RTX 3060 12 GB** tuning (`ZipServ-TC4`, Rank-16 Gate Sketch, `TMMU_TAIL_DROP_WEIGHT`), bidirectional `DFlash` v1, and Kubernetes/Docker examples.
 - **[`docs/NEMOCHONK.md`](docs/NEMOCHONK.md)** — `NemoChonk-Nano-95B-A7B-Preview` (Mistral 5) native GDP + 2-matrix `dp4a` + `full_graph` CUDA Graph experiments, per-layer bit-depth sensitivity (`UINT3` vs `UINT2`), and RTX 4090 speed/quality trade-offs.
-- **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** — 3-tier virtual memory internals (`L1/L2/L3`, `WINA`, `vAttention` VMM, `RHT32-INT4` KV, `RHT64` W3A8), 80B/167B optimization tables, AWS/K8s scaling, and comparisons with Magnitude, Strata, Colibrì, `llama.cpp`, and KTransformers.
+- **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** — 3-tier virtual memory internals (`L1/L2/L3`, `ZipServ-TC4`, `WINA` + Rank-16 Sketch, `vAttention` VMM, `RHT32-INT4` KV, `RHT64` W3A8), research paper references, 80B/167B optimization tables, AWS/K8s scaling, and engine comparisons.
 - **[`docs/index.html`](docs/index.html)** — Standalone visual architecture overview (also served live at `GET /about`).
 - **[`benchmarks/README.md`](benchmarks/README.md)** — Historical Phase 1–H research scripts and archived RTX 4090 JSON telemetry.
 

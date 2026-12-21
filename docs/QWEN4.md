@@ -2,7 +2,7 @@
 
 [**← Back to Main TensorMMU README**](../README.md) · [**Gemma 4 + RTX 5060 Ti Guide**](GEMMA4.md) · [**Architecture Deep-Dive**](ARCHITECTURE.md)
 
-This guide documents how TensorMMU (`v0.6.22`) compiles, quantizes, and serves **`Qwen/Qwen4-35B-A3B`** (`qwen4_moe`), why specific components are kept in full `BF16`/`FP32` precision while others use custom NVRTC CUDA kernels, how `VisionSidecar` and multi-agent batching work, what context windows fit in VRAM, and what performance to expect from **8 GB entry-level GPUs (RTX 5060)** up to **32 GB flagship GPUs (RTX 5090)** and datacenter HBM cards.
+This guide documents how TensorMMU (`v0.6.50`) compiles, quantizes, and serves **`Qwen/Qwen4-35B-A3B`** (`qwen4_moe`), why specific components are kept in full `BF16`/`FP32` precision (with opt-in [ZipServ](https://arxiv.org/abs/2603.17435)-inspired bit-exact lossless `BF16` GPU-zram saving `-24.9%` VRAM at `0` bit diffs) while others use custom NVRTC CUDA kernels, how `VisionSidecar` and multi-agent batching work, what context windows fit in VRAM, and what performance to expect from **8 GB entry-level GPUs (RTX 5060)** up to **32 GB flagship GPUs (RTX 5090)** and datacenter HBM cards.
 
 ---
 
@@ -61,6 +61,7 @@ Whole-model `Q3_K` / `Q4_K` quantization treats every matrix equally, degrading 
 | **`dp4a.s32.s32` (`M>=2`) & `vec16` (`M=1`) `INT8` Linear Kernels** | `runtime/quant_linear_phase_c.py` | `248K`-vocab `lm_head`: **`14.51 ms -> 0.56 ms`** (`25.9×` faster, `908 GB/s` = 90% peak GDDR6X BW, `cos=0.999996`) |
 | **Register-Unrolled SMEM + 8-Warp Split-K `UINT3-L1` MoE Decode** | `runtime/moe_tlb_kernels.py` | Eliminates NVRTC `MAX_M` local-memory array spills + unpacks 64 `UINT3` weights once across all `M` tokens (`40` layers @ `M=5`: **`43.73 ms -> 6.75 ms`**, `6.5×` faster, `cos=1.000000`) |
 | **Tensor-Core `BF16` Grouped MoE Prefill (`tc_batch=32` `bmm`)** | `runtime/moe_tlb_kernels.py`, `runtime/moe_expert_tlb.py` | Replaces 8-token FP32 SIMT waves with direct `UINT3/4 -> BF16` Tensor-Core `torch.bmm` + fused SwiGLU epilogue (`40` layers @ `M=1024`: **`1,160 ms -> 404 ms`**, `2.9×` faster, `cos=0.999989`) |
+| **ZipServ-Inspired Lossless `BF16` GPU-zram (`ZipServ-TC4`, `--lossless-bf16 core`)** | `runtime/lossless_bf16_kernels.py`, `runtime/vision_sidecar.py` | Bit-exact 4-bit top-15 exponent compression (`12.02 bpw`, `0.015%` outliers, **`0` bit diffs**) fused with PTX `mma.sync.m16n8k16` Tensor Cores (`1,079 GB/s` effective, **`1.12×–1.48×` faster than `cuBLAS`** on Cold-L2 DRAM); compresses GDN `in_proj_{qkv,z}` + `VisionSidecar` (`-24.9%` VRAM) while pushing live Quicksort decode to **`171.6 tok/s`** in `17.90 GiB` VRAM |
 | **Fused `BF16` GDN `in_proj` + 128-CTA Split-V Prefill & Unrolled Decode** | `runtime/qwen3_next_kernels.py` | Fuses `in_proj_{qkv,z,b,a}` (`120 -> 30` GEMMs, `0 B` extra VRAM), unrolls `K=128` recurrence, and adds zero-barrier 1-warp Split-V prefill (`30` GDN layers @ `1K`: **`232 ms -> 27.4 ms`**, **`8.5×` faster**) |
 | **Fused NVRTC 4-Stream Hyper-Connection & GDN Gated-Norm Kernels** | `runtime/qwen4_hc_kernels.py`, `runtime/qwen3_next_kernels.py` | Collapses ~1,600 PyTorch launches across `81` `GatedResidual` blocks (`2.85 -> 0.90 ms` at `M=1`) + fuses `RMSNormGated(sigmoid)` into GDN recurrence |
 | **Fused NVRTC Online Flash-Sparse-QSA GQA Prefill Kernel** | `runtime/qwen4_hc_kernels.py` | Replaces HF's `[1, 1, T, L]` dense mask + `3.62 GiB` FP32 SDPA fallback: **`622.5 ms -> 9.68 ms/layer`** at 48K (`64×` faster, **`0 B`** scratch VRAM, `cos=1.000000` vs FP32 gold); **`55K` cold prefill `455.5s -> 43.2s` (`10.5×` faster)** |
@@ -75,12 +76,13 @@ Whole-model `Q3_K` / `Q4_K` quantization treats every matrix equally, degrading 
 
 ## 3. Measured RTX 4090 Performance & Context Window Scaling
 
-### Live `v0.6.8` Benchmarks (RTX 4090 24 GB, `DFlash2` + `BF16` GDN + GPU-Resident `VisionSidecar`)
+### Live `v0.6.50` / `v0.6.8` Benchmarks (RTX 4090 24 GB, `DFlash2` + `ZipServ-TC4` Lossless `BF16` GDN + GPU-Resident `VisionSidecar`)
 
-Measured live inside Kubernetes on **WSL2 (`1× RTX 4090 24 GB`, `22.45 GiB` usable VRAM, `TensorMMU v0.6.8`, CUDA 12.8)** with `TMMU_L1_BITS=3`, `TMMU_TLB_SLOTS=256` (`all_resident`), `TMMU_GDN_IN_PROJ_DTYPE=bf16`, `TMMU_DRAFT_MODE=dflash` (`incoai/Qwen4-35B-A3B-DFlash2`), `TMMU_CPU_EMBED=1`, `TMMU_MAX_BATCH_SIZE=4`, and `Qwen4MoeVisionModel` (`851.8 MiB`, `gpu_resident`), steady allocated VRAM **`19.12 GiB`** (`19,578 MiB`; **`18.10 GiB`** text-only):
+Measured live inside Kubernetes on **WSL2 (`1× RTX 4090 24 GB`, `22.45 GiB` usable VRAM, CUDA 12.8)** with `TMMU_L1_BITS=3`, `TMMU_TLB_SLOTS=256` (`all_resident`), `TMMU_GDN_IN_PROJ_DTYPE=bf16`, `TMMU_LOSSLESS_BF16=core` (`ZipServ-TC4`, `0` bit diffs), `TMMU_TAIL_DROP_WEIGHT=0.0`, `TMMU_DRAFT_MODE=dflash` (`incoai/Qwen4-35B-A3B-DFlash2`), `TMMU_CPU_EMBED=1`, and `Qwen4MoeVisionModel` (`gpu_resident`), steady allocated VRAM **`17.90 GiB`** (`18,331 MiB` with lossless BF16, down from `19.12 GiB`):
 
-| Workload (`v0.6.8` Live, 1× RTX 4090) | Prompt / Gen | Sampling | TTFT | Decode / Throughput | Notes |
+| Workload (Live, 1× RTX 4090) | Prompt / Gen | Sampling | TTFT | Decode / Throughput | Notes |
 | :--- | :---: | :---: | ---: | ---: | :--- |
+| **Code Generation — Quicksort (`v0.6.48+`, `ZipServ-TC4`)** | `32 / 192` | Greedy (`t=0.0`) | **`0.35 s`** | **`171.6 tok/s`** | End-to-end wall speed w/ lossless `BF16` GDN + `DFlash2` (`17.90 GiB` VRAM) |
 | **GSM8K Math Reasoning (CoT)** | `90 / 512` | Greedy (`t=0.0`) | **`0.41 s`** | **`168.1 tok/s`** | `148.3 tok/s` end-to-end *(up to **`212.0 tok/s`** on shorter GSM8K CoT)* |
 | **Code Generation — Dijkstra (`heapq`)** | `48 / 512` | Greedy (`t=0.0`) | **`0.40 s`** | **`143.9 tok/s`** | `129.5 tok/s` end-to-end |
 | **Stochastic Code Generation — Thread-Safe LRU** | `44 / 512` | **Stochastic (`t=0.7`)** | **`0.39 s`** | **`123.2 tok/s`** | Lossless `KL=0` residual `DFlash2` verification (`112.7 tok/s` end-to-end) |
@@ -164,18 +166,19 @@ docker run --gpus all --shm-size=8g -p 8000:8000 \
   ghcr.io/ryanbeales/tensormmu:latest
 ```
 
-### 24 GB GPUs — High-Throughput `DFlash2` Block-Diffusion + Opt-In `INT8` GDN `in_proj`
+### 24 GB GPUs — Recommended `DFlash2` + Bit-Exact Lossless `BF16` (`ZipServ-TC4`)
 
-Keep the exact same compiled `.tmmu` cartridge and choose between **Default Maximum Precision (`--gdn-in-proj-dtype bf16`)** and **Opt-In Maximum Speed / Low VRAM (`--gdn-in-proj-dtype int8`)** at serve time:
+Keep the exact same compiled `.tmmu` cartridge and choose between **Recommended Lossless `BF16` (`--gdn-in-proj-dtype bf16 --lossless-bf16 core`: `-24.9%` VRAM, `0` bit diffs, `171.6+ tok/s`)** and **Opt-In Low-VRAM `INT8` (`--gdn-in-proj-dtype int8`)** at serve time *(note: keep `TMMU_TAIL_DROP_WEIGHT=0.0` on `all_resident` Qwen4 so `DFlash2` acceptance stays maximal)*:
 
 ```bash
-# 1. Precision-First + DFlash2 8-Token Block-Diffusion (100% BF16 GDN + lossless 7-draft verification):
-TMMU_L1_BITS="3" TMMU_TLB_SLOTS="256" TMMU_CPU_EMBED="1" \
+# 1. Recommended: Bit-Exact Lossless BF16 GDN (`ZipServ-TC4`) + DFlash2 Block-Diffusion (~17.9 GiB VRAM):
+TMMU_L1_BITS="3" TMMU_TLB_SLOTS="256" TMMU_CPU_EMBED="1" TMMU_LOSSLESS_BF16="core" \
   tmmu serve --model Qwen/Qwen4-35B-A3B \
   --draft-mode dflash --dflash-model incoai/Qwen4-35B-A3B-DFlash2 \
+  --gdn-in-proj-dtype bf16 --lossless-bf16 core \
   --port 8000
 
-# 2. Maximum Speed + Extra 1.50 GiB Context/VRAM Headroom (INT8 GDN qkv+z, BF16 b+a decay gates, DFlash2):
+# 2. Extra Context/VRAM Headroom (INT8 GDN qkv+z, BF16 b+a decay gates, DFlash2):
 TMMU_L1_BITS="3" TMMU_TLB_SLOTS="256" TMMU_CPU_EMBED="1" \
   tmmu serve --model Qwen/Qwen4-35B-A3B \
   --draft-mode dflash --dflash-model incoai/Qwen4-35B-A3B-DFlash2 \
