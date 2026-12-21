@@ -254,6 +254,163 @@ extern "C" __global__ void lossless_bf16_gemv_kernel(
     }
 }
 
+// Kernel 2B: Tensor Core Fused Decompress + GEMM (`2 <= M <= 16`, covers DFlash2 block-16!)
+// Uses PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (sm_80+: RTX 30/40/50-series).
+// Block: 128 threads (4 warps) computing 16 output rows x up to 16 tokens per CTA:
+//   - Cuts redundant X loads by 2x vs 8-row CTAs (1 uint4 per thread per K=64 step!)
+//   - Bank-conflict-free padded s_W[16][72], s_X[16][72], and 32-bit s_lut[256]
+//   - Warp 0/1 compute rows 0..7 (k=0..31 & k=32..63); Warp 2/3 compute rows 8..15 (k=0..31 & k=32..63)
+extern "C" __global__ void lossless_bf16_mma_m16_kernel(
+    const bf16_t*   __restrict__ x_in,        // [M, K]
+    const uint8_t*  __restrict__ sign_mant,   // [N, K]
+    const uint32_t* __restrict__ exp_stream,  // packed uint32 bitstream
+    const uint32_t* __restrict__ stream_off,  // [N * THREADS_PER_ROW]
+    const uint16_t* __restrict__ lut,         // [256]
+    const bf16_t*   __restrict__ bias_opt,    // [N] or nullptr
+    bf16_t*         __restrict__ y_out,       // [M, N]
+    int M,
+    int N,
+    int K
+) {
+    __shared__ uint16_t s_lut[256];
+    __shared__ bf16_t   s_W[16][72];   // padded stride 72 shorts (144B) -> 0 bank conflicts
+    __shared__ bf16_t   s_X[16][72];   // padded stride 72 shorts (144B) -> 0 bank conflicts
+    __shared__ float    s_red[16][16];
+
+    for (int i = threadIdx.x; i < 256; i += 128) {
+        s_lut[i] = lut[i];
+    }
+    __syncthreads();
+
+    int tid        = threadIdx.x;       // 0..127
+    int row_in_cta = tid >> 3;          // 0..15
+    int lane8      = tid & 7;           // 0..7
+    int row        = blockIdx.x * 16 + row_in_cta;
+    bool valid_row = (row < N);
+
+    uint32_t pos = 0U;
+    uint64_t bitbuf = 0ULL;
+    int nbits = 0;
+    const uint8_t* sm_row = nullptr;
+    if (valid_row) {
+        pos    = stream_off[row * THREADS_PER_ROW + lane8];
+        sm_row = sign_mant + (uint64_t)row * (uint64_t)K;
+    }
+
+    int warp_id   = tid >> 5;           // 0..3
+    int row_group = (warp_id >> 1) * 8; // 0 (warps 0,1) or 8 (warps 2,3)
+    int k_half    = (warp_id & 1) * 32; // 0 (warps 0,2) or 32 (warps 1,3)
+    int wlane     = tid & 31;           // 0..31
+    int grp       = wlane >> 2;         // 0..7
+    int t_in_g    = wlane & 3;          // 0..3
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    for (int k_blk = 0; k_blk < K; k_blk += 64) {
+        // 1. All 128 threads decode 8 BF16 weights -> s_W[row_in_cta][lane8*8 .. +7]
+        if (valid_row) {
+            uint2 sm_vec = *(const uint2*)(sm_row + k_blk + lane8 * 8);
+            uint32_t sm_lo = sm_vec.x;
+            uint32_t sm_hi = sm_vec.y;
+            uint4 w_vec;
+            {
+                uint32_t e0 = decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut);
+                uint32_t e1 = decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut);
+                uint32_t sm0 = sm_lo & 0xFFU;
+                uint32_t sm1 = (sm_lo >> 8) & 0xFFU;
+                uint32_t b0 = ((sm0 & 0x80U) << 8) | (e0 << 7) | (sm0 & 0x7FU);
+                uint32_t b1 = ((sm1 & 0x80U) << 8) | (e1 << 7) | (sm1 & 0x7FU);
+                w_vec.x = b0 | (b1 << 16);
+            }
+            {
+                uint32_t e2 = decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut);
+                uint32_t e3 = decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut);
+                uint32_t sm2 = (sm_lo >> 16) & 0xFFU;
+                uint32_t sm3 = (sm_lo >> 24) & 0xFFU;
+                uint32_t b2 = ((sm2 & 0x80U) << 8) | (e2 << 7) | (sm2 & 0x7FU);
+                uint32_t b3 = ((sm3 & 0x80U) << 8) | (e3 << 7) | (sm3 & 0x7FU);
+                w_vec.y = b2 | (b3 << 16);
+            }
+            {
+                uint32_t e4 = decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut);
+                uint32_t e5 = decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut);
+                uint32_t sm4 = sm_hi & 0xFFU;
+                uint32_t sm5 = (sm_hi >> 8) & 0xFFU;
+                uint32_t b4 = ((sm4 & 0x80U) << 8) | (e4 << 7) | (sm4 & 0x7FU);
+                uint32_t b5 = ((sm5 & 0x80U) << 8) | (e5 << 7) | (sm5 & 0x7FU);
+                w_vec.z = b4 | (b5 << 16);
+            }
+            {
+                uint32_t e6 = decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut);
+                uint32_t e7 = decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut);
+                uint32_t sm6 = (sm_hi >> 16) & 0xFFU;
+                uint32_t sm7 = (sm_hi >> 24) & 0xFFU;
+                uint32_t b6 = ((sm6 & 0x80U) << 8) | (e6 << 7) | (sm6 & 0x7FU);
+                uint32_t b7 = ((sm7 & 0x80U) << 8) | (e7 << 7) | (sm7 & 0x7FU);
+                w_vec.w = b6 | (b7 << 16);
+            }
+            *(uint4*)(&s_W[row_in_cta][lane8 * 8]) = w_vec;
+        } else {
+            *(uint4*)(&s_W[row_in_cta][lane8 * 8]) = make_uint4(0U, 0U, 0U, 0U);
+        }
+
+        // 2. Cooperatively load s_X[0..15][0..63] — ONLY 1 uint4 per thread!
+        if (row_in_cta < M) {
+            *(uint4*)(&s_X[row_in_cta][lane8 * 8]) = *(const uint4*)(x_in + (uint64_t)row_in_cta * (uint64_t)K + k_blk + lane8 * 8);
+        } else {
+            *(uint4*)(&s_X[row_in_cta][lane8 * 8]) = make_uint4(0U, 0U, 0U, 0U);
+        }
+        __syncthreads();
+
+        // 3. Tensor Core MMA: each warp runs 2 m16n8k16 instructions
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            int k_off = k_half + step * 16;
+            uint32_t a0 = *(const uint32_t*)(&s_X[grp][k_off + t_in_g * 2]);
+            uint32_t a1 = *(const uint32_t*)(&s_X[grp + 8][k_off + t_in_g * 2]);
+            uint32_t a2 = *(const uint32_t*)(&s_X[grp][k_off + t_in_g * 2 + 8]);
+            uint32_t a3 = *(const uint32_t*)(&s_X[grp + 8][k_off + t_in_g * 2 + 8]);
+
+            uint32_t b0 = *(const uint32_t*)(&s_W[row_group + grp][k_off + t_in_g * 2]);
+            uint32_t b1 = *(const uint32_t*)(&s_W[row_group + grp][k_off + t_in_g * 2 + 8]);
+
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+            );
+        }
+        __syncthreads();
+    }
+
+    // Reduce (Warp 0 + Warp 1) for rows 0..7 and (Warp 2 + Warp 3) for rows 8..15
+    if ((warp_id & 1) == 0) {
+        s_red[grp][row_group + t_in_g * 2]         = d0;
+        s_red[grp][row_group + t_in_g * 2 + 1]     = d1;
+        s_red[grp + 8][row_group + t_in_g * 2]     = d2;
+        s_red[grp + 8][row_group + t_in_g * 2 + 1] = d3;
+    }
+    __syncthreads();
+
+    if ((warp_id & 1) == 1) {
+        int local_n0 = row_group + t_in_g * 2;
+        int out_n0   = blockIdx.x * 16 + local_n0;
+        int out_n1   = out_n0 + 1;
+        float bias0  = (bias_opt != nullptr && out_n0 < N) ? bf16_to_f32(bias_opt[out_n0]) : 0.0f;
+        float bias1  = (bias_opt != nullptr && out_n1 < N) ? bf16_to_f32(bias_opt[out_n1]) : 0.0f;
+
+        if (grp < M) {
+            if (out_n0 < N) y_out[(uint64_t)grp * (uint64_t)N + out_n0] = f32_to_bf16(s_red[grp][local_n0] + d0 + bias0);
+            if (out_n1 < N) y_out[(uint64_t)grp * (uint64_t)N + out_n1] = f32_to_bf16(s_red[grp][local_n0 + 1] + d1 + bias1);
+        }
+        if (grp + 8 < M) {
+            if (out_n0 < N) y_out[(uint64_t)(grp + 8) * (uint64_t)N + out_n0] = f32_to_bf16(s_red[grp + 8][local_n0] + d2 + bias0);
+            if (out_n1 < N) y_out[(uint64_t)(grp + 8) * (uint64_t)N + out_n1] = f32_to_bf16(s_red[grp + 8][local_n0 + 1] + d3 + bias1);
+        }
+    }
+}
+
 // Kernel 3: Strip-Selective Fused Decompress + GEMV (M=1 decode)
 // ONLY decompresses and multiplies the `num_active_strips` 16-row strips listed in `active_strips`!
 // Grid: (num_active_strips * (STRIP_SIZE / ROWS_PER_CTA)), Block: 64
@@ -568,7 +725,7 @@ def compress_bf16_weight(weight_bf16: torch.Tensor, device: Optional[torch.devic
     lut_t = torch.from_numpy(lut).to(target_device)
 
     dev_idx = target_device.index or 0
-    libcuda, _, _, _, _, fn_count, fn_pack = _get_kernels(dev_idx)
+    libcuda, _, _, _, _, _, fn_count, fn_pack = _get_kernels(dev_idx)
     num_streams = N * THREADS_PER_ROW
     grid_x = (num_streams + 127) // 128
     stream = torch.cuda.current_stream(dev_idx).cuda_stream
@@ -646,7 +803,7 @@ def compress_bf16_weight(weight_bf16: torch.Tensor, device: Optional[torch.devic
 # 4. NVRTC Module Cache & Launchers
 # ---------------------------------------------------------------------------
 
-_KERNEL_CACHE: Dict[int, Tuple[Any, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]] = {}
+_KERNEL_CACHE: Dict[int, Tuple[Any, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]] = {}
 
 
 def _get_kernels(dev_idx: int):
@@ -666,24 +823,26 @@ def _get_kernels(dev_idx: int):
 
     fn_decomp = ctypes.c_void_p()
     fn_gemv = ctypes.c_void_p()
+    fn_mma = ctypes.c_void_p()
     fn_strips = ctypes.c_void_p()
     fn_count = ctypes.c_void_p()
     fn_pack = ctypes.c_void_p()
     rc1 = libcuda.cuModuleGetFunction(ctypes.byref(fn_decomp), mod, b"lossless_bf16_decompress_kernel")
     rc2 = libcuda.cuModuleGetFunction(ctypes.byref(fn_gemv), mod, b"lossless_bf16_gemv_kernel")
+    rc2b = libcuda.cuModuleGetFunction(ctypes.byref(fn_mma), mod, b"lossless_bf16_mma_m16_kernel")
     rc3 = libcuda.cuModuleGetFunction(ctypes.byref(fn_strips), mod, b"lossless_bf16_gemv_strips_kernel")
     rc4 = libcuda.cuModuleGetFunction(ctypes.byref(fn_count), mod, b"lossless_bf16_count_words_kernel")
     rc5 = libcuda.cuModuleGetFunction(ctypes.byref(fn_pack), mod, b"lossless_bf16_pack_streams_kernel")
-    if rc1 != 0 or rc2 != 0 or rc3 != 0 or rc4 != 0 or rc5 != 0:
-        raise RuntimeError(f"cuModuleGetFunction failed ({rc1}, {rc2}, {rc3}, {rc4}, {rc5})")
+    if rc1 != 0 or rc2 != 0 or rc2b != 0 or rc3 != 0 or rc4 != 0 or rc5 != 0:
+        raise RuntimeError(f"cuModuleGetFunction failed ({rc1}, {rc2}, {rc2b}, {rc3}, {rc4}, {rc5})")
 
-    _KERNEL_CACHE[dev_idx] = (libcuda, mod, fn_decomp, fn_gemv, fn_strips, fn_count, fn_pack)
+    _KERNEL_CACHE[dev_idx] = (libcuda, mod, fn_decomp, fn_gemv, fn_mma, fn_strips, fn_count, fn_pack)
     return _KERNEL_CACHE[dev_idx]
 
 
 def decompress_bf16(w: LosslessBF16Weight, out: Optional[torch.Tensor] = None) -> torch.Tensor:
     dev_idx = w.sign_mant.device.index or 0
-    libcuda, _, fn_decomp, _, _, _, _ = _get_kernels(dev_idx)
+    libcuda, _, fn_decomp, _, _, _, _, _ = _get_kernels(dev_idx)
     if out is None:
         out = torch.empty((w.N, w.K), dtype=torch.bfloat16, device=w.sign_mant.device)
 
@@ -740,12 +899,15 @@ def lossless_bf16_linear(
         x_2d = x_pad
 
     dev_idx = w.sign_mant.device.index or 0
-    libcuda, _, _, fn_gemv, _, _, _ = _get_kernels(dev_idx)
+    libcuda, _, _, fn_gemv, fn_mma, _, _, _ = _get_kernels(dev_idx)
     if out is None:
         out = torch.empty((M, w.N), dtype=torch.bfloat16, device=x.device)
 
-    grid_x = (w.N + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+    use_mma = (M >= 2)
+    grid_x = ((w.N + 15) // 16) if use_mma else ((w.N + ROWS_PER_CTA - 1) // ROWS_PER_CTA)
+    block_x = 128 if use_mma else (ROWS_PER_CTA * THREADS_PER_ROW)
     stream = torch.cuda.current_stream(dev_idx).cuda_stream
+    fn_launch = fn_mma if use_mma else fn_gemv
 
     p_x  = ctypes.c_void_p(x_2d.data_ptr())
     p_sm = ctypes.c_void_p(w.sign_mant.data_ptr())
@@ -770,9 +932,9 @@ def lossless_bf16_linear(
         ctypes.addressof(c_K),
     )
     rc = libcuda.cuLaunchKernel(
-        fn_gemv,
+        fn_launch,
         grid_x, 1, 1,
-        ROWS_PER_CTA * THREADS_PER_ROW, 1, 1,
+        block_x, 1, 1,
         0, ctypes.c_void_p(stream),
         args, None,
     )
@@ -797,7 +959,7 @@ def lossless_bf16_linear_strips(
         out = torch.empty((num_active * STRIP_SIZE,), dtype=torch.bfloat16, device=x_c.device)
 
     dev_idx = w.sign_mant.device.index or 0
-    libcuda, _, _, _, fn_strips, _, _ = _get_kernels(dev_idx)
+    libcuda, _, _, _, _, fn_strips, _, _ = _get_kernels(dev_idx)
     grid_x = num_active * (STRIP_SIZE // ROWS_PER_CTA)
     stream = torch.cuda.current_stream(dev_idx).cuda_stream
 
