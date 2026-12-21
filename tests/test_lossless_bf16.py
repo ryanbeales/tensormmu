@@ -143,6 +143,24 @@ class TestLosslessBF16(unittest.TestCase):
         self.assertLess(rel_qkvz, 1e-2)
         self.assertTrue(torch.allclose(out_ba, ref_ba, atol=1e-2, rtol=1e-2))
 
+    def test_non_multiple_of_64_vision_shape(self):
+        # SigLIP / Gemma4 vision MLP fc2 has in_features=4304 (4304 % 64 == 16)
+        torch.manual_seed(99)
+        lin = nn.Linear(4304, 1152, bias=True, device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad():
+            lin.weight.mul_(0.02)
+        ll = LosslessBF16Linear.from_linear(lin)
+        rec = decompress_bf16(ll._comp_ref)
+        self.assertEqual(tuple(rec.shape), (1152, 4304))
+        self.assertTrue(torch.equal(rec.view(torch.uint16), lin.weight.view(torch.uint16)))
+
+        for M in (1, 64):
+            x = torch.randn(M, 4304, device="cuda", dtype=torch.bfloat16)
+            y_ref = lin(x)
+            y_hat = ll(x)
+            rel_err = float(torch.linalg.norm(y_hat.float() - y_ref.float()) / torch.linalg.norm(y_ref.float()))
+            self.assertLess(rel_err, 1e-2, f"rel_err={rel_err} for M={M}")
+
     def test_env_mode_parsing(self):
         prev = os.environ.get("TMMU_LOSSLESS_BF16")
         try:

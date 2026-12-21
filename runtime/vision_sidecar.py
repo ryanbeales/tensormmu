@@ -794,6 +794,38 @@ class VisionSidecar:
             self.embed_audio.to(device=target_dev, dtype=self.dtype)
             self.embed_audio.eval()
 
+        # Apply bit-exact lossless BF16 GPU-zram to GPU-resident vision/audio towers when enabled
+        # (cpu_on_demand stays uncompressed so CPU-forward fallback works seamlessly).
+        self.lossless_bf16_stats: Dict[str, Any] = {"mode": "off", "converted": 0, "saved_mb": 0.0}
+        if not self.offload_to_cpu and self.device.type == "cuda" and self.dtype == torch.bfloat16:
+            from runtime.lossless_bf16_kernels import compress_model_bf16_linears, get_lossless_bf16_mode
+
+            ll_mode = get_lossless_bf16_mode()
+            if ll_mode in ("core", "all"):
+                tot_conv, tot_raw, tot_comp = 0, 0.0, 0.0
+                for sub_mod in (self.visual, self.embed_vision, self.audio_tower, self.embed_audio):
+                    if sub_mod is None:
+                        continue
+                    st = compress_model_bf16_linears(sub_mod, mode=ll_mode, min_numel=262_144)
+                    tot_conv += int(st.get("converted", 0))
+                    tot_raw += float(st.get("raw_mb", 0.0))
+                    tot_comp += float(st.get("comp_mb", 0.0))
+                self.lossless_bf16_stats = {
+                    "mode": ll_mode,
+                    "converted": tot_conv,
+                    "raw_mb": round(tot_raw, 2),
+                    "comp_mb": round(tot_comp, 2),
+                    "saved_mb": round(tot_raw - tot_comp, 2),
+                }
+                if tot_conv > 0:
+                    def _mod_bytes(m: Optional[nn.Module]) -> int:
+                        if m is None:
+                            return 0
+                        return sum(t.numel() * t.element_size() for t in list(m.parameters()) + list(m.buffers()))
+                    self.vision_param_bytes = _mod_bytes(self.visual) + _mod_bytes(self.embed_vision)
+                    self.audio_param_bytes = _mod_bytes(self.audio_tower) + _mod_bytes(self.embed_audio)
+                    self.param_bytes = self.vision_param_bytes + self.audio_param_bytes
+
     @property
     def residency(self) -> str:
         return "cpu_on_demand" if self.offload_to_cpu else "gpu_resident"

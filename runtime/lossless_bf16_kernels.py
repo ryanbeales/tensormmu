@@ -418,6 +418,11 @@ class LosslessBF16Weight:
     lut: torch.Tensor         # [256] uint16 (CUDA)
     N: int
     K: int
+    K_orig: int = 0
+
+    def __post_init__(self):
+        if self.K_orig <= 0:
+            self.K_orig = self.K
 
     @property
     def compressed_bytes(self) -> int:
@@ -430,11 +435,11 @@ class LosslessBF16Weight:
 
     @property
     def raw_bf16_bytes(self) -> int:
-        return self.N * self.K * 2
+        return self.N * self.K_orig * 2
 
     @property
     def effective_bpw(self) -> float:
-        return (self.compressed_bytes * 8.0) / (self.N * self.K)
+        return (self.compressed_bytes * 8.0) / (self.N * self.K_orig)
 
     @property
     def savings_pct(self) -> float:
@@ -442,13 +447,19 @@ class LosslessBF16Weight:
 
 
 def compress_bf16_weight(weight_bf16: torch.Tensor, device: Optional[torch.device] = None) -> LosslessBF16Weight:
-    """Losslessly compresses a 2D BF16 weight matrix [N, K] (K % 64 == 0)."""
+    """Losslessly compresses a 2D BF16 weight matrix [N, K] (auto-pads K to multiple of 64 if needed)."""
     assert weight_bf16.ndim == 2 and weight_bf16.dtype == torch.bfloat16
-    N, K = weight_bf16.shape
-    assert K % (THREADS_PER_ROW * 8) == 0, f"K={K} must be a multiple of {THREADS_PER_ROW * 8}"
+    N, K_orig = weight_bf16.shape
+    align = THREADS_PER_ROW * 8
+    K = ((K_orig + align - 1) // align) * align
     target_device = device or weight_bf16.device
 
-    u16 = weight_bf16.contiguous().view(torch.uint16).cpu().numpy()
+    if K != K_orig:
+        w_pad = torch.zeros((N, K), dtype=torch.bfloat16, device=weight_bf16.device)
+        w_pad[:, :K_orig] = weight_bf16
+        u16 = w_pad.contiguous().view(torch.uint16).cpu().numpy()
+    else:
+        u16 = weight_bf16.contiguous().view(torch.uint16).cpu().numpy()
     exp = ((u16 >> 7) & 0xFF).astype(np.uint8)
     sign_mant = (((u16 >> 15) << 7) | (u16 & 0x7F)).astype(np.uint8)
 
@@ -499,6 +510,7 @@ def compress_bf16_weight(weight_bf16: torch.Tensor, device: Optional[torch.devic
         lut=torch.from_numpy(lut).to(target_device),
         N=N,
         K=K,
+        K_orig=K_orig,
     )
 
 
@@ -571,7 +583,7 @@ def decompress_bf16(w: LosslessBF16Weight, out: Optional[torch.Tensor] = None) -
     )
     if rc != 0:
         raise RuntimeError(f"lossless_bf16_decompress_kernel launch failed ({rc})")
-    return out
+    return out[:, : w.K_orig] if w.K_orig != w.K else out
 
 
 def lossless_bf16_linear(
@@ -582,7 +594,7 @@ def lossless_bf16_linear(
 ) -> torch.Tensor:
     """Computes y = x @ W^T (+ bias) without materializing W in VRAM for M <= 8."""
     orig_shape = x.shape
-    x_2d = x.reshape(-1, w.K).contiguous()
+    x_2d = x.reshape(-1, w.K_orig).contiguous()
     if x_2d.dtype != torch.bfloat16:
         x_2d = x_2d.to(torch.bfloat16)
     M = x_2d.shape[0]
@@ -590,6 +602,10 @@ def lossless_bf16_linear(
         w_full = decompress_bf16(w)
         y = torch.nn.functional.linear(x_2d, w_full, bias)
         return y.reshape(*orig_shape[:-1], w.N)
+    if w.K_orig != w.K:
+        x_pad = torch.zeros((M, w.K), dtype=torch.bfloat16, device=x_2d.device)
+        x_pad[:, : w.K_orig] = x_2d
+        x_2d = x_pad
 
     dev_idx = w.sign_mant.device.index or 0
     libcuda, _, _, fn_gemv, _ = _get_kernels(dev_idx)
@@ -694,7 +710,8 @@ class LosslessBF16Linear(nn.Module):
 
     def __init__(self, comp: LosslessBF16Weight, bias: Optional[torch.Tensor] = None):
         super().__init__()
-        self.in_features = comp.K
+        self.in_features = comp.K_orig
+        self.in_features_padded = comp.K
         self.out_features = comp.N
         self.register_buffer("sign_mant", comp.sign_mant)
         self.register_buffer("exp_stream", comp.exp_stream)
@@ -726,7 +743,8 @@ class LosslessBF16Linear(nn.Module):
             stream_off=self.stream_off,
             lut=self.lut,
             N=self.out_features,
-            K=self.in_features,
+            K=self.in_features_padded,
+            K_orig=self.in_features,
         )
         return lossless_bf16_linear(x, w, bias=self.bias)
 
@@ -833,7 +851,7 @@ def compress_model_bf16_linears(
         w = getattr(mod, "weight", None)
         if w is None or not w.is_cuda or w.dtype != torch.bfloat16:
             continue
-        if w.ndim != 2 or (w.shape[1] % (THREADS_PER_ROW * 8) != 0):
+        if w.ndim != 2:
             continue
         if w.numel() < min_numel:
             continue
