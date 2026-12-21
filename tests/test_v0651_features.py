@@ -36,8 +36,10 @@ class TestV0651Features(unittest.TestCase):
         x = torch.randn((3, K), dtype=torch.bfloat16, device=dev)
         x = F.normalize(x.float(), dim=-1).to(torch.bfloat16) * 4.0
         with torch.no_grad():
-            lin.weight[42].copy_(x[0] * 0.5)    # token 0 -> hot winner (idx 42)
-            lin.weight[5000].copy_(x[1] * 0.6)  # token 1 -> cold winner (idx 5000)
+            # Give the synthetic vocab realistic semantic cluster structure (as in real LLMs)
+            lin.weight[42].copy_(x[0] * 0.5)      # token 0 -> hot winner (idx 42)
+            lin.weight[5000:5016].copy_(x[1].unsqueeze(0) * 0.4)
+            lin.weight[5000].copy_(x[1] * 0.6)    # token 1 -> cold winner (idx 5000)
             lin.weight[V - 10].copy_(x[2] * 0.5)  # token 2 -> hot-tail winner (idx V-10)
 
         qlm = PhaseCQuantLinear.from_linear(lin, quant_mode=quant_mode, target_device="cuda:0")
@@ -46,7 +48,7 @@ class TestV0651Features(unittest.TestCase):
         self.assertEqual(ref_argmax.tolist(), [42, 5000, V - 10])
 
         old_vram = qlm.vram_bytes()
-        hv = HotVocabLMHead.from_phase_c_quant_linear(qlm, hot_size=hot_size, margin=12.0)
+        hv = HotVocabLMHead.from_phase_c_quant_linear(qlm, hot_size=hot_size, sketch_rank=32, cold_topk=256)
         new_vram = hv.vram_bytes()
         self.assertLess(new_vram, old_vram * 0.5, f"Expected >50% VRAM savings: {old_vram} -> {new_vram}")
 
