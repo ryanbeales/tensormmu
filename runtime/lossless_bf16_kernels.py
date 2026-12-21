@@ -53,7 +53,7 @@ typedef unsigned short     bf16_t;
 #define THREADS_PER_ROW 8
 #define ROWS_PER_CTA    8    // 64 threads / 8 threads per row (high SM occupancy)
 #define STRIP_SIZE      16
-#define MAX_M           8
+#define MAX_M           16
 
 __device__ __forceinline__ float bf16_to_f32(bf16_t u) {
     return __uint_as_float(((uint32_t)u) << 16);
@@ -221,29 +221,35 @@ extern "C" __global__ void lossless_bf16_gemv_kernel(
         float w6 = reconstruct_bf16_f32((sm_hi >> 16) & 0xFFU, decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut));
         float w7 = reconstruct_bf16_f32((sm_hi >> 24) & 0xFFU, decode_next_exp(exp_stream, pos, bitbuf, nbits, s_lut));
 
-        for (int m = 0; m < M; ++m) {
-            uint4 xv = *(const uint4*)(x_in + (uint64_t)m * (uint64_t)K + k_base);
-            float s = acc[m];
-            s = fmaf(w0, bf16_to_f32((bf16_t)(xv.x & 0xFFFFU)), s);
-            s = fmaf(w1, bf16_to_f32((bf16_t)(xv.x >> 16)),     s);
-            s = fmaf(w2, bf16_to_f32((bf16_t)(xv.y & 0xFFFFU)), s);
-            s = fmaf(w3, bf16_to_f32((bf16_t)(xv.y >> 16)),     s);
-            s = fmaf(w4, bf16_to_f32((bf16_t)(xv.z & 0xFFFFU)), s);
-            s = fmaf(w5, bf16_to_f32((bf16_t)(xv.z >> 16)),     s);
-            s = fmaf(w6, bf16_to_f32((bf16_t)(xv.w & 0xFFFFU)), s);
-            s = fmaf(w7, bf16_to_f32((bf16_t)(xv.w >> 16)),     s);
-            acc[m] = s;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                uint4 xv = *(const uint4*)(x_in + (uint64_t)m * (uint64_t)K + k_base);
+                float s = acc[m];
+                s = fmaf(w0, bf16_to_f32((bf16_t)(xv.x & 0xFFFFU)), s);
+                s = fmaf(w1, bf16_to_f32((bf16_t)(xv.x >> 16)),     s);
+                s = fmaf(w2, bf16_to_f32((bf16_t)(xv.y & 0xFFFFU)), s);
+                s = fmaf(w3, bf16_to_f32((bf16_t)(xv.y >> 16)),     s);
+                s = fmaf(w4, bf16_to_f32((bf16_t)(xv.z & 0xFFFFU)), s);
+                s = fmaf(w5, bf16_to_f32((bf16_t)(xv.z >> 16)),     s);
+                s = fmaf(w6, bf16_to_f32((bf16_t)(xv.w & 0xFFFFU)), s);
+                s = fmaf(w7, bf16_to_f32((bf16_t)(xv.w >> 16)),     s);
+                acc[m] = s;
+            }
         }
     }
 
     float b_val = (bias_opt != nullptr && lane == 0) ? bf16_to_f32(bias_opt[row]) : 0.0f;
-    for (int m = 0; m < M; ++m) {
-        float v = acc[m];
-        v += __shfl_down_sync(0xffffffffU, v, 4, 8);
-        v += __shfl_down_sync(0xffffffffU, v, 2, 8);
-        v += __shfl_down_sync(0xffffffffU, v, 1, 8);
-        if (lane == 0) {
-            y_out[(uint64_t)m * (uint64_t)N + (uint64_t)row] = f32_to_bf16(v + b_val);
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            v += __shfl_down_sync(0xffffffffU, v, 4, 8);
+            v += __shfl_down_sync(0xffffffffU, v, 2, 8);
+            v += __shfl_down_sync(0xffffffffU, v, 1, 8);
+            if (lane == 0) {
+                y_out[(uint64_t)m * (uint64_t)N + (uint64_t)row] = f32_to_bf16(v + b_val);
+            }
         }
     }
 }
@@ -718,13 +724,13 @@ def lossless_bf16_linear(
     bias: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Computes y = x @ W^T (+ bias) without materializing W in VRAM for M <= 8."""
+    """Computes y = x @ W^T (+ bias) without materializing W in VRAM for M <= 16 (covers DFlash2 block-16)."""
     orig_shape = x.shape
     x_2d = x.reshape(-1, w.K_orig).contiguous()
     if x_2d.dtype != torch.bfloat16:
         x_2d = x_2d.to(torch.bfloat16)
     M = x_2d.shape[0]
-    if M > 8:
+    if M > 16:
         w_full = decompress_bf16(w)
         y = torch.nn.functional.linear(x_2d, w_full, bias)
         return y.reshape(*orig_shape[:-1], w.N)
