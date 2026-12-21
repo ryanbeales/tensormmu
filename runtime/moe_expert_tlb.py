@@ -229,6 +229,42 @@ def unpack_moe_expert_page_to_bf16(
 
 
 @torch.no_grad()
+def _compute_wina_strip_perm(
+    feat_f32: torch.Tensor,
+    dn_col_norms: torch.Tensor,
+    strip_size: int = 16,
+) -> torch.Tensor:
+    """Computes an exact 100%-lossless SwiGLU/GeGLU neuron permutation grouping high-salience
+    co-aligned neurons into contiguous `strip_size`-neuron PCIe bursts for L2 WINA zero-copy.
+    """
+    d_i = int(feat_f32.shape[0])
+    if d_i <= strip_size or os.environ.get("TMMU_WINA_STRIP_PERM", "1").strip().lower() in ("0", "false", "off"):
+        return torch.arange(d_i, dtype=torch.long, device=feat_f32.device)
+    dev = feat_f32.device
+    v_norm = feat_f32.norm(dim=1).clamp(min=1e-8)
+    energy = v_norm * dn_col_norms.float()
+    v_unit = feat_f32 / v_norm.unsqueeze(1)
+    sim = v_unit @ v_unit.T  # [d_i, d_i]
+
+    used = torch.zeros(d_i, dtype=torch.bool, device=dev)
+    order = torch.empty(d_i, dtype=torch.long, device=dev)
+    pos = 0
+    neg_inf = torch.tensor(-1e9, device=dev)
+    while pos < d_i:
+        rem = d_i - pos
+        take = min(strip_size, rem)
+        seed = int(torch.argmax(torch.where(used, neg_inf, energy)).item())
+        used[seed] = True
+        order[pos] = seed
+        pos += 1
+        if take > 1:
+            nbrs = torch.topk(torch.where(used, neg_inf, sim[seed]), k=take - 1).indices
+            used[nbrs] = True
+            order[pos : pos + take - 1] = nbrs
+            pos += take - 1
+    return order
+
+
 def repack_uint4_page_to_wina_q4(
     page_u8_cpu_or_gpu: torch.Tensor,
     layout: ContiguousExpertPageLayout,
@@ -305,6 +341,13 @@ def repack_uint4_page_to_wina_q4(
     dn_rows = torch.zeros((d_i, wina_layout.row_bytes), dtype=torch.uint8, device=device)
     dn_rows[:, :n_q4_b].copy_(dn_pk_u8.reshape(d_i, n_q4_b))
     dn_rows[:, n_q4_b : n_q4_b + n_gd * 4].copy_(dn_ms_u8)
+
+    # Co-activation / salience 16-neuron strip permutation (100% mathematically exact)
+    perm = _compute_wina_strip_perm(dn_t_f32, dn_col_norms, strip_size=16)
+    gate_rows = gate_rows[perm]
+    dn_col_norms = dn_col_norms[perm]
+    up_rows = up_rows[perm]
+    dn_rows = dn_rows[perm]
 
     out_pg = torch.zeros((wina_layout.page_bytes,), dtype=torch.uint8, device=device)
     out_pg[wina_layout.off_gate : wina_layout.off_gate + d_i * wina_layout.row_bytes].copy_(gate_rows.reshape(-1))
@@ -409,6 +452,13 @@ def repack_uint4_page_to_wina_q3(
     dn_rows = torch.zeros((d_i, wina_layout.row_bytes), dtype=torch.uint8, device=device)
     dn_rows[:, :n_q3_b].copy_(dn_pk_u8)
     dn_rows[:, n_q3_b : n_q3_b + n_gd * 4].copy_(dn_ms_u8)
+
+    # Co-activation / salience 16-neuron strip permutation on gate_proj + W_down norms (100% exact)
+    perm = _compute_wina_strip_perm(gu_deq[:d_i], dn_col_norms, strip_size=16)
+    gate_rows = gate_rows[perm]
+    dn_col_norms = dn_col_norms[perm]
+    up_rows = up_rows[perm]
+    dn_rows = dn_rows[perm]
 
     out_pg = torch.zeros((wina_layout.page_bytes,), dtype=torch.uint8, device=device)
     out_pg[wina_layout.off_gate : wina_layout.off_gate + d_i * wina_layout.row_bytes].copy_(gate_rows.reshape(-1))
