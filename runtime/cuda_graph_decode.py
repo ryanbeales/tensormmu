@@ -4065,6 +4065,8 @@ class CUDAGraphDecodeRunner:
         top_k_w: torch.Tensor,
     ) -> torch.Tensor:
         assert moe_mod._cuda_launcher is not None
+        if getattr(moe_mod, "tail_drop_weight", 0.0) > 0.0:
+            top_k_idx, top_k_w = moe_mod.prune_tail_routes(top_k_idx, top_k_w)
         x_bf = x_flat_bf16 if x_flat_bf16.is_contiguous() else x_flat_bf16.contiguous()
         idx_i64 = top_k_idx if (top_k_idx.dtype == torch.int64 and top_k_idx.is_contiguous()) else top_k_idx.to(torch.int64).contiguous()
         w_f32 = top_k_w if (top_k_w.dtype == torch.float32 and top_k_w.is_contiguous()) else top_k_w.float().contiguous()
@@ -4360,6 +4362,8 @@ class CUDAGraphDecodeRunner:
                     _, rw, sel_idx = lyr.router(h_flat)
                     router_in = h_flat
 
+                if getattr(moe_m, "tail_drop_weight", 0.0) > 0.0:
+                    sel_idx, rw = moe_m.prune_tail_routes(sel_idx, rw)
                 if moe_m.cold_drop_weight > 0.0:
                     sel_idx, rw = moe_m.prune_cold_l3_routes(sel_idx, rw)
 

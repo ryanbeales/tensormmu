@@ -1756,6 +1756,30 @@ def get_default_cold_drop_weight() -> float:
     return max(0.0, min(0.20, v))
 
 
+def get_default_tail_drop_weight() -> float:
+    """Router-tiered tail expert skipping threshold for BOTH L1 VRAM and L2 PCIe (`TMMU_TAIL_DROP_WEIGHT`, default `0.0` = disabled)."""
+    raw = os.environ.get("TMMU_TAIL_DROP_WEIGHT", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        v = float(raw)
+    except ValueError:
+        return 0.0
+    return max(0.0, min(0.25, v))
+
+
+def get_default_tail_drop_min_k() -> int:
+    """Minimum top-ranked experts per token always preserved by `TMMU_TAIL_DROP_WEIGHT` (`TMMU_TAIL_DROP_MIN_K`, default `4`)."""
+    raw = os.environ.get("TMMU_TAIL_DROP_MIN_K", "").strip()
+    if not raw:
+        return 4
+    try:
+        v = int(raw)
+    except ValueError:
+        return 4
+    return max(1, min(16, v))
+
+
 class SparseMoETLBExperts(nn.Module):
     """Drop-in Zero-Skeleton Virtual Memory replacement for `Gemma4TextExperts` / `Qwen3NextExperts`."""
 
@@ -1798,6 +1822,8 @@ class SparseMoETLBExperts(nn.Module):
         self.tlb_strategy = tlb_strategy
         self.use_fused_kernels = bool(use_fused_kernels)
         self.cold_drop_weight: float = get_default_cold_drop_weight()
+        self.tail_drop_weight: float = get_default_tail_drop_weight()
+        self.tail_drop_min_k: int = get_default_tail_drop_min_k()
 
         # Cross-layer lookahead references (not registered as nn.Module children to avoid circular/state_dict bloat)
         self._lookahead_refs: Dict[str, Any] = {"head": None, "target": None}
@@ -1927,6 +1953,37 @@ class SparseMoETLBExperts(nn.Module):
             else:
                 self.tlb_cache.clear_cache()
         self.tlb_cache.reset_telemetry()
+
+    def prune_tail_routes(
+        self,
+        selected_experts: torch.Tensor,
+        routing_weights: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Drops tiny-weight tail experts (both L1 VRAM and L2 PCIe) on GPU with zero syncs.
+
+        Always preserves at least the top `tail_drop_min_k` experts per token (strictly by
+        rank via `torch.topk`) and renormalizes the surviving weights to preserve `w_sum`.
+        Dropped slots are set to `-1` (weight `0.0`), which all `moe_pack_routes_*` kernels
+        and prefill dispatch skip without reading VRAM or PCIe.
+        """
+        thresh = self.tail_drop_weight
+        if thresh <= 0.0:
+            return selected_experts, routing_weights
+        K = int(selected_experts.shape[-1])
+        min_k = max(1, min(K, int(self.tail_drop_min_k)))
+        if min_k >= K:
+            return selected_experts, routing_weights
+        w_f = routing_weights.float()
+        w_sum = w_f.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        w_norm = w_f / w_sum
+        _, top_pos = torch.topk(w_norm, k=min_k, dim=-1, largest=True, sorted=False)
+        is_top_k = torch.zeros_like(w_norm, dtype=torch.bool).scatter_(1, top_pos, True)
+        drop_mask = (selected_experts >= 0) & (w_norm < thresh) & (~is_top_k)
+        new_exp = torch.where(drop_mask, torch.full_like(selected_experts, -1), selected_experts)
+        new_w = torch.where(drop_mask, torch.zeros_like(w_f), w_f)
+        new_sum = new_w.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        new_w = (new_w * (w_sum / new_sum)).to(routing_weights.dtype)
+        return new_exp, new_w
 
     def prune_cold_l3_routes(
         self,
@@ -2549,6 +2606,9 @@ class SparseMoETLBExperts(nn.Module):
         if self.mode == "core_only":
             return torch.zeros_like(hidden_states)
 
+        if self.tail_drop_weight > 0.0:
+            top_k_index, top_k_weights = self.prune_tail_routes(top_k_index, top_k_weights)
+
         if (
             not self.layout.is_gated
             and T > MAX_FUSED_DECODE_TOKENS
@@ -2805,6 +2865,8 @@ def install_moe_intra_layer_overlap(decoder_layer: nn.Module) -> bool:
             T_cur = int(hidden_states_flat.shape[0])
 
             _, top_k_weights, top_k_index = self.router(hidden_states_flat)
+            if self.experts.tail_drop_weight > 0.0:
+                top_k_index, top_k_weights = self.experts.prune_tail_routes(top_k_index, top_k_weights)
             if self.experts.cold_drop_weight > 0.0 and T_cur <= MAX_FUSED_DECODE_TOKENS:
                 top_k_index, top_k_weights = self.experts.prune_cold_l3_routes(top_k_index, top_k_weights)
             pred_next_idx = (
@@ -2858,6 +2920,8 @@ def install_moe_intra_layer_overlap(decoder_layer: nn.Module) -> bool:
             T_cur = int(hidden_states_reshaped.shape[0])
 
             _, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
+            if self.experts.tail_drop_weight > 0.0:
+                selected_experts, routing_weights = self.experts.prune_tail_routes(selected_experts, routing_weights)
             if self.experts.cold_drop_weight > 0.0 and T_cur <= MAX_FUSED_DECODE_TOKENS:
                 selected_experts, routing_weights = self.experts.prune_cold_l3_routes(selected_experts, routing_weights)
             pred_next_idx = (
