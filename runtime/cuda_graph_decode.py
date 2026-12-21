@@ -4082,6 +4082,10 @@ class CUDAGraphDecodeRunner:
             l1_is_wina_q3=(getattr(moe_mod.tlb_cache, "l1_bits", 4) == 3),
             l1_is_rht64=bool(getattr(moe_mod.tlb_cache, "rht64_enabled", False)),
             l1_is_wina_q2=(getattr(moe_mod.tlb_cache, "l1_bits", 4) == 2),
+            l2_sketch_A_ptr=(moe_mod.tlb_cache.l2_sketch_A.data_ptr() if getattr(moe_mod.tlb_cache, "l2_sketch_A", None) is not None else 0),
+            l2_sketch_B_ptr=(moe_mod.tlb_cache.l2_sketch_B.data_ptr() if getattr(moe_mod.tlb_cache, "l2_sketch_B", None) is not None else 0),
+            l2_sketch_dn_ptr=(moe_mod.tlb_cache.l2_sketch_dn.data_ptr() if getattr(moe_mod.tlb_cache, "l2_sketch_dn", None) is not None else 0),
+            l2_sketch_rank=int(getattr(moe_mod.tlb_cache, "l2_sketch_rank", 0) or 0),
         )
         return out_bf
 

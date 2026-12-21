@@ -265,12 +265,23 @@ def _compute_wina_strip_perm(
     return order
 
 
+def get_l2_wina_sketch_rank() -> int:
+    """Returns `TMMU_L2_WINA_SKETCH_RANK` (0 = disabled; 8..64 = in-VRAM low-rank gate sketch for L2 WINA)."""
+    raw = os.environ.get("TMMU_L2_WINA_SKETCH_RANK", "0").strip()
+    try:
+        r = int(raw)
+    except ValueError:
+        return 0
+    return max(0, min(64, r))
+
+
 def repack_uint4_page_to_wina_q4(
     page_u8_cpu_or_gpu: torch.Tensor,
     layout: ContiguousExpertPageLayout,
     wina_layout: WINAExpertPageLayout,
     device: torch.device,
     lut_uint4: Optional[torch.Tensor] = None,
+    sketch_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Repacks an existing `ContiguousExpertPageLayout` page into neuron-major `UINT4-WINA` format on GPU.
 
@@ -278,7 +289,9 @@ def repack_uint4_page_to_wina_q4(
     `||W_down[:, j]||_2`, and packs `(up_row[j], down_col[j])` contiguously per intermediate neuron `j`.
     """
     if wina_layout.bits == 3:
-        return repack_uint4_page_to_wina_q3(page_u8_cpu_or_gpu, layout, wina_layout, device, lut_uint4=lut_uint4)
+        return repack_uint4_page_to_wina_q3(
+            page_u8_cpu_or_gpu, layout, wina_layout, device, lut_uint4=lut_uint4, sketch_out=sketch_out
+        )
     pg = page_u8_cpu_or_gpu.to(device=device, non_blocking=False)
     d_i = layout.d_ffn
     two_i = 2 * d_i
@@ -392,6 +405,7 @@ def repack_uint4_page_to_wina_q3(
     device: torch.device,
     lut_uint4: Optional[torch.Tensor] = None,
     keep_on_gpu: bool = False,
+    sketch_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Repacks an existing `ContiguousExpertPageLayout` page into 3-bit neuron-major `UINT3-WINA` format on GPU."""
     pg = page_u8_cpu_or_gpu.to(device=device, non_blocking=False)
@@ -459,6 +473,15 @@ def repack_uint4_page_to_wina_q3(
     dn_col_norms = dn_col_norms[perm]
     up_rows = up_rows[perm]
     dn_rows = dn_rows[perm]
+
+    if sketch_out is not None:
+        sk_A, sk_B, sk_dn = sketch_out
+        r_sk = int(sk_A.shape[1])
+        gate_perm = gu_deq[:d_i][perm]
+        U_s, S_s, V_s = torch.svd_lowrank(gate_perm, q=r_sk, niter=2)
+        sk_A.copy_(U_s.to(torch.bfloat16))
+        sk_B.copy_((S_s.unsqueeze(1) * V_s.T).to(torch.bfloat16))
+        sk_dn.copy_(dn_col_norms)
 
     out_pg = torch.zeros((wina_layout.page_bytes,), dtype=torch.uint8, device=device)
     out_pg[wina_layout.off_gate : wina_layout.off_gate + d_i * wina_layout.row_bytes].copy_(gate_rows.reshape(-1))
@@ -629,6 +652,10 @@ class GPUExpertTLBCache(nn.Module):
         self.l2_zero_copy_dev_ptr: int = 0
         self.l2_wina_pinned_pages: Optional[torch.Tensor] = None
         self.l2_wina_dev_ptr: int = 0
+        self.l2_sketch_A: Optional[torch.Tensor] = None
+        self.l2_sketch_B: Optional[torch.Tensor] = None
+        self.l2_sketch_dn: Optional[torch.Tensor] = None
+        self.l2_sketch_rank: int = 0
         self._l2_zc_handle: Optional[PinnedZeroCopyBuffer] = None
         self.wina_keep_ratio: float = get_default_l2_wina_ratio()
         self._l2_lut_uint4: Optional[torch.Tensor] = None
@@ -759,6 +786,10 @@ class GPUExpertTLBCache(nn.Module):
             self.l2_slots = 0
             self.l2_zero_copy_dev_ptr = 0
             self.l2_wina_dev_ptr = 0
+            self.l2_sketch_A = None
+            self.l2_sketch_B = None
+            self.l2_sketch_dn = None
+            self.l2_sketch_rank = 0
             self._expert_l2_home = [-1] * self.num_experts
             self._l2_slot_to_expert = []
             self._l2_hit_counts = [0] * self.num_experts
@@ -796,6 +827,11 @@ class GPUExpertTLBCache(nn.Module):
             if idx_l2 >= len(self._l2_slot_to_expert) or self._l2_slot_to_expert[idx_l2] != exp_id:
                 if use_wina:
                     assert l2_wl is not None
+                    sk_slot = (
+                        (self.l2_sketch_A[idx_l2], self.l2_sketch_B[idx_l2], self.l2_sketch_dn[idx_l2])
+                        if (self.l2_sketch_A is not None and self.l2_sketch_B is not None and self.l2_sketch_dn is not None and idx_l2 < self.l2_sketch_A.shape[0])
+                        else None
+                    )
                     active_buf[idx_l2].copy_(
                         repack_uint4_page_to_wina_q4(
                             self.host_expert_pages[exp_id],
@@ -803,6 +839,7 @@ class GPUExpertTLBCache(nn.Module):
                             l2_wl,
                             self.device,
                             lut_uint4=self._l2_lut_uint4,
+                            sketch_out=sk_slot,
                         )
                     )
                 else:
@@ -887,6 +924,14 @@ class GPUExpertTLBCache(nn.Module):
                         chosen_set.add(int(exp_id))
                         if len(chosen) >= target:
                             break
+                sk_rank = get_l2_wina_sketch_rank()
+                use_sketch = bool(use_wina and l2_wl is not None and l2_wl.bits == 3 and self.layout.is_gated and sk_rank > 0 and len(chosen) > 0)
+                if use_sketch:
+                    sk_A_buf = torch.empty((len(chosen), self.layout.d_ffn, sk_rank), dtype=torch.bfloat16, device=self.device)
+                    sk_B_buf = torch.empty((len(chosen), sk_rank, self.layout.d_model), dtype=torch.bfloat16, device=self.device)
+                    sk_dn_buf = torch.empty((len(chosen), self.layout.d_ffn), dtype=torch.bfloat16, device=self.device)
+                else:
+                    sk_A_buf = sk_B_buf = sk_dn_buf = None
                 for idx_l2, exp_id in enumerate(chosen):
                     if use_wina and l2_wl is not None:
                         if not self.layout.is_gated:
@@ -910,6 +955,7 @@ class GPUExpertTLBCache(nn.Module):
                             buf[idx_l2].copy_(dst_gpu.cpu())
                             del dst_gpu
                         else:
+                            sk_slot = (sk_A_buf[idx_l2], sk_B_buf[idx_l2], sk_dn_buf[idx_l2]) if use_sketch else None
                             buf[idx_l2].copy_(
                                 repack_uint4_page_to_wina_q4(
                                     self.host_expert_pages[exp_id],
@@ -917,6 +963,7 @@ class GPUExpertTLBCache(nn.Module):
                                     l2_wl,
                                     self.device,
                                     lut_uint4=self._l2_lut_uint4,
+                                    sketch_out=sk_slot,
                                 )
                             )
                     else:
@@ -925,6 +972,10 @@ class GPUExpertTLBCache(nn.Module):
                 if use_wina:
                     self.l2_wina_pinned_pages = buf
                     self.l2_wina_dev_ptr = zc_ptr
+                    self.l2_sketch_A = sk_A_buf
+                    self.l2_sketch_B = sk_B_buf
+                    self.l2_sketch_dn = sk_dn_buf
+                    self.l2_sketch_rank = sk_rank if use_sketch else 0
                 else:
                     self.l2_pinned_pages = buf
                     self.l2_zero_copy_dev_ptr = zc_ptr
@@ -2552,6 +2603,10 @@ class SparseMoETLBExperts(nn.Module):
                     l1_is_wina_q3=(self.tlb_cache.l1_bits == 3),
                     l1_is_rht64=self.tlb_cache.rht64_enabled,
                     l1_is_wina_q2=(self.tlb_cache.l1_bits == 2),
+                    l2_sketch_A_ptr=(self.tlb_cache.l2_sketch_A.data_ptr() if self.tlb_cache.l2_sketch_A is not None else 0),
+                    l2_sketch_B_ptr=(self.tlb_cache.l2_sketch_B.data_ptr() if self.tlb_cache.l2_sketch_B is not None else 0),
+                    l2_sketch_dn_ptr=(self.tlb_cache.l2_sketch_dn.data_ptr() if self.tlb_cache.l2_sketch_dn is not None else 0),
+                    l2_sketch_rank=self.tlb_cache.l2_sketch_rank,
                 )
                 self.tlb_cache.record_compute_read(torch.cuda.current_stream(x_bf.device))
                 self._dispatch_queued_lookahead()
