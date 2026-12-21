@@ -242,6 +242,7 @@ extern "C" __global__ void zipserv4_mma_m16_kernel(
     int lane8      = tid & 7;
     int cta_row0   = blockIdx.x * 16;
     int row        = cta_row0 + row_in_cta;
+    int m_base     = blockIdx.y * 16;
     bool valid_row = (row < N);
 
     uint32_t out_cur = 0U, out_end = 0U, next_out = 0xFFFFFFFFU;
@@ -266,8 +267,9 @@ extern "C" __global__ void zipserv4_mma_m16_kernel(
         uint64_t tile_row = (uint64_t)k_tile * (uint64_t)N + (uint64_t)row;
 
         // 1. Direct coalesced loads of X, sign_mant, and exp_4bit into registers (0 s_E shared mem!)
-        if (row_in_cta < M) {
-            *(uint4*)(&s_X[row_in_cta][lane8 * 8]) = *(const uint4*)(x_in + (uint64_t)row_in_cta * (uint64_t)K + k_blk + lane8 * 8);
+        int m_cur = m_base + row_in_cta;
+        if (m_cur < M) {
+            *(uint4*)(&s_X[row_in_cta][lane8 * 8]) = *(const uint4*)(x_in + (uint64_t)m_cur * (uint64_t)K + k_blk + lane8 * 8);
         } else {
             *(uint4*)(&s_X[row_in_cta][lane8 * 8]) = make_uint4(0U, 0U, 0U, 0U);
         }
@@ -363,13 +365,15 @@ extern "C" __global__ void zipserv4_mma_m16_kernel(
         float bias0  = (bias_opt != nullptr && out_n0 < N) ? bf16_to_f32(bias_opt[out_n0]) : 0.0f;
         float bias1  = (bias_opt != nullptr && out_n1 < N) ? bf16_to_f32(bias_opt[out_n1]) : 0.0f;
 
-        if (grp < M) {
-            if (out_n0 < N) y_out[(uint64_t)grp * (uint64_t)N + out_n0] = f32_to_bf16(s_red[grp][local_n0] + d0 + bias0);
-            if (out_n1 < N) y_out[(uint64_t)grp * (uint64_t)N + out_n1] = f32_to_bf16(s_red[grp][local_n0 + 1] + d1 + bias1);
+        int out_m0 = m_base + grp;
+        int out_m1 = m_base + grp + 8;
+        if (out_m0 < M) {
+            if (out_n0 < N) y_out[(uint64_t)out_m0 * (uint64_t)N + out_n0] = f32_to_bf16(s_red[grp][local_n0] + d0 + bias0);
+            if (out_n1 < N) y_out[(uint64_t)out_m0 * (uint64_t)N + out_n1] = f32_to_bf16(s_red[grp][local_n0 + 1] + d1 + bias1);
         }
-        if (grp + 8 < M) {
-            if (out_n0 < N) y_out[(uint64_t)(grp + 8) * (uint64_t)N + out_n0] = f32_to_bf16(s_red[grp + 8][local_n0] + d2 + bias0);
-            if (out_n1 < N) y_out[(uint64_t)(grp + 8) * (uint64_t)N + out_n1] = f32_to_bf16(s_red[grp + 8][local_n0 + 1] + d3 + bias1);
+        if (out_m1 < M) {
+            if (out_n0 < N) y_out[(uint64_t)out_m1 * (uint64_t)N + out_n0] = f32_to_bf16(s_red[grp + 8][local_n0] + d2 + bias0);
+            if (out_n1 < N) y_out[(uint64_t)out_m1 * (uint64_t)N + out_n1] = f32_to_bf16(s_red[grp + 8][local_n0 + 1] + d3 + bias1);
         }
     }
 }
@@ -699,17 +703,21 @@ def lossless_bf16_linear(
     w: LosslessBF16Weight,
     bias: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    force_fused: bool = False,
 ) -> torch.Tensor:
-    """Fused warp-coalesced 4-bit top-15 Tensor Core GEMM for 1 <= M <= 16."""
+    """Fused warp-coalesced 4-bit top-15 Tensor Core GEMM (tiled across M via grid_y)."""
     orig_shape = x.shape
     x_2d = x.reshape(-1, w.K_orig).contiguous()
     if x_2d.dtype != torch.bfloat16:
         x_2d = x_2d.to(torch.bfloat16)
     M = x_2d.shape[0]
-    if M > 16:
-        w_full = decompress_bf16(w)
-        y = torch.nn.functional.linear(x_2d, w_full, bias)
-        return y.reshape(*orig_shape[:-1], w.N)
+    if M > 128 and not force_fused:
+        try:
+            w_full = decompress_bf16(w)
+            y = torch.nn.functional.linear(x_2d, w_full, bias)
+            return y.reshape(*orig_shape[:-1], w.N)
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()
     if w.K_orig != w.K:
         x_pad = torch.zeros((M, w.K), dtype=torch.bfloat16, device=x_2d.device)
         x_pad[:, : w.K_orig] = x_2d
@@ -721,6 +729,7 @@ def lossless_bf16_linear(
         out = torch.empty((M, w.N), dtype=torch.bfloat16, device=x.device)
 
     grid_x = (w.N + 15) // 16
+    grid_y = (M + 15) // 16
     stream = torch.cuda.current_stream(dev_idx).cuda_stream
 
     p_x = ctypes.c_void_p(x_2d.data_ptr())
@@ -750,7 +759,7 @@ def lossless_bf16_linear(
         ctypes.addressof(c_t2),
         ctypes.addressof(c_t3),
     )
-    rc = libcuda.cuLaunchKernel(fn_mma, grid_x, 1, 1, 128, 1, 1, 0, ctypes.c_void_p(stream), args, None)
+    rc = libcuda.cuLaunchKernel(fn_mma, grid_x, grid_y, 1, 128, 1, 1, 0, ctypes.c_void_p(stream), args, None)
     if rc != 0:
         raise RuntimeError(f"zipserv4_mma_m16_kernel failed ({rc})")
     return out.reshape(*orig_shape[:-1], w.N)

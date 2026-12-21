@@ -2647,6 +2647,10 @@ def load_nvm_cartridge(
             )
             _set_tensor_by_qualname(model, key, t_gpu)
 
+    # 1b. Optional opt-in Hot-Vocab `lm_head` caching (`TMMU_HOT_VOCAB_SIZE > 0`, saves ~400-620 MiB VRAM before TLB alloc)
+    from runtime.hot_vocab_lm_head import maybe_wrap_hot_vocab_lm_head
+    maybe_wrap_hot_vocab_lm_head(model)
+
     # 2. Attach `DeterministicPLEOffloader` via zero-copy OS mmap (`~1 ms` load, `0 MB` VRAM!)
     ple_offloader: Optional[DeterministicPLEOffloader] = None
     ple_meta = manifest.get("ple_meta")

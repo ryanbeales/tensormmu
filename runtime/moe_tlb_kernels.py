@@ -3739,7 +3739,8 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
     int row_bytes,
     int slab_bytes,
     int page_bytes,
-    int off_slabs
+    int off_slabs,
+    float l1_down_skip_thresh
 ) {
     const int u = blockIdx.y;
     if (u >= __ldg(num_unique_ptr)) return;
@@ -3756,6 +3757,7 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
     __shared__ unsigned int s_b_u32[MAX_M][8];
     __shared__ float s_csc[MAX_M];
     __shared__ float s_bias[MAX_M];
+    __shared__ int s_tile_active;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -3783,6 +3785,25 @@ extern "C" __global__ void moe_q3_l1_mma_down_kernel(
     float acc1_r0 = 0.0f, acc1_r1 = 0.0f, acc1_c1_r0 = 0.0f, acc1_c1_r1 = 0.0f;
 
     for (int j0 = 0; j0 < d_ffn; j0 += 32) {
+        if (l1_down_skip_thresh > 0.0f) {
+            if (tid == 0) s_tile_active = 0;
+            __syncthreads();
+            const int jj_chk = j0 + lane;
+            int my_act = 0;
+            if (jj_chk < d_ffn) {
+                for (int m = warp; m < m_cnt; m += 4) {
+                    if (fabsf(__ldg(&coeff_base[(size_t)m * (size_t)d_ffn + jj_chk])) >= l1_down_skip_thresh) {
+                        my_act = 1;
+                        break;
+                    }
+                }
+            }
+            if (__any_sync(0xffffffffU, my_act) && lane == 0) {
+                atomicOr(&s_tile_active, 1);
+            }
+            __syncthreads();
+            if (!s_tile_active) continue;
+        }
         const int j = j0 + n_sub;
         uint2 my_u2 = {0U, 0U};
         unsigned int my_ms = 0U;
@@ -5036,6 +5057,12 @@ class MoETLBLayerLauncher:
         self._l2_sketch_B_ptr = ctypes.c_void_p(0)
         self._l2_sketch_dn_ptr = ctypes.c_void_p(0)
         self._l2_sketch_rank = ctypes.c_int(0)
+        try:
+            _l1_skip = max(0.0, float(os.environ.get("TMMU_L1_DOWN_SKIP_THRESH", "0.0").strip() or "0.0"))
+        except ValueError:
+            _l1_skip = 0.0
+        self._l1_down_skip_thresh_default = _l1_skip
+        self._l1_down_skip_thresh = ctypes.c_float(_l1_skip)
         self._kd: Optional[Dict[str, Any]] = None
 
     @staticmethod
@@ -5046,7 +5073,7 @@ class MoETLBLayerLauncher:
                 p = ctypes.c_void_p(item.data_ptr())
                 refs_sink.append(p)
                 arr[i] = ctypes.cast(ctypes.byref(p), ctypes.c_void_p)
-            elif isinstance(item, (ctypes.c_void_p, ctypes.c_int)):
+            elif isinstance(item, (ctypes.c_void_p, ctypes.c_int, ctypes.c_float)):
                 refs_sink.append(item)
                 arr[i] = ctypes.cast(ctypes.byref(item), ctypes.c_void_p)
             elif isinstance(item, int):
@@ -5445,6 +5472,26 @@ class MoETLBLayerLauncher:
                 ],
                 refs,
             )
+            self._args_l1_q3_dn_mma = self._build_c_args(
+                [
+                    self._ws.inter_f32,
+                    self._tlb_ptr,
+                    self._ws.active_slots,
+                    self._ws.active_counts,
+                    self._ws.active_pair_ids,
+                    self._ws.num_unique,
+                    self._partial_ptr,
+                    wl.d_model,
+                    wl.d_ffn,
+                    wl.n_groups_d,
+                    wl.row_bytes,
+                    wl.slab_bytes,
+                    wl.page_bytes,
+                    wl.off_slabs,
+                    self._l1_down_skip_thresh,
+                ],
+                refs,
+            )
             self._args_l1_q3_gu_dp4a = self._build_c_args(
                 [
                     self._ws.x_q8_nat_buf,
@@ -5490,6 +5537,7 @@ class MoETLBLayerLauncher:
         l2_sketch_B_ptr: int = 0,
         l2_sketch_dn_ptr: int = 0,
         l2_sketch_rank: int = 0,
+        l1_down_skip_thresh: Optional[float] = None,
     ) -> None:
         T = int(x_bf16.shape[0])
         K = int(top_k_idx_i64.shape[1])
@@ -5515,6 +5563,9 @@ class MoETLBLayerLauncher:
         self._l2_sketch_B_ptr.value = int(l2_sketch_B_ptr)
         self._l2_sketch_dn_ptr.value = int(l2_sketch_dn_ptr)
         self._l2_sketch_rank.value = int(l2_sketch_rank)
+        self._l1_down_skip_thresh.value = float(
+            self._l1_down_skip_thresh_default if l1_down_skip_thresh is None else l1_down_skip_thresh
+        )
         use_l2_sketch = (
             int(l2_sketch_rank) > 0
             and int(l2_sketch_A_ptr) != 0
@@ -5747,7 +5798,7 @@ class MoETLBLayerLauncher:
             if use_q3_dn_mma:
                 rl1_u = libcuda.cuLaunchKernel(
                     self._kd["moe_q3_l1_mma_down_kernel"].func,
-                    self.wina_layout.n_groups_d, max_u, 1, 128, 1, 1, 0, stream_h, self._args_l1_q3_dn, None,
+                    self.wina_layout.n_groups_d, max_u, 1, 128, 1, 1, 0, stream_h, self._args_l1_q3_dn_mma, None,
                 )
             else:
                 rl1_u = libcuda.cuLaunchKernel(
