@@ -2743,7 +2743,8 @@ class TensorMMUEngine:
                             ):
                                 alt_i = tree_alts.index(bonus_tok)
                                 alt_slot = tree_main_len + alt_i
-                                runner.copy_kv_slot(cache_len + alt_slot, cache_len + 1)
+                                cur_kv_pos = int(runner.cur_seq_len)
+                                runner.copy_kv_slot(cur_kv_pos + alt_slot, cur_kv_pos + 1)
                                 runner.copy_aux_slot(alt_slot, 1)
                                 bonus2 = int(pred_ids[alt_slot])
                                 n_acc += 1
