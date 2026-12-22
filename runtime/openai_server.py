@@ -1894,6 +1894,12 @@ class TensorMMUEngine:
                 use_unpadded_causal = int(prompt_ids.shape[0]) == 1
                 _txt_cfg_p = getattr(getattr(self.model, "config", None), "text_config", getattr(self.model, "config", None))
                 num_attn_heads_p = max(1, int(getattr(_txt_cfg_p, "num_attention_heads", 16) or 16))
+                _attn_impl_p = str(getattr(_txt_cfg_p, "_attn_implementation", None) or "eager").lower()
+                _is_sdpa_p = _attn_impl_p in ("sdpa", "flash_attention_2", "flash_attention_3")
+                prefill_chunk_lens: List[int] = []
+                prefill_trunk_ms = 0.0
+                prefill_dflash_ms = 0.0
+                prefill_radix_save_ms = 0.0
                 try:
                     for _prefill_attempt in range(4):
                         p_start = start_offset
@@ -1901,6 +1907,9 @@ class TensorMMUEngine:
                         pending_interior_ckpts = []
                         rolling_tail = h_prev_tail_gpu
                         rolling_mtp_tail = None
+                        prefill_chunk_lens = []
+                        prefill_trunk_ms = 0.0
+                        prefill_dflash_ms = 0.0
                         try:
                             while p_start < seq_len_p:
                                 if cancel_event is not None and cancel_event.is_set():
@@ -1911,7 +1920,7 @@ class TensorMMUEngine:
                                 next_ckpt_pos = ckpt_schedule[ckpt_cursor][0] if ckpt_cursor < len(ckpt_schedule) else 0
                                 next_ckpt_pin = ckpt_schedule[ckpt_cursor][1] if ckpt_cursor < len(ckpt_schedule) else False
                                 step_chunk = prefill_chunk
-                                if dev.type == "cuda" and step_chunk > 256 and (p_start + step_chunk) > 4096:
+                                if not _is_sdpa_p and dev.type == "cuda" and step_chunk > 256 and (p_start + step_chunk) > 4096:
                                     try:
                                         _s_free = torch.cuda.mem_get_info(dev)[0]
                                         _s_cache = max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
@@ -1926,6 +1935,7 @@ class TensorMMUEngine:
                                 p_end = min(seq_len_p, p_start + step_chunk)
                                 if next_ckpt_pos > p_start and next_ckpt_pos < p_end:
                                     p_end = next_ckpt_pos
+                                prefill_chunk_lens.append(int(p_end - p_start))
                                 df_keep_s = p_end
                                 if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None:
                                     d_win = self.dflash_drafter.max_sliding_window
@@ -1940,6 +1950,7 @@ class TensorMMUEngine:
                                     else:
                                         dflash_hooks.disarm()
                                 _q4_mixer_cap[0] = None
+                                _t_tr0 = time.perf_counter()
                                 if multimodal_bundle is not None:
                                     lm_trunk = getattr(base_trunk, "language_model", base_trunk)
                                     chunk_embeds = multimodal_bundle.inputs_embeds[:, p_start:p_end, :]
@@ -1971,13 +1982,16 @@ class TensorMMUEngine:
                                 pkv = c_out.past_key_values
                                 c_h = c_out.last_hidden_state
                                 del c_out
+                                prefill_trunk_ms += (time.perf_counter() - _t_tr0) * 1000.0
 
                                 if dflash_active and self.dflash_drafter is not None and dflash_hooks is not None and dflash_hooks.enabled:
+                                    _t_df0 = time.perf_counter()
                                     aux_chunk = dflash_hooks.pop_concat()
                                     dflash_hooks.disarm()
                                     if aux_chunk is not None:
                                         self.dflash_drafter.commit_target_context(aux_chunk, start_pos=df_keep_s)
                                         del aux_chunk
+                                    prefill_dflash_ms += (time.perf_counter() - _t_df0) * 1000.0
 
                                 c_h_mtp = _q4_mixer_cap[0] if (mtp_is_q4 and _q4_mixer_cap[0] is not None) else c_h
                                 _q4_mixer_cap[0] = None
@@ -2090,6 +2104,11 @@ class TensorMMUEngine:
                     else ctx_tail[:, -1:, :].clone()
                 )
             else:
+                prefill_chunk_lens = []
+                prefill_trunk_ms = 0.0
+                prefill_dflash_ms = 0.0
+                prefill_radix_save_ms = 0.0
+                _attn_impl_p = "unknown"
                 hit_entry = None
                 start_offset = 0
                 h_prev_tail_gpu = None
@@ -2150,6 +2169,7 @@ class TensorMMUEngine:
                 torch.cuda.empty_cache()
 
             # Save interior Radix block checkpoints, pinned system+tools boundary, and exact prompt-tip into CPU Radix Trie (`0` VRAM!)
+            _t_rx0 = time.perf_counter()
             if (
                 admit_prefix_cache
                 and base_trunk is not None
@@ -2184,6 +2204,14 @@ class TensorMMUEngine:
                     pinned_system=False,
                     dflash_kv_cpu=full_dflash_cpu,
                 )
+            prefill_radix_save_ms = (time.perf_counter() - _t_rx0) * 1000.0
+            prefill_profile = {
+                "attn_impl": _attn_impl_p,
+                "chunks": prefill_chunk_lens,
+                "trunk_ms": round(prefill_trunk_ms, 1),
+                "dflash_ms": round(prefill_dflash_ms, 1),
+                "radix_save_ms": round(prefill_radix_save_ms, 1),
+            }
 
             del ctx_tail, h_prev_tail_gpu, pending_interior_ckpts, block_dflash_kv_cpu
             # Release oversized prefill scratch buffer (`~320 MiB` at 4096 chunk) before KV/graph binding
@@ -3042,6 +3070,7 @@ class TensorMMUEngine:
             prefix_reused_tokens=prefix_reused_tokens,
             dflash_adaptive=use_dflash_adaptive,
             dflash_block_hist=(dict(sorted(dflash_ctrl.step_hist.items())) if dflash_ctrl is not None else None),
+            prefill_profile=prefill_profile,
         )
         if dev.type == "cuda":
             torch.cuda.empty_cache()
@@ -3054,6 +3083,7 @@ class TensorMMUEngine:
         prefix_reused_tokens: int = 0,
         dflash_adaptive: Optional[bool] = None,
         dflash_block_hist: Optional[Dict[int, int]] = None,
+        prefill_profile: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         alloc_mb = float(torch.cuda.memory_allocated() / (1024 ** 2)) if torch.cuda.is_available() else 0.0
         out_tel: Dict[str, Any] = {
@@ -3090,6 +3120,8 @@ class TensorMMUEngine:
                 )
         if ttft_ms is not None:
             out_tel["ttft_ms"] = round(ttft_ms, 1)
+        if prefill_profile:
+            out_tel["prefill_profile"] = prefill_profile
         return out_tel
 
 
