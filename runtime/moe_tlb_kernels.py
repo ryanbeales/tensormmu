@@ -2909,9 +2909,13 @@ extern "C" __global__ void moe_dequant_wina_to_bf16_kernel(
     int wina_off_slabs,
     int use_rht64
 ) {
+    // Warp-cooperative dequant (1 warp = 32 lanes = 1 group of 64 weights, 2 weights/lane):
+    // zero local-memory spilling, 6-stage warp-shuffle FWHT64, and coalesced 128-byte stores!
     const int b = blockIdx.y;
     if (b >= num_pages) return;
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int idx = blockIdx.x * 4 + warp_in_blk;
     const int total_rg = (3 * d_ffn) * n_groups_d;
     if (idx >= total_rg) return;
 
@@ -2935,96 +2939,73 @@ extern "C" __global__ void moe_dequant_wina_to_bf16_kernel(
         dst_row = dst_dn_bf16 + ((size_t)b * (size_t)d_ffn + (size_t)j) * (size_t)d_model + (size_t)gd * 64;
     }
 
-    uint4* dst_vec = reinterpret_cast<uint4*>(dst_row); // 8 x uint4 = 64 bf16s
+    float v0, v1;
     if (wina_bits == 4) {
         const unsigned int ms = __ldg(&((const unsigned int*)(w_row + n_groups_d * 32))[gd]);
         const float mn = bf16_to_f32((bf16_t)(ms & 0xFFFFU));
         const float sc = bf16_to_f32((bf16_t)(ms >> 16));
-        const uint4* src_q4 = ((const uint4*)w_row) + gd * 2;
-        uint4 v0 = __ldg(&src_q4[0]);
-        uint4 v1 = __ldg(&src_q4[1]);
-        unsigned int words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-        #pragma unroll
-        for (int wi = 0; wi < 8; ++wi) {
-            unsigned int w = words[wi];
-            bf16_t out8[8];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                out8[k] = f32_to_bf16((float)((w >> (k << 2)) & 0x0FU) * sc + mn);
-            }
-            dst_vec[wi] = *reinterpret_cast<const uint4*>(out8);
-        }
+        const uint8_t b4 = __ldg(&w_row[gd * 32 + lane]);
+        v0 = (float)(b4 & 0x0FU) * sc + mn;
+        v1 = (float)((b4 >> 4) & 0x0FU) * sc + mn;
+    } else if (wina_bits == 2) {
+        const unsigned int ms = __ldg(&((const unsigned int*)(w_row + n_groups_d * 16))[gd]);
+        const float mn = bf16_to_f32((bf16_t)(ms & 0xFFFFU));
+        const float sc = bf16_to_f32((bf16_t)(ms >> 16));
+        const unsigned int word = __ldg(&((const unsigned int*)w_row)[gd * 4 + (lane >> 3)]);
+        const int sh = (lane & 7) << 2;
+        v0 = (float)((word >> sh) & 3U) * sc + mn;
+        v1 = (float)((word >> (sh + 2)) & 3U) * sc + mn;
     } else {
-        float vals[64];
-        if (wina_bits == 2) {
-            const unsigned int ms = __ldg(&((const unsigned int*)(w_row + n_groups_d * 16))[gd]);
-            const float mn = bf16_to_f32((bf16_t)(ms & 0xFFFFU));
-            const float sc = bf16_to_f32((bf16_t)(ms >> 16));
-            const uint4 v = __ldg(&((const uint4*)w_row)[gd]);
-            unsigned int w[4] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (int wi = 0; wi < 4; ++wi) {
-                unsigned int u = w[wi];
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    vals[wi * 16 + i] = (float)((u >> (i << 1)) & 3U) * sc + mn;
-                }
-            }
-        } else {
-            const unsigned int ms = __ldg(&((const unsigned int*)(w_row + n_groups_d * 24))[gd]);
-            const float mn = bf16_to_f32((bf16_t)(ms & 0xFFFFU));
-            const float sc = bf16_to_f32((bf16_t)(ms >> 16));
-            const uint2* src_q3 = ((const uint2*)w_row) + gd * 3;
-            uint2 v0 = __ldg(&src_q3[0]);
-            uint2 v1 = __ldg(&src_q3[1]);
-            uint2 v2 = __ldg(&src_q3[2]);
-            unsigned int w[6] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y};
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                unsigned int u0 = w[h * 3 + 0];
-                unsigned int u1 = w[h * 3 + 1];
-                unsigned int u2 = w[h * 3 + 2];
-                unsigned int q[32];
-                #pragma unroll
-                for (int i = 0; i < 10; ++i) q[i] = (u0 >> (i * 3)) & 7U;
-                q[10] = ((u0 >> 30) & 3U) | ((u1 & 1U) << 2);
-                #pragma unroll
-                for (int i = 0; i < 10; ++i) q[11 + i] = (u1 >> (1 + i * 3)) & 7U;
-                q[21] = ((u1 >> 31) & 1U) | ((u2 & 3U) << 1);
-                #pragma unroll
-                for (int i = 0; i < 10; ++i) q[22 + i] = (u2 >> (2 + i * 3)) & 7U;
-                #pragma unroll
-                for (int i = 0; i < 32; ++i) {
-                    vals[h * 32 + i] = (float)q[i] * sc + mn;
-                }
-            }
-        }
-        if (use_rht64) {
-            for (int st = 1; st <= 32; st <<= 1) {
-                for (int base = 0; base < 64; base += (st << 1)) {
-                    for (int j = 0; j < st; ++j) {
-                        const float a = vals[base + j];
-                        const float b_v = vals[base + j + st];
-                        vals[base + j] = a + b_v;
-                        vals[base + j + st] = a - b_v;
-                    }
-                }
-            }
-            #pragma unroll
-            for (int k = 0; k < 64; ++k) {
-                vals[k] *= 0.125f * rht64_sign(k);
-            }
-        }
-        #pragma unroll
-        for (int blk = 0; blk < 8; ++blk) {
-            bf16_t out8[8];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                out8[k] = f32_to_bf16(vals[(blk << 3) + k]);
-            }
-            dst_vec[blk] = *reinterpret_cast<const uint4*>(out8);
-        }
+        const unsigned int ms = __ldg(&((const unsigned int*)(w_row + n_groups_d * 24))[gd]);
+        const float mn = bf16_to_f32((bf16_t)(ms & 0xFFFFU));
+        const float sc = bf16_to_f32((bf16_t)(ms >> 16));
+        const int h = lane >> 4;
+        const int p = lane & 15;
+        const unsigned int* q3_base = ((const unsigned int*)w_row) + gd * 6 + h * 3;
+        const unsigned int u0 = __ldg(&q3_base[0]);
+        const unsigned int u1 = __ldg(&q3_base[1]);
+        const unsigned int u2 = __ldg(&q3_base[2]);
+        const int bp0 = p * 6;
+        const int wi0 = bp0 >> 5;
+        const int bo0 = bp0 & 31;
+        const unsigned int lo0 = (wi0 == 0) ? u0 : ((wi0 == 1) ? u1 : u2);
+        const unsigned int hi0 = (wi0 == 0) ? u1 : u2;
+        const unsigned int q0 = (bo0 <= 29) ? ((lo0 >> bo0) & 7U) : (((lo0 >> bo0) | (hi0 << (32 - bo0))) & 7U);
+        const int bp1 = bp0 + 3;
+        const int wi1 = bp1 >> 5;
+        const int bo1 = bp1 & 31;
+        const unsigned int lo1 = (wi1 == 0) ? u0 : ((wi1 == 1) ? u1 : u2);
+        const unsigned int hi1 = (wi1 == 0) ? u1 : u2;
+        const unsigned int q1 = (bo1 <= 29) ? ((lo1 >> bo1) & 7U) : (((lo1 >> bo1) | (hi1 << (32 - bo1))) & 7U);
+        v0 = (float)q0 * sc + mn;
+        v1 = (float)q1 * sc + mn;
     }
+
+    if (use_rht64 && wina_bits != 4) {
+        // Stage 0 (stride 1): in-lane butterfly
+        const float a0 = v0 + v1;
+        const float b0 = v0 - v1;
+        v0 = a0;
+        v1 = b0;
+        // Stages 1..5 (strides 2, 4, 8, 16, 32): warp shuffle XOR
+        #pragma unroll
+        for (int mask = 1; mask <= 16; mask <<= 1) {
+            const float p0 = __shfl_xor_sync(0xFFFFFFFFU, v0, mask);
+            const float p1 = __shfl_xor_sync(0xFFFFFFFFU, v1, mask);
+            if (lane & mask) {
+                v0 = p0 - v0;
+                v1 = p1 - v1;
+            } else {
+                v0 = v0 + p0;
+                v1 = v1 + p1;
+            }
+        }
+        v0 *= 0.125f * rht64_sign(lane * 2);
+        v1 *= 0.125f * rht64_sign(lane * 2 + 1);
+    }
+
+    const unsigned int out_pair = (unsigned int)f32_to_bf16(v0) | ((unsigned int)f32_to_bf16(v1) << 16);
+    reinterpret_cast<unsigned int*>(dst_row)[lane] = out_pair;
 }
 
 extern "C" __global__ void moe_tc_act_mul_bf16_kernel(
@@ -6231,7 +6212,7 @@ class MoETLBLayerLauncher:
             refs_dq,
         )
         total_rg = (3 * lay.d_ffn) * wl.n_groups_d
-        grid_dq = (total_rg + 127) // 128
+        grid_dq = (total_rg + 3) // 4
         rdq = libcuda.cuLaunchKernel(
             self._kd["moe_dequant_wina_to_bf16_kernel"].func,
             grid_dq, n_pg, 1, 128, 1, 1, 0, stream_h, args_dq, None,
