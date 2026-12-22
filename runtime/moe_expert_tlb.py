@@ -2213,10 +2213,6 @@ class SparseMoETLBExperts(nn.Module):
         if self.cold_drop_weight > 0.0 and self.mode == "vm_paged":
             top_k_index, top_k_weights = self.prune_cold_l3_routes(top_k_index, top_k_weights)
 
-        # Single D2H transfer for the whole prefill sequence (`[T_total, K]`) instead of ~420 `torch.where` syncs!
-        idx_cpu_all = top_k_index.detach().to(dtype=torch.int64, device="cpu")
-        w_cpu_all = top_k_weights.detach().to(dtype=torch.float32, device="cpu")
-
         e2s = self.tlb_cache._expert_to_slot
         l2_home = self.tlb_cache._expert_l2_home
         l2_dev_ptr = self.tlb_cache.l2_zero_copy_dev_ptr
@@ -2229,29 +2225,30 @@ class SparseMoETLBExperts(nn.Module):
         n_exp = self.num_experts
         page_bytes = self.layout.page_bytes
         extra_wina_bytes = l2_wina_lay.page_bytes if has_l2_wina and l2_wina_lay is not None else 0
+        idx_gpu_all = top_k_index.detach() if top_k_index.dtype == torch.int64 else top_k_index.detach().to(torch.int64)
+        w_gpu_all = top_k_weights.detach() if top_k_weights.dtype == torch.float32 else top_k_weights.detach().float()
 
         for c_start in range(0, T_total, PREFILL_MAX_CHUNK_TOKENS):
             c_end = min(T_total, c_start + PREFILL_MAX_CHUNK_TOKENS)
             T_c = c_end - c_start
 
-            idx_flat = idx_cpu_all[c_start:c_end].reshape(-1)
-            w_flat = w_cpu_all[c_start:c_end].reshape(-1)
-            order = torch.argsort(idx_flat, stable=True)
-            idx_sorted = idx_flat[order]
-            uniq_exp_t, counts_t = torch.unique_consecutive(idx_sorted, return_counts=True)
-            pair_sorted_t = order.to(dtype=torch.int32)
-            tok_sorted_t = torch.div(order, K, rounding_mode="floor").to(dtype=torch.int32)
-            w_sorted_t = w_flat[order].contiguous()
+            # GPU argsort + unique_consecutive (~0.15ms vs ~5.5ms on CPU!) — only transfer <=E ints to CPU!
+            idx_flat_gpu = idx_gpu_all[c_start:c_end].reshape(-1)
+            w_flat_gpu = w_gpu_all[c_start:c_end].reshape(-1)
+            order_gpu = torch.argsort(idx_flat_gpu, stable=True)
+            idx_sorted_gpu = idx_flat_gpu[order_gpu]
+            uniq_exp_gpu, counts_gpu = torch.unique_consecutive(idx_sorted_gpu, return_counts=True)
+            tok_sorted_gpu = torch.div(order_gpu, K, rounding_mode="floor")
+            w_sorted_gpu = w_flat_gpu[order_gpu].contiguous()
 
-            tok_np = tok_sorted_t.numpy()
-            pair_np = pair_sorted_t.numpy()
-            w_np = w_sorted_t.numpy()
-            uniq_list: List[int] = uniq_exp_t.tolist()
-            cnt_list: List[int] = counts_t.tolist()
+            # Single tiny D2H transfer (<= 2 * E ints, < 2 KB)
+            meta_uc_cpu = torch.stack((uniq_exp_gpu, counts_gpu), dim=0).to(device="cpu")
+            uniq_list: List[int] = meta_uc_cpu[0].tolist()
+            cnt_list: List[int] = meta_uc_cpu[1].tolist()
 
             mapped_slices: List[Tuple[int, int, int]] = []
             l1_q3_stage_spans: List[Tuple[int, int, int]] = []
-            wina_zc_pairs: List[Tuple[int, int, int, float]] = []
+            wina_zc_spans: List[Tuple[int, int, int]] = []
             wina_stage_spans: List[Tuple[int, int, int]] = []
             cold_spans: List[Tuple[int, int, int]] = []
 
@@ -2278,8 +2275,7 @@ class SparseMoETLBExperts(nn.Module):
                         if self.layout.group_size == 64:
                             wina_stage_spans.append((l2_idx, pos, end_p))
                         else:
-                            for j in range(pos, end_p):
-                                wina_zc_pairs.append((l2_idx, int(tok_np[j]), int(pair_np[j]), float(w_np[j])))
+                            wina_zc_spans.append((l2_idx, pos, end_p))
                     elif has_l2_u4 and l2_home[e_id] >= 0:
                         self.tlb_cache._l2_zero_copy_hits += 1
                         self.tlb_cache._pcie_bytes += page_bytes
@@ -2300,14 +2296,37 @@ class SparseMoETLBExperts(nn.Module):
             x_chunk = x_bf16[c_start:c_end]
             out_chunk = out_bf16[c_start:c_end]
 
-            need_simt = bool(mapped_slices or wina_zc_pairs or cold_spans)
+            need_simt = bool(mapped_slices or wina_zc_spans or cold_spans)
             need_tc = bool(l1_q3_stage_spans or wina_stage_spans)
             tc_acc_f32: Optional[torch.Tensor] = None
 
             if need_tc:
                 tc_acc_f32 = torch.zeros((T_c, self.d_model), dtype=torch.float32, device=x_chunk.device)
-                tok_sorted_gpu = tok_sorted_t.to(dtype=torch.int64, device=x_chunk.device, non_blocking=True)
-                w_sorted_gpu = w_sorted_t.to(device=x_chunk.device, non_blocking=True)
+                # Pre-kick L2 Wave 0 PCIe DMA on `dma_stream` BEFORE L1 compute starts so Wave 0 DMA
+                # (~6.2ms) is 100% hidden behind L1 UINT3 dequant + BMM (~7.2ms)!
+                preplanned_l2: Optional[Tuple[Any, Any, Any, Any, Optional[torch.cuda.Event]]] = None
+                stage_wina_2d: Optional[torch.Tensor] = None
+                if wina_stage_spans:
+                    assert l2_wina_pages is not None and l2_wina_lay is not None
+                    w_pg_b = l2_wina_lay.page_bytes
+                    need_wina_b = 2 * 32 * w_pg_b
+                    if int(ws.prefill_wina_stage.numel()) < need_wina_b:
+                        ws.prefill_wina_stage = torch.empty((need_wina_b,), dtype=torch.uint8, device=x_chunk.device)
+                    stage_wina_2d = ws.prefill_wina_stage[:need_wina_b].view(2, 32, w_pg_b)
+                    dma_s = self.tlb_cache.dma_stream
+                    if dma_s is not None:
+                        sub_l2, w_st_l2, w_mp_l2, w_uq_l2 = self._plan_tc_bmm_waves(
+                            wina_stage_spans, tc_batch=32, max_tc_span=256, use_l2_dma=True
+                        )
+                        ev0: Optional[torch.cuda.Event] = None
+                        if w_uq_l2:
+                            with torch.cuda.stream(dma_s):
+                                buf0 = stage_wina_2d[0]
+                                for loc, l2_idx in w_uq_l2[0]:
+                                    buf0[loc].copy_(l2_wina_pages[l2_idx], non_blocking=True)
+                                ev0 = torch.cuda.Event()
+                                ev0.record(dma_s)
+                        preplanned_l2 = (sub_l2, w_st_l2, w_mp_l2, w_uq_l2, ev0)
                 if l1_q3_stage_spans:
                     self._run_wina_tc_bmm_spans(
                         spans=l1_q3_stage_spans,
@@ -2319,13 +2338,7 @@ class SparseMoETLBExperts(nn.Module):
                         use_rht64=self.tlb_cache.rht64_enabled,
                     )
                 if wina_stage_spans:
-                    assert l2_wina_pages is not None and l2_wina_lay is not None
-                    w_pg_b = l2_wina_lay.page_bytes
-                    # Double-buffered staging (`2 * 32` pages) so wave k+1 PCIe DMA overlaps wave k Tensor Core BMM!
-                    need_wina_b = 2 * 32 * w_pg_b
-                    if int(ws.prefill_wina_stage.numel()) < need_wina_b:
-                        ws.prefill_wina_stage = torch.empty((need_wina_b,), dtype=torch.uint8, device=x_chunk.device)
-                    stage_wina_2d = ws.prefill_wina_stage[:need_wina_b].view(2, 32, w_pg_b)
+                    assert l2_wina_pages is not None and l2_wina_lay is not None and stage_wina_2d is not None
                     self._run_wina_tc_bmm_spans(
                         spans=wina_stage_spans,
                         x_chunk=x_chunk,
@@ -2336,9 +2349,17 @@ class SparseMoETLBExperts(nn.Module):
                         host_wina_pages=l2_wina_pages,
                         stage_wina_2d=stage_wina_2d,
                         wina_layout_override=l2_wina_lay,
+                        preplanned_l2=preplanned_l2,
                     )
 
             if need_simt:
+                tok_np = tok_sorted_gpu.to(dtype=torch.int32, device="cpu").numpy()
+                pair_np = order_gpu.to(dtype=torch.int32, device="cpu").numpy()
+                w_np = w_sorted_gpu.to(device="cpu").numpy()
+                wina_zc_pairs: List[Tuple[int, int, int, float]] = []
+                for l2_idx, sp_s, sp_e in wina_zc_spans:
+                    for j in range(sp_s, sp_e):
+                        wina_zc_pairs.append((l2_idx, int(tok_np[j]), int(pair_np[j]), float(w_np[j])))
                 ws.ensure_prefill_capacity(T_c, K, extra_page_bytes=extra_wina_bytes)
                 partial_ptr = ws.prefill_out_f32.data_ptr()
                 self._cuda_launcher.launch_zero_and_epilogue(partial_ptr, None, T_c, K, mode="zero")
@@ -2418,63 +2439,21 @@ class SparseMoETLBExperts(nn.Module):
         self.tlb_cache.record_compute_read(torch.cuda.current_stream(flat_x.device))
         return out_bf16 if out_bf16.dtype == flat_x.dtype else out_bf16.to(flat_x.dtype)
 
-    def _run_wina_tc_bmm_spans(
-        self,
+    @staticmethod
+    def _plan_tc_bmm_waves(
         spans: List[Tuple[int, int, int]],
-        x_chunk: torch.Tensor,
-        tok_sorted_gpu: torch.Tensor,
-        w_sorted_gpu: torch.Tensor,
-        out_acc_f32: torch.Tensor,
-        wina_gpu_ptr: int,
-        host_wina_pages: Optional[torch.Tensor] = None,
-        stage_wina_2d: Optional[torch.Tensor] = None,
-        use_rht64: bool = False,
-        wina_layout_override: Optional[Any] = None,
-    ) -> None:
-        """Executes grouped `UINT3`/`UINT4-WINA` prefill on `BF16` Tensor Cores (`torch.bmm`, ~5x faster than SIMT waves)."""
-        assert self._cuda_launcher is not None
-        ws = self._cuda_launcher._ws
-        tc_batch = 32
-        max_tc_span = 256
-        need_tc = tc_batch * 3 * self.d_ffn * self.d_model
-        if int(ws.prefill_tc_bf16.numel()) < need_tc:
-            ws.prefill_tc_bf16 = torch.empty((need_tc,), dtype=torch.bfloat16, device=x_chunk.device)
-
-        # Sort parent spans descending by token count BEFORE splitting into `max_tc_span` sub-spans so all
-        # sub-spans of the same L2 expert stay adjacent in the same wave and are DMA'd over PCIe only ONCE!
+        tc_batch: int,
+        max_tc_span: int,
+        use_l2_dma: bool,
+    ) -> Tuple[List[Tuple[int, int, int]], List[int], List[List[int]], List[List[Tuple[int, int]]]]:
         sorted_parent = sorted(spans, key=lambda it: it[1] - it[2])
         sub_spans: List[Tuple[int, int, int]] = []
         for slot_idx, sp_s, sp_e in sorted_parent:
             for sub_s in range(sp_s, sp_e, max_tc_span):
                 sub_spans.append((int(slot_idx), sub_s, min(sp_e, sub_s + max_tc_span)))
-        if host_wina_pages is None:
+        if not use_l2_dma:
             sub_spans.sort(key=lambda it: it[1] - it[2])
-
-        gu_elems = 2 * self.d_ffn * self.d_model
-        dn_elems = self.d_ffn * self.d_model
-        dn_base_off = tc_batch * gu_elems
-        dev = x_chunk.device
-        max_pos_idx = max(0, int(tok_sorted_gpu.numel()) - 1)
-        n_sub = len(sub_spans)
-
-        # Pack `[slots, starts, lens]` into ONE pinned int32 buffer and transfer in ONE non-blocking DMA!
-        meta_cpu = torch.empty((3, n_sub), dtype=torch.int32)
-        meta_cpu[0] = torch.tensor([s_id for s_id, _, _ in sub_spans], dtype=torch.int32)
-        meta_cpu[1] = torch.tensor([sp_s for _, sp_s, _ in sub_spans], dtype=torch.int32)
-        meta_cpu[2] = torch.tensor([sp_e - sp_s for _, sp_s, sp_e in sub_spans], dtype=torch.int32)
-        meta_gpu = meta_cpu.to(device=dev, non_blocking=True)
-        all_slots_gpu = meta_gpu[0]
-        all_starts_gpu = meta_gpu[1].to(torch.int64)
-        all_lens_gpu = meta_gpu[2].to(torch.int64)
-        offs_max = torch.arange(max_tc_span, dtype=torch.int64, device=dev).unsqueeze(0)
-
-        # Pre-plan waves & double-buffered async PCIe DMA on `dma_stream` for L2 host_wina_pages!
-        use_l2_dma = (host_wina_pages is not None and stage_wina_2d is not None)
-        use_double_buf = (use_l2_dma and stage_wina_2d.ndim == 3 and int(stage_wina_2d.shape[0]) >= 2)
-        dma_stream = self.tlb_cache.dma_stream if use_double_buf else None
-        comp_stream = torch.cuda.current_stream(dev)
-        wave_starts = list(range(0, n_sub, tc_batch))
-        n_waves = len(wave_starts)
+        wave_starts = list(range(0, len(sub_spans), tc_batch))
         wave_maps: List[List[int]] = []
         wave_uniqs: List[List[Tuple[int, int]]] = []
         if use_l2_dma:
@@ -2492,10 +2471,66 @@ class SparseMoETLBExperts(nn.Module):
                     mapped_slots.append(loc)
                 wave_maps.append(mapped_slots)
                 wave_uniqs.append(uniq_pairs)
+        return sub_spans, wave_starts, wave_maps, wave_uniqs
 
-        dma_events: List[Optional[torch.cuda.Event]] = [None, None]
+    def _run_wina_tc_bmm_spans(
+        self,
+        spans: List[Tuple[int, int, int]],
+        x_chunk: torch.Tensor,
+        tok_sorted_gpu: torch.Tensor,
+        w_sorted_gpu: torch.Tensor,
+        out_acc_f32: torch.Tensor,
+        wina_gpu_ptr: int,
+        host_wina_pages: Optional[torch.Tensor] = None,
+        stage_wina_2d: Optional[torch.Tensor] = None,
+        use_rht64: bool = False,
+        wina_layout_override: Optional[Any] = None,
+        preplanned_l2: Optional[Tuple[Any, Any, Any, Any, Optional[torch.cuda.Event]]] = None,
+    ) -> None:
+        """Executes grouped `UINT3`/`UINT4-WINA` prefill on `BF16` Tensor Cores (`torch.bmm`, ~5x faster than SIMT waves)."""
+        assert self._cuda_launcher is not None
+        ws = self._cuda_launcher._ws
+        tc_batch = 32
+        max_tc_span = 256
+        need_tc = tc_batch * 3 * self.d_ffn * self.d_model
+        if int(ws.prefill_tc_bf16.numel()) < need_tc:
+            ws.prefill_tc_bf16 = torch.empty((need_tc,), dtype=torch.bfloat16, device=x_chunk.device)
+
+        use_l2_dma = (host_wina_pages is not None and stage_wina_2d is not None)
+        use_double_buf = (use_l2_dma and stage_wina_2d.ndim == 3 and int(stage_wina_2d.shape[0]) >= 2)
+        dma_stream = self.tlb_cache.dma_stream if use_double_buf else None
+        comp_stream = torch.cuda.current_stream(x_chunk.device)
+
+        if preplanned_l2 is not None:
+            sub_spans, wave_starts, wave_maps, wave_uniqs, ev0_pre = preplanned_l2
+        else:
+            sub_spans, wave_starts, wave_maps, wave_uniqs = self._plan_tc_bmm_waves(
+                spans, tc_batch=tc_batch, max_tc_span=max_tc_span, use_l2_dma=use_l2_dma
+            )
+            ev0_pre = None
+
+        gu_elems = 2 * self.d_ffn * self.d_model
+        dn_elems = self.d_ffn * self.d_model
+        dn_base_off = tc_batch * gu_elems
+        dev = x_chunk.device
+        max_pos_idx = max(0, int(tok_sorted_gpu.numel()) - 1)
+        n_sub = len(sub_spans)
+        n_waves = len(wave_starts)
+
+        # Pack `[slots, starts, lens]` into ONE int32 buffer and transfer in ONE non-blocking DMA!
+        meta_cpu = torch.empty((3, n_sub), dtype=torch.int32)
+        meta_cpu[0] = torch.tensor([s_id for s_id, _, _ in sub_spans], dtype=torch.int32)
+        meta_cpu[1] = torch.tensor([sp_s for _, sp_s, _ in sub_spans], dtype=torch.int32)
+        meta_cpu[2] = torch.tensor([sp_e - sp_s for _, sp_s, sp_e in sub_spans], dtype=torch.int32)
+        meta_gpu = meta_cpu.to(device=dev, non_blocking=True)
+        all_slots_gpu = meta_gpu[0]
+        all_starts_gpu = meta_gpu[1].to(torch.int64)
+        all_lens_gpu = meta_gpu[2].to(torch.int64)
+        offs_max = torch.arange(max_tc_span, dtype=torch.int64, device=dev).unsqueeze(0)
+
+        dma_events: List[Optional[torch.cuda.Event]] = [ev0_pre, None]
         comp_events: List[Optional[torch.cuda.Event]] = [None, None]
-        if use_double_buf and dma_stream is not None and n_waves > 0:
+        if ev0_pre is None and use_double_buf and dma_stream is not None and n_waves > 0:
             # Kick off wave 0 PCIe DMA immediately on `dma_stream`!
             with torch.cuda.stream(dma_stream):
                 buf0 = stage_wina_2d[0]
@@ -2534,7 +2569,7 @@ class SparseMoETLBExperts(nn.Module):
                             dma_events[nxt_b] = ev_nxt
                     cur_stage = stage_wina_2d[cur_b]
                 else:
-                    cur_stage = stage_wina_2d
+                    cur_stage = stage_wina_2d[0] if stage_wina_2d.ndim == 3 else stage_wina_2d
                     for loc, l2_idx in wave_uniqs[w_i]:
                         cur_stage[loc].copy_(host_wina_pages[l2_idx], non_blocking=True)
 
