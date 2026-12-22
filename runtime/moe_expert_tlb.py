@@ -2316,7 +2316,7 @@ class SparseMoETLBExperts(nn.Module):
                     dma_s = self.tlb_cache.dma_stream
                     if dma_s is not None:
                         sub_l2, w_st_l2, w_mp_l2, w_uq_l2 = self._plan_tc_bmm_waves(
-                            wina_stage_spans, tc_batch=32, max_tc_span=256, use_l2_dma=True
+                            wina_stage_spans, tc_batch=32, max_tc_span=128, use_l2_dma=True
                         )
                         ev0: Optional[torch.cuda.Event] = None
                         if w_uq_l2:
@@ -2491,7 +2491,7 @@ class SparseMoETLBExperts(nn.Module):
         assert self._cuda_launcher is not None
         ws = self._cuda_launcher._ws
         tc_batch = 32
-        max_tc_span = 256
+        max_tc_span = 128
         need_tc = tc_batch * 3 * self.d_ffn * self.d_model
         if int(ws.prefill_tc_bf16.numel()) < need_tc:
             ws.prefill_tc_bf16 = torch.empty((need_tc,), dtype=torch.bfloat16, device=x_chunk.device)

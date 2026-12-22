@@ -1920,7 +1920,7 @@ class TensorMMUEngine:
                                 next_ckpt_pos = ckpt_schedule[ckpt_cursor][0] if ckpt_cursor < len(ckpt_schedule) else 0
                                 next_ckpt_pin = ckpt_schedule[ckpt_cursor][1] if ckpt_cursor < len(ckpt_schedule) else False
                                 step_chunk = prefill_chunk
-                                if not _is_sdpa_p and dev.type == "cuda" and step_chunk > 256 and (p_start + step_chunk) > 4096:
+                                if dev.type == "cuda" and step_chunk > 256 and (p_start + step_chunk) > 4096:
                                     try:
                                         _s_free = torch.cuda.mem_get_info(dev)[0]
                                         _s_cache = max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
