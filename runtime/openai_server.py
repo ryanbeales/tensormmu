@@ -1822,17 +1822,21 @@ class TensorMMUEngine:
                             runner_pre.release()
                         torch.cuda.empty_cache()
 
-                # Proactively adapt prefill chunk size to live free VRAM so tight GPUs (e.g. shared 16 GB RTX 5060 Ti)
-                # never spike 2+ GiB of grouped-MoE / attention activation scratch on a single 4096-token chunk.
+                # Proactively adapt prefill chunk size to true reusable VRAM (OS free + PyTorch reserved-but-unallocated
+                # pool) so tight GPUs avoid 512-tok thrashing of L2 PCIe experts while still preventing activation OOMs.
                 if dev.type == "cuda" and torch.cuda.is_available():
                     try:
-                        free_now_mb = torch.cuda.mem_get_info(dev)[0] / (1024.0 ** 2)
-                        if free_now_mb < 1024.0:
+                        os_free_b = torch.cuda.mem_get_info(dev)[0]
+                        py_cached_b = max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
+                        avail_now_mb = (os_free_b + py_cached_b) / (1024.0 ** 2)
+                        if avail_now_mb < 768.0:
                             prefill_chunk = min(prefill_chunk, 256)
-                        elif free_now_mb < 2048.0:
+                        elif avail_now_mb < 1536.0:
                             prefill_chunk = min(prefill_chunk, 512)
-                        elif free_now_mb < 3584.0:
+                        elif avail_now_mb < 2560.0:
                             prefill_chunk = min(prefill_chunk, 1024)
+                        elif avail_now_mb < 4096.0:
+                            prefill_chunk = min(prefill_chunk, 2048)
                     except Exception:
                         pass
 
