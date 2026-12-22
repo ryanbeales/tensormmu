@@ -1107,9 +1107,8 @@ class TensorMMUEngine:
                         runner_warm.ensure_captured(warm_m_list)
                 if self.dflash_drafter is not None and torch.cuda.is_available() and str(self.device).startswith("cuda"):
                     self.dflash_drafter.ensure_kv_capacity(4096)
-                    if dflash_is_causal:
+                    if self.dflash_drafter.dtype == torch.bfloat16:
                         self.dflash_drafter._capture_draft_graph()
-                    if dflash_is_causal and self.dflash_drafter.dtype == torch.bfloat16:
                         for t_c in range(1, self.dflash_drafter.block_size + 1):
                             if t_c not in self.dflash_drafter._commit_plans:
                                 self.dflash_drafter._capture_commit_graph(t_c)
@@ -2591,12 +2590,41 @@ class TensorMMUEngine:
 
                 step_fast_greedy = use_fast_greedy_spec and (step_bitmasks_gpu is None)
                 use_graph_step = runner_bound and runner is not None and runner.can_run_step(M)
+                tree_alts: List[int] = []
+                tree_main_len = 0
+                if (
+                    use_graph_step
+                    and step_fast_greedy
+                    and draft_source == "dflash"
+                    and runner is not None
+                    and getattr(runner, "arch_kind", "") == "gemma4"
+                    and self.dflash_drafter is not None
+                    and K >= 4
+                ):
+                    try:
+                        req_alts = int(os.environ.get("TMMU_DFLASH_TREE_ALTS", "0").strip() or "0")
+                    except ValueError:
+                        req_alts = 0
+                    if req_alts > 0:
+                        raw_alts = getattr(self.dflash_drafter, "_last_pos0_alts", None) or []
+                        cand_alts = [int(t) for t in raw_alts if int(t) != int(draft_toks[0]) and int(t) >= 0][:req_alts]
+                        if cand_alts:
+                            max_m_tree = min(16, int(getattr(runner, "max_m", 16) or 16))
+                            main_k = min(K, max_m_tree - 1 - len(cand_alts))
+                            if main_k >= 2 and runner.can_run_step(1 + main_k + len(cand_alts)):
+                                draft_toks = draft_toks[:main_k]
+                                K = main_k
+                                tree_alts = cand_alts
+                                tree_main_len = 1 + main_k
+                                M = tree_main_len + len(tree_alts)
                 step_logits_gpu: Optional[torch.Tensor] = None
                 eager_aux_step: Optional[torch.Tensor] = None
                 if use_graph_step:
                     try:
                         pred_ids_graph, h_step_all, step_logits_gpu = runner.step(
-                            [last_tok, *draft_toks], return_logits=not step_fast_greedy
+                            [last_tok, *draft_toks, *tree_alts],
+                            return_logits=not step_fast_greedy,
+                            tree_main_len=tree_main_len,
                         )
                     except Exception as step_exc:
                         if not is_cuda_oom_error(step_exc):
@@ -2703,6 +2731,28 @@ class TensorMMUEngine:
                             finish_reason = "stop"
                         else:
                             emitted_visible.append(bonus_tok)
+                            # Root-Branch Tree Hit: if position-1 main draft rejected, check if `bonus_tok` was already verified in `tree_alts`!
+                            if (
+                                n_acc == 0
+                                and tree_alts
+                                and tree_main_len > 0
+                                and use_graph_step
+                                and runner is not None
+                                and bonus_tok in tree_alts
+                                and (len(gen_ids) + len(emitted_visible) < max_new_tokens)
+                            ):
+                                alt_i = tree_alts.index(bonus_tok)
+                                alt_slot = tree_main_len + alt_i
+                                runner.copy_kv_slot(cache_len + alt_slot, cache_len + 1)
+                                runner.copy_aux_slot(alt_slot, 1)
+                                bonus2 = int(pred_ids[alt_slot])
+                                n_acc += 1
+                                valid_kv_added += 1
+                                if bonus2 in eos_ids:
+                                    hit_eos = True
+                                    finish_reason = "stop"
+                                else:
+                                    emitted_visible.append(bonus2)
                 else:
                     assert step_logits_gpu is not None
                     n_acc, emitted_visible, valid_kv_added, hit_eos = verify_stochastic_speculative_step(

@@ -210,7 +210,9 @@ extern "C" __global__ void static_gqa_decode_split_kernel(
     int max_seq,
     int num_splits,
     int sliding_window,
-    float scaling
+    float scaling,
+    int is_causal,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int qm_idx = blockIdx.x;          // 0 .. M * H_q - 1
     const int split_id = blockIdx.y;        // 0 .. num_splits - 1
@@ -225,10 +227,18 @@ extern "C" __global__ void static_gqa_decode_split_kernel(
     const int e_per_lane = D >> 5;          // D / 32 <= 16
 
     const int past_len = *past_len_ptr;
-    const int end_k = past_len + m + 1;
+    const int tree_main_len = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
+    const bool is_tree_alt = (tree_main_len > 0 && m >= tree_main_len);
+    const int q_pos = is_tree_alt ? (past_len + 1) : (past_len + m);
+    int end_k = is_tree_alt ? (past_len + 2) : (is_causal ? (q_pos + 1) : (past_len + M));
     int start_k = 0;
-    if (sliding_window > 0 && end_k > sliding_window) {
-        start_k = end_k - sliding_window;
+    if (sliding_window > 0) {
+        if (q_pos - sliding_window + 1 > 0) {
+            start_k = q_pos - sliding_window + 1;
+        }
+        if (!is_causal && (q_pos + sliding_window) < end_k) {
+            end_k = q_pos + sliding_window;
+        }
     }
     const int total_k = end_k - start_k;
     const int chunk = (total_k + num_splits - 1) / num_splits;
@@ -265,7 +275,8 @@ extern "C" __global__ void static_gqa_decode_split_kernel(
 
     const long long kv_head_base = (long long)kh * (long long)max_seq * (long long)D;
     for (int kp = k_begin + warp_id; kp < k_end; kp += 4) {
-        const long long kp_base = kv_head_base + (long long)kp * (long long)D;
+        const int kp_eff = (is_tree_alt && kp == past_len + 1) ? (past_len + m) : kp;
+        const long long kp_base = kv_head_base + (long long)kp_eff * (long long)D;
         float dot = 0.0f;
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
@@ -490,7 +501,9 @@ extern "C" __global__ void static_gqa_decode_split_int8_kernel(
     int max_seq,
     int num_splits,
     int sliding_window,
-    float scaling
+    float scaling,
+    int is_causal,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int qm_idx = blockIdx.x;
     const int split_id = blockIdx.y;
@@ -505,10 +518,18 @@ extern "C" __global__ void static_gqa_decode_split_int8_kernel(
     const int e_per_lane = D >> 5;
 
     const int past_len = *past_len_ptr;
-    const int end_k = past_len + m + 1;
+    const int tree_main_len = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
+    const bool is_tree_alt = (tree_main_len > 0 && m >= tree_main_len);
+    const int q_pos = is_tree_alt ? (past_len + 1) : (past_len + m);
+    int end_k = is_tree_alt ? (past_len + 2) : (is_causal ? (q_pos + 1) : (past_len + M));
     int start_k = 0;
-    if (sliding_window > 0 && end_k > sliding_window) {
-        start_k = end_k - sliding_window;
+    if (sliding_window > 0) {
+        if (q_pos - sliding_window + 1 > 0) {
+            start_k = q_pos - sliding_window + 1;
+        }
+        if (!is_causal && (q_pos + sliding_window) < end_k) {
+            end_k = q_pos + sliding_window;
+        }
     }
     const int total_k = end_k - start_k;
     const int chunk = (total_k + num_splits - 1) / num_splits;
@@ -545,9 +566,10 @@ extern "C" __global__ void static_gqa_decode_split_int8_kernel(
     const long long kv_head_base = (long long)kh * (long long)max_seq * (long long)D;
     const long long sc_head_base = (long long)kh * (long long)max_seq;
     for (int kp = k_begin + warp_id; kp < k_end; kp += 4) {
-        const long long kp_base = kv_head_base + (long long)kp * (long long)D;
-        const float ks = __ldg(&k_scale[sc_head_base + kp]);
-        const float vs = __ldg(&v_scale[sc_head_base + kp]);
+        const int kp_eff = (is_tree_alt && kp == past_len + 1) ? (past_len + m) : kp;
+        const long long kp_base = kv_head_base + (long long)kp_eff * (long long)D;
+        const float ks = __ldg(&k_scale[sc_head_base + kp_eff]);
+        const float vs = __ldg(&v_scale[sc_head_base + kp_eff]);
         float dot = 0.0f;
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
@@ -1434,7 +1456,9 @@ extern "C" __global__ void static_gqa_decode_split_int4_wht_kernel(
     int max_seq,
     int num_splits,
     int sliding_window,
-    float scaling
+    float scaling,
+    int is_causal,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int qm_idx = blockIdx.x;
     const int split_id = blockIdx.y;
@@ -1451,10 +1475,18 @@ extern "C" __global__ void static_gqa_decode_split_int4_wht_kernel(
     const int D_half = D >> 1;
 
     const int past_len = *past_len_ptr;
-    const int end_k = past_len + m + 1;
+    const int tree_main_len = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
+    const bool is_tree_alt = (tree_main_len > 0 && m >= tree_main_len);
+    const int q_pos = is_tree_alt ? (past_len + 1) : (past_len + m);
+    int end_k = is_tree_alt ? (past_len + 2) : (is_causal ? (q_pos + 1) : (past_len + M));
     int start_k = 0;
-    if (sliding_window > 0 && end_k > sliding_window) {
-        start_k = end_k - sliding_window;
+    if (sliding_window > 0) {
+        if (q_pos - sliding_window + 1 > 0) {
+            start_k = q_pos - sliding_window + 1;
+        }
+        if (!is_causal && (q_pos + sliding_window) < end_k) {
+            end_k = q_pos + sliding_window;
+        }
     }
     const int total_k = end_k - start_k;
     const int chunk = (total_k + num_splits - 1) / num_splits;
@@ -1510,9 +1542,10 @@ extern "C" __global__ void static_gqa_decode_split_int4_wht_kernel(
     const long long kv_head_base = (long long)kh * (long long)max_seq * (long long)D_half;
     const long long sc_head_base = (long long)kh * (long long)max_seq * (long long)e_per_lane;
     for (int kp = k_begin + warp_id; kp < k_end; kp += 4) {
-        const long long kp_base = kv_head_base + (long long)kp * (long long)D_half;
-        const unsigned int* ks_u32 = reinterpret_cast<const unsigned int*>(k_scale + sc_head_base + (long long)kp * (long long)e_per_lane);
-        const unsigned int* vs_u32 = reinterpret_cast<const unsigned int*>(v_scale + sc_head_base + (long long)kp * (long long)e_per_lane);
+        const int kp_eff = (is_tree_alt && kp == past_len + 1) ? (past_len + m) : kp;
+        const long long kp_base = kv_head_base + (long long)kp_eff * (long long)D_half;
+        const unsigned int* ks_u32 = reinterpret_cast<const unsigned int*>(k_scale + sc_head_base + (long long)kp_eff * (long long)e_per_lane);
+        const unsigned int* vs_u32 = reinterpret_cast<const unsigned int*>(v_scale + sc_head_base + (long long)kp_eff * (long long)e_per_lane);
         float dot = 0.0f;
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
@@ -2002,6 +2035,8 @@ def static_kv_write_and_gqa_decode_cuda(
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
     skip_kv_write: bool = False,
+    is_causal: bool = True,
+    tree_main_len_gpu_i32: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Writes `(key_states, value_states)` into `(k_buf, v_buf)` (unless `skip_kv_write=True`) and computes GQA `[1, M, H_q, D]`.
 
@@ -2101,9 +2136,11 @@ def static_kv_write_and_gqa_decode_cuda(
     c_splits = ctypes.c_int(NUM_KV_SPLITS)
     c_sw = ctypes.c_int(int(sliding_window) if sliding_window else 0)
     c_sc = ctypes.c_float(float(scaling))
+    c_ic = ctypes.c_int(1 if is_causal else 0)
+    p_tml = ctypes.c_void_p(tree_main_len_gpu_i32.data_ptr() if tree_main_len_gpu_i32 is not None else 0)
 
     if use_int8 or use_int4:
-        s_args = (ctypes.c_void_p * 16)(
+        s_args = (ctypes.c_void_p * 18)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
@@ -2120,6 +2157,8 @@ def static_kv_write_and_gqa_decode_cuda(
             ctypes.cast(ctypes.byref(c_splits), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_sw), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ic), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tml), ctypes.c_void_p),
         )
         sk_name = "static_gqa_decode_split_int4_wht_kernel" if use_int4 else "static_gqa_decode_split_int8_kernel"
         res = libcuda.cuLaunchKernel(
@@ -2134,7 +2173,7 @@ def static_kv_write_and_gqa_decode_cuda(
         if res != 0:
             raise RuntimeError(f"{sk_name} failed with CUDA error {res}")
     else:
-        s_args = (ctypes.c_void_p * 14)(
+        s_args = (ctypes.c_void_p * 16)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
@@ -2149,6 +2188,8 @@ def static_kv_write_and_gqa_decode_cuda(
             ctypes.cast(ctypes.byref(c_splits), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_sw), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ic), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tml), ctypes.c_void_p),
         )
         res = libcuda.cuLaunchKernel(
             kd["static_gqa_decode_split_kernel"].func,
@@ -2790,8 +2831,9 @@ class CUDAGraphDecodeRunner:
 
     def _init_control_buffers(self) -> None:
         self._past_len_gpu = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        # 1 + 2 * MAX_FUSED_DECODE_TOKENS int64 entries: `[past_len, tok_0..tok_{M-1}, pos_0..pos_{M-1}]`
-        n_ctrl = 1 + 2 * MAX_FUSED_DECODE_TOKENS
+        self._tree_main_len_gpu = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        # 2 + 2 * MAX_FUSED_DECODE_TOKENS int64 entries: `[past_len, tree_main_len, tok_0..tok_{M-1}, pos_0..pos_{M-1}]`
+        n_ctrl = 2 + 2 * MAX_FUSED_DECODE_TOKENS
         self._ctrl_pinned_i64 = torch.zeros((n_ctrl,), dtype=torch.int64, device="cpu").pin_memory()
         self._ctrl_gpu_i64 = torch.zeros((n_ctrl,), dtype=torch.int64, device=self.device)
         self._sync_event = torch.cuda.Event()
@@ -3959,6 +4001,7 @@ class CUDAGraphDecodeRunner:
                 k_scale=self.k_scales.get(kv_src),
                 v_scale=self.v_scales.get(kv_src),
                 skip_kv_write=True,
+                tree_main_len_gpu_i32=self._tree_main_len_gpu,
             )
         else:
             k_raw = sa.k_proj(normed).view(h_shape)
@@ -3977,6 +4020,7 @@ class CUDAGraphDecodeRunner:
                 sliding_window=sw,
                 k_scale=self.k_scales.get(layer_idx),
                 v_scale=self.v_scales.get(layer_idx),
+                tree_main_len_gpu_i32=self._tree_main_len_gpu,
             )
         attn_out = sa.o_proj(attn_raw.reshape(*in_shape, -1))
         attn_out = lyr.post_attention_layernorm(attn_out)
@@ -4122,19 +4166,29 @@ class CUDAGraphDecodeRunner:
         plan.pred_ids_gpu.copy_(pred_ids)
         plan.pred_ids_pinned_cpu.copy_(plan.pred_ids_gpu, non_blocking=True)
 
-    def _write_step_inputs(self, plan: _CapturedGraphPlan, step_tokens: List[int], past_len: int) -> None:
+    def _write_step_inputs(
+        self,
+        plan: _CapturedGraphPlan,
+        step_tokens: List[int],
+        past_len: int,
+        tree_main_len: int = 0,
+    ) -> None:
         assert self._ctrl_pinned_i64 is not None and self._ctrl_gpu_i64 is not None
         assert self._past_len_gpu is not None
         assert plan.input_ids_gpu is not None and plan.pos_ids_gpu is not None
         M = plan.M
-        n_used = 1 + 2 * M
+        n_used = 2 + 2 * M
         pos_base = int(past_len) + int(self.rope_delta)
-        pkt = [int(past_len)] + [int(t) for t in step_tokens] + [pos_base + j for j in range(M)]
+        tml = int(tree_main_len) if (tree_main_len and 0 < tree_main_len < M) else 0
+        pos_list = [pos_base + j if (tml == 0 or j < tml) else (pos_base + 1) for j in range(M)]
+        pkt = [int(past_len), tml] + [int(t) for t in step_tokens] + pos_list
         self._ctrl_pinned_i64[:n_used].copy_(torch.tensor(pkt, dtype=torch.int64))
         self._ctrl_gpu_i64[:n_used].copy_(self._ctrl_pinned_i64[:n_used], non_blocking=True)
         self._past_len_gpu.copy_(self._ctrl_gpu_i64[:1].to(torch.int32))
-        plan.input_ids_gpu[0].copy_(self._ctrl_gpu_i64[1 : 1 + M])
-        plan.pos_ids_gpu[0].copy_(self._ctrl_gpu_i64[1 + M : 1 + 2 * M])
+        if self._tree_main_len_gpu is not None:
+            self._tree_main_len_gpu.copy_(self._ctrl_gpu_i64[1:2].to(torch.int32))
+        plan.input_ids_gpu[0].copy_(self._ctrl_gpu_i64[2 : 2 + M])
+        plan.pos_ids_gpu[0].copy_(self._ctrl_gpu_i64[2 + M : 2 + 2 * M])
         self._last_step_tokens = [int(t) for t in step_tokens]
 
         # Precompute CPU-offloaded `embed_tokens` lookup (`~0.005 ms`) before CUDA Graph replay!
@@ -4549,12 +4603,35 @@ class CUDAGraphDecodeRunner:
                 self._capture_plan(m_int)
 
     @torch.no_grad()
+    def copy_kv_slot(self, src_pos: int, dst_pos: int) -> None:
+        """Copies 1 verified KV slot (`src_pos -> dst_pos`) across all KV layers when a tree-alt branch wins."""
+        if src_pos == dst_pos:
+            return
+        for idx, kb in self.k_bufs.items():
+            kb[:, :, dst_pos, :].copy_(kb[:, :, src_pos, :])
+            vb = self.v_bufs[idx]
+            vb[:, :, dst_pos, :].copy_(vb[:, :, src_pos, :])
+            ks = self.k_scales.get(idx)
+            if ks is not None:
+                ks[:, :, dst_pos].copy_(ks[:, :, src_pos])
+            vs = self.v_scales.get(idx)
+            if vs is not None:
+                vs[:, :, dst_pos].copy_(vs[:, :, src_pos])
+
+    @torch.no_grad()
+    def copy_aux_slot(self, src_slot: int, dst_slot: int) -> None:
+        """Copies 1 auxiliary hidden slot (`src_slot -> dst_slot`) in `last_aux_hidden_gpu` for DFlash commit."""
+        if self.last_aux_hidden_gpu is not None and src_slot != dst_slot:
+            self.last_aux_hidden_gpu[:, dst_slot, :].copy_(self.last_aux_hidden_gpu[:, src_slot, :])
+
+    @torch.no_grad()
     def step(
         self,
         step_tokens: List[int],
         return_logits: bool = False,
+        tree_main_len: int = 0,
     ) -> Tuple[List[int], torch.Tensor, Optional[torch.Tensor]]:
-        """Executes 1 decode/speculative step (`1 <= M <= 8`) via Full or Piecewise CUDA Graphs.
+        """Executes 1 decode/speculative step (`1 <= M <= 16`) via Full or Piecewise CUDA Graphs.
 
         Returns `(pred_ids_list, last_hidden_gpu [1, M, D], logits_gpu_or_None)`.
         Call `finalize_step(M, valid_kv_added)` after verifying drafted tokens!
@@ -4569,7 +4646,7 @@ class CUDAGraphDecodeRunner:
         if plan is None:
             plan = self._capture_plan(M)
 
-        self._write_step_inputs(plan, step_tokens, self.cur_seq_len)
+        self._write_step_inputs(plan, step_tokens, self.cur_seq_len, tree_main_len=tree_main_len)
         comp_stream = torch.cuda.current_stream(self.device)
         assert self._sync_event is not None and self._done_event is not None
         assert plan.pred_ids_pinned_cpu is not None and plan.last_hidden_gpu is not None

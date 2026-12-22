@@ -807,7 +807,7 @@ class _DFlash2Layer(nn.Module):
         k_noise = _apply_neox_rope(k_noise, cos_blk, sin_blk).contiguous()
         v_noise = v_noise.contiguous()
 
-        if self.is_causal and h.is_cuda and h.dtype == torch.bfloat16 and M <= MAX_FUSED_DECODE_TOKENS:
+        if h.is_cuda and h.dtype == torch.bfloat16 and M <= MAX_FUSED_DECODE_TOKENS:
             attn_out = static_kv_write_and_gqa_decode_cuda(
                 query_states=q,
                 key_states=k_noise,
@@ -817,6 +817,7 @@ class _DFlash2Layer(nn.Module):
                 past_len_gpu_i32=past_len_gpu_i32,
                 scaling=self.scaling,
                 sliding_window=self.sliding_window,
+                is_causal=self.is_causal,
             ).reshape(B, M, dq)
         else:
             # Eager fallback (CPU or bidirectional DFlash v1 `is_causal == False`)
@@ -1754,11 +1755,15 @@ class DFlash2DraftModule(nn.Module):
             draft_hidden=h_draft,
             logits=logits,
             anchor_id_gpu_i64=self._stat_anchor_i64,
-            out_ids_gpu_i64=out_ids_gpu,
+            out_ids_gpu_i64=out_ids_gpu[: 2 * (B_eff - 1)],
             step0_bm_gpu_i32=self._stat_step0_bm_i32,
             has_bm_gpu_i32=self._stat_has_bm_i32,
             pld_ctrl_gpu_i64=pld_ctrl_gpu,
         )
+        # Capture top-5 position-0 candidates for optional root-branch tree verification (0 extra syncs!)
+        K_e = B_eff - 1
+        top5_p0 = torch.topk(logits[0, 0].float(), k=min(5, int(logits.shape[-1]))).indices
+        out_ids_gpu[2 * K_e : 2 * K_e + int(top5_p0.numel())].copy_(top5_p0)
         out_ids_pin.copy_(out_ids_gpu, non_blocking=True)
 
     def _capture_draft_graph_for_width(self, B_eff: int) -> Dict[str, Any]:
@@ -1773,9 +1778,9 @@ class DFlash2DraftModule(nn.Module):
         ctrl_pin = torch.zeros((n_ctrl,), dtype=torch.long, device="cpu").pin_memory()
         ctrl_gpu = torch.zeros((n_ctrl,), dtype=torch.long, device=self.device)
         pld_ctrl_gpu = ctrl_gpu[2 + B_eff :]
-        # `[id_0 .. id_{K_eff-1}, conf_milli_0 .. conf_milli_{K_eff-1}]` in 1 single pinned D2H buffer!
-        out_ids_gpu = torch.zeros((2 * K_eff,), dtype=torch.long, device=self.device)
-        out_ids_pin = torch.zeros((2 * K_eff,), dtype=torch.long, device="cpu").pin_memory()
+        # `[id_0 .. id_{K_eff-1}, conf_milli_0 .. conf_milli_{K_eff-1}, pos0_top5[0..4]]` in 1 single pinned D2H buffer!
+        out_ids_gpu = torch.zeros((2 * K_eff + 5,), dtype=torch.long, device=self.device)
+        out_ids_pin = torch.zeros((2 * K_eff + 5,), dtype=torch.long, device="cpu").pin_memory()
 
         plan: Dict[str, Any] = {
             "B_eff": B_eff,
@@ -1910,7 +1915,6 @@ class DFlash2DraftModule(nn.Module):
             and self.device.type == "cuda"
             and torch.cuda.is_available()
             and self.dtype == torch.bfloat16
-            and is_all_causal
         )
         if can_graph:
             plan = self._width_plans.get(B_eff)
@@ -1949,6 +1953,7 @@ class DFlash2DraftModule(nn.Module):
             self._done_event.record(torch.cuda.current_stream(self.device))
             self._done_event.synchronize()
             raw_out = [int(x) for x in out_ids_pin.tolist()]
+            self._last_pos0_alts = raw_out[2 * K_eff : 2 * K_eff + 5]
             ids_out = raw_out[:k_req]
             if enable_survival_gate:
                 return self._apply_survival_tail_gate(ids_out, raw_out[K_eff : K_eff + k_req], k_req)
@@ -1990,6 +1995,7 @@ class DFlash2DraftModule(nn.Module):
         self._select_candidates_cuda_or_torch(
             h_draft, logits, anc_gpu, out_gpu, step0_bm_gpu_i32=bm_eager, pld_ctrl_gpu_i64=pld_eager
         )
+        self._last_pos0_alts = [int(x) for x in torch.topk(logits[0, 0].float(), k=min(5, int(logits.shape[-1]))).indices.tolist()]
         raw_eag = [int(x) for x in out_gpu.tolist()]
         ids_eag = raw_eag[:k_req]
         if enable_survival_gate:
