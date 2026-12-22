@@ -460,7 +460,8 @@ def compute_radix_prefill_checkpoints(
     span = max(0, (seq_len_p - 64) - start_offset)
     if max_interior_checkpoints > 0 and span > blk * max_interior_checkpoints:
         raw_step = (span + max_interior_checkpoints - 1) // max_interior_checkpoints
-        blk = ((raw_step + 255) // 256) * 256
+        align_unit = max(256, blk)
+        blk = ((raw_step + align_unit - 1) // align_unit) * align_unit
 
     first_grid = ((max(min_tokens, start_offset + 64) + blk - 1) // blk) * blk
     pos = first_grid

@@ -1855,8 +1855,11 @@ class TensorMMUEngine:
                         kv_cpu_snap=hit_dflash_kv_cpu,
                     )
 
+                has_vm_paged_l2 = any(getattr(mlp, "mode", None) == "vm_paged" for mlp in self.paged_layers.values())
                 eff_shared_len = self._last_shared_prefix_len if shared_prefix_len is None else int(shared_prefix_len)
                 radix_blk_toks = max(128, int(os.environ.get("TMMU_RADIX_BLOCK_TOKENS", "256").strip() or "256"))
+                if has_vm_paged_l2:
+                    radix_blk_toks = max(radix_blk_toks, prefill_chunk)
                 ckpt_schedule: List[Tuple[int, bool]] = (
                     compute_radix_prefill_checkpoints(
                         start_offset=start_offset,
@@ -1889,6 +1892,8 @@ class TensorMMUEngine:
                         _q4_mixer_hook = hc_mixer_mod.register_forward_pre_hook(_cap_pre_mixer)
 
                 use_unpadded_causal = int(prompt_ids.shape[0]) == 1
+                _txt_cfg_p = getattr(getattr(self.model, "config", None), "text_config", getattr(self.model, "config", None))
+                num_attn_heads_p = max(1, int(getattr(_txt_cfg_p, "num_attention_heads", 16) or 16))
                 try:
                     for _prefill_attempt in range(4):
                         p_start = start_offset
@@ -1905,7 +1910,20 @@ class TensorMMUEngine:
                                     ckpt_cursor += 1
                                 next_ckpt_pos = ckpt_schedule[ckpt_cursor][0] if ckpt_cursor < len(ckpt_schedule) else 0
                                 next_ckpt_pin = ckpt_schedule[ckpt_cursor][1] if ckpt_cursor < len(ckpt_schedule) else False
-                                p_end = min(seq_len_p, p_start + prefill_chunk)
+                                step_chunk = prefill_chunk
+                                if dev.type == "cuda" and step_chunk > 256 and (p_start + step_chunk) > 4096:
+                                    try:
+                                        _s_free = torch.cuda.mem_get_info(dev)[0]
+                                        _s_cache = max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
+                                        _s_avail_mb = (_s_free + _s_cache) / (1024.0 ** 2)
+                                        while step_chunk > 256:
+                                            _attn_est_mb = (num_attn_heads_p * step_chunk * (p_start + step_chunk) * 6.0) / (1024.0 ** 2)
+                                            if _attn_est_mb <= 0.40 * _s_avail_mb:
+                                                break
+                                            step_chunk //= 2
+                                    except Exception:
+                                        pass
+                                p_end = min(seq_len_p, p_start + step_chunk)
                                 if next_ckpt_pos > p_start and next_ckpt_pos < p_end:
                                     p_end = next_ckpt_pos
                                 df_keep_s = p_end
