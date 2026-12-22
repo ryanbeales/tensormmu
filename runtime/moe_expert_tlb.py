@@ -1780,6 +1780,22 @@ def get_default_tail_drop_min_k() -> int:
     return max(1, min(16, v))
 
 
+def get_default_prefill_l2_keep_ratio() -> float:
+    """Fraction of active L2 PCIe experts kept per chunk during prompt prefill (`TMMU_PREFILL_L2_KEEP_RATIO`, default `1.0` = exact).
+
+    Decode (`T <= 16`) always uses 100% of L1+L2 experts; setting e.g. `0.25` during prefill keeps the top 25%
+    highest-mass L2 experts per chunk (plus 100% of L1 experts) and renormalizes kept per-token router weights.
+    """
+    raw = os.environ.get("TMMU_PREFILL_L2_KEEP_RATIO", "").strip()
+    if not raw:
+        return 1.0
+    try:
+        v = float(raw)
+    except ValueError:
+        return 1.0
+    return max(0.0, min(1.0, v))
+
+
 class SparseMoETLBExperts(nn.Module):
     """Drop-in Zero-Skeleton Virtual Memory replacement for `Gemma4TextExperts` / `Qwen3NextExperts`."""
 
@@ -1824,6 +1840,7 @@ class SparseMoETLBExperts(nn.Module):
         self.cold_drop_weight: float = get_default_cold_drop_weight()
         self.tail_drop_weight: float = get_default_tail_drop_weight()
         self.tail_drop_min_k: int = get_default_tail_drop_min_k()
+        self.prefill_l2_keep_ratio: float = get_default_prefill_l2_keep_ratio()
 
         # Cross-layer lookahead references (not registered as nn.Module children to avoid circular/state_dict bloat)
         self._lookahead_refs: Dict[str, Any] = {"head": None, "target": None}
@@ -2296,6 +2313,18 @@ class SparseMoETLBExperts(nn.Module):
             x_chunk = x_bf16[c_start:c_end]
             out_chunk = out_bf16[c_start:c_end]
 
+            # Opt-in prefill-only L2 expert pruning (`TMMU_PREFILL_L2_KEEP_RATIO < 1.0`):
+            # Keep the top-mass L2 experts in this chunk (all L1 experts are always kept) and renormalize
+            # each token's output by `orig_w_sum / kept_w_sum` (clamped at 2.5x) so hidden-state norm stays exact.
+            dropped_l2_spans: List[Tuple[int, int, int]] = []
+            if self.prefill_l2_keep_ratio < 0.999 and T_c > 32 and wina_stage_spans:
+                n_l2_tot = len(wina_stage_spans)
+                n_l2_keep = max(0, min(n_l2_tot, int(round(n_l2_tot * self.prefill_l2_keep_ratio))))
+                if n_l2_keep < n_l2_tot:
+                    wina_stage_spans.sort(key=lambda it: it[1] - it[2])
+                    dropped_l2_spans = wina_stage_spans[n_l2_keep:]
+                    wina_stage_spans = wina_stage_spans[:n_l2_keep]
+
             need_simt = bool(mapped_slices or wina_zc_spans or cold_spans)
             need_tc = bool(l1_q3_stage_spans or wina_stage_spans)
             tc_acc_f32: Optional[torch.Tensor] = None
@@ -2435,6 +2464,19 @@ class SparseMoETLBExperts(nn.Module):
                 out_chunk.copy_(tc_acc_f32.to(torch.bfloat16))
             else:
                 out_chunk.zero_()
+
+            if dropped_l2_spans:
+                orig_w_sum = w_gpu_all[c_start:c_end].sum(dim=-1)
+                drop_w_sum = torch.zeros((T_c,), dtype=torch.float32, device=x_chunk.device)
+                for _l2_i, sp_s, sp_e in dropped_l2_spans:
+                    drop_w_sum.index_add_(0, tok_sorted_gpu[sp_s:sp_e], w_sorted_gpu[sp_s:sp_e])
+                kept_w_sum = (orig_w_sum - drop_w_sum).clamp_min(0.0)
+                renorm = torch.where(
+                    kept_w_sum > 1e-4,
+                    (orig_w_sum / kept_w_sum.clamp_min(1e-4)).clamp_max(2.5),
+                    torch.ones_like(orig_w_sum),
+                ).unsqueeze(-1)
+                out_chunk.mul_(renorm.to(torch.bfloat16))
 
         self.tlb_cache.record_compute_read(torch.cuda.current_stream(flat_x.device))
         return out_bf16 if out_bf16.dtype == flat_x.dtype else out_bf16.to(flat_x.dtype)

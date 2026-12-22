@@ -1420,6 +1420,9 @@ class TensorMMUEngine:
             "l2_wina_active": l2_wina_active,
             "l2_wina_ratio": l2_wina_ratio,
             "l2_wina_bits": l2_wina_bits,
+            "prefill_l2_keep_ratio": round(
+                float(getattr(next(iter(self.paged_layers.values()), None), "prefill_l2_keep_ratio", 1.0)), 3
+            ),
             "cold_drop_weight": cold_drop_weight,
             "prefix_cache_entries": self.radix_cache.num_checkpoints,
             "prefix_cache_ram_mb": round(self.radix_cache.total_bytes / (1024 ** 2), 1),
