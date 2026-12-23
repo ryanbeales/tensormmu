@@ -76,14 +76,14 @@ __device__ __forceinline__ float warp_sum(float v) {
 // Streams ONLY the `K_ref` sketch-selected cold rows per token from Zero-Copy pinned RAM
 // and writes their exact INT8/FP8 logits into `out_logits[m, cold_offset + r]`.
 extern "C" __global__ void hot_vocab_refine_topk_kernel(
-    const bf16_t*  __restrict__ x_in,         // [M, K]
-    const int*     __restrict__ top_cold_idx, // [M, K_ref] (0..cold_count-1)
-    const uint8_t* __restrict__ cold_q_zc,    // [cold_count, K] (Zero-Copy pinned RAM)
-    const bf16_t*  __restrict__ cold_scale,   // [cold_count]    (VRAM)
-    const bf16_t*  __restrict__ cold_bias,    // [cold_count] or nullptr (VRAM)
-    bf16_t*        __restrict__ out_logits,   // [M, V]
+    const bf16_t*  __restrict__ x_in,           // [M, K]
+    const int*     __restrict__ top_cold_idx,   // [M, K_ref] (0..cold_count-1)
+    const int*     __restrict__ cold_vocab_ids, // [cold_count] -> actual vocab ID in [0..V-1]
+    const uint8_t* __restrict__ cold_q_zc,      // [cold_count, K] (Zero-Copy pinned RAM)
+    const bf16_t*  __restrict__ cold_scale,     // [cold_count]    (VRAM)
+    const bf16_t*  __restrict__ cold_bias,      // [cold_count] or nullptr (VRAM)
+    bf16_t*        __restrict__ out_logits,     // [M, V]
     int K_ref,
-    int cold_offset,
     int cold_count,
     int V,
     int K,
@@ -98,6 +98,8 @@ extern "C" __global__ void hot_vocab_refine_topk_kernel(
 
     const int r = top_cold_idx[(uint64_t)m * (uint64_t)K_ref + (uint64_t)c_pos];
     if (r < 0 || r >= cold_count) return;
+    const int v_id = cold_vocab_ids[r];
+    if (v_id < 0 || v_id >= V) return;
 
     const bf16_t* x_row = x_in + (uint64_t)m * (uint64_t)K;
     const uint8_t* w_row = cold_q_zc + (uint64_t)r * (uint64_t)K;
@@ -119,7 +121,7 @@ extern "C" __global__ void hot_vocab_refine_topk_kernel(
         if (cold_bias != nullptr) {
             val += bf16_to_f32(cold_bias[r]);
         }
-        out_logits[(uint64_t)m * (uint64_t)V + (uint64_t)(cold_offset + r)] = f32_to_bf16(val);
+        out_logits[(uint64_t)m * (uint64_t)V + (uint64_t)v_id] = f32_to_bf16(val);
     }
 }
 """
@@ -185,8 +187,84 @@ def get_hot_vocab_cold_topk() -> int:
     return max(16, min(2048, v))
 
 
+def select_tokenizer_hot_vocab_ids(
+    vocab_size: int,
+    hot_size: int,
+    tokenizer: Optional[object] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Selects `hot_size` VRAM-resident token IDs, prioritizing special/control, ASCII digits/punctuation, and short ASCII tokens.
+
+    Fixes SentencePiece vocabs (e.g. Gemma 4) where ASCII digits (`0-9`), punctuation (`.`, `,`), and control tokens
+    live at IDs `236,743+` outside `[0:32768]`.
+    """
+    V = int(vocab_size)
+    H = max(256, min(int(hot_size), V - 256))
+    hot_set = set(range(0, min(256, V)))
+    hot_set.update(range(max(0, V - 256), V))
+
+    if tokenizer is not None:
+        try:
+            for tid in getattr(tokenizer, "all_special_ids", None) or ():
+                if 0 <= int(tid) < V:
+                    hot_set.add(int(tid))
+            added = getattr(tokenizer, "added_tokens_decoder", None)
+            if isinstance(added, dict):
+                for tid in added.keys():
+                    if 0 <= int(tid) < V:
+                        hot_set.add(int(tid))
+        except Exception:
+            pass
+        try:
+            # Always include single-char printable ASCII + digits + whitespace + punctuation
+            for ch in [chr(c) for c in range(32, 127)] + ["\n", "\t", "\r", "\n\n", "  ", "    "]:
+                for tid in tokenizer.encode(ch, add_special_tokens=False):
+                    if 0 <= int(tid) < V:
+                        hot_set.add(int(tid))
+        except Exception:
+            pass
+        try:
+            vocab = tokenizer.get_vocab()
+            if isinstance(vocab, dict):
+                # Prioritize pure-ASCII tokens (especially digits, punctuation, operators, short English/code tokens)
+                ascii_ids = []
+                for tok_str, tid in vocab.items():
+                    ti = int(tid)
+                    if not (0 <= ti < V) or ti in hot_set:
+                        continue
+                    cleaned = tok_str.replace("\u2581", " ").replace("\u0120", " ").replace("\u010a", "\n")
+                    if cleaned and cleaned.isascii():
+                        # Priority: digits/punct/short (len <= 4) first, then low ID
+                        has_digit_or_punct = any((not c.isalpha()) and (not c.isspace()) for c in cleaned)
+                        prio = (0 if has_digit_or_punct and len(cleaned) <= 3 else (1 if len(cleaned) <= 4 else 2), ti)
+                        ascii_ids.append((prio, ti))
+                ascii_ids.sort(key=lambda x: x[0])
+                for _, ti in ascii_ids:
+                    if len(hot_set) >= H:
+                        break
+                    hot_set.add(ti)
+        except Exception:
+            pass
+
+    # Fill any remaining hot slots with lowest remaining token IDs (highest-frequency BPE/SP merges)
+    if len(hot_set) < H:
+        for ti in range(V):
+            if ti not in hot_set:
+                hot_set.add(ti)
+                if len(hot_set) >= H:
+                    break
+    elif len(hot_set) > H:
+        hot_list = sorted(hot_set)[:H]
+        hot_set = set(hot_list)
+
+    hot_ids = torch.tensor(sorted(hot_set), dtype=torch.int64)
+    mask = torch.ones((V,), dtype=torch.bool)
+    mask[hot_ids] = False
+    cold_ids = torch.nonzero(mask, as_tuple=False).reshape(-1).to(torch.int64)
+    return hot_ids, cold_ids
+
+
 class HotVocabLMHead(nn.Module):
-    """Hot-Vocab `lm_head` v2: VRAM hot rows + In-VRAM Rank-R cold sketch + Exact Top-K Zero-Copy refinement."""
+    """Hot-Vocab `lm_head` v3: Tokenizer-aware VRAM hot rows + In-VRAM Rank-R cold sketch + Exact Top-K Zero-Copy refinement."""
 
     def __init__(
         self,
@@ -196,10 +274,10 @@ class HotVocabLMHead(nn.Module):
         cold_U: torch.Tensor,
         cold_V: torch.Tensor,
         cold_bias: Optional[torch.Tensor],
+        hot_vocab_ids: torch.Tensor,
+        cold_vocab_ids: torch.Tensor,
         in_features: int,
         out_features: int,
-        hot_lo: int,
-        hot_hi: int,
         quant_mode: str,
         cold_topk: int = 256,
     ) -> None:
@@ -208,13 +286,14 @@ class HotVocabLMHead(nn.Module):
         self._cold_q_zc = cold_q_zc  # keep alive so Zero-Copy pinned memory isn't freed
         self.in_features = int(in_features)
         self.out_features = int(out_features)
-        self.hot_lo = int(hot_lo)
-        self.hot_hi = int(hot_hi)
-        self.cold_count = int(out_features - hot_lo - hot_hi)
+        self.hot_count = int(hot_vocab_ids.numel())
+        self.cold_count = int(cold_vocab_ids.numel())
         self.quant_mode = str(quant_mode)
         self.is_fp8 = 1 if self.quant_mode == "fp8" else 0
         self.cold_topk = int(min(cold_topk, self.cold_count))
         self.sketch_rank = int(cold_V.shape[1])
+        self.register_buffer("hot_vocab_ids", hot_vocab_ids.to(dtype=torch.int64).contiguous())
+        self.register_buffer("cold_vocab_ids", cold_vocab_ids.to(dtype=torch.int32).contiguous())
         self.register_buffer("cold_scale", cold_scale.contiguous())
         self.register_buffer("cold_U", cold_U.contiguous())  # [cold_count, R] BF16
         self.register_buffer("cold_V", cold_V.contiguous())  # [K, R] BF16
@@ -226,7 +305,9 @@ class HotVocabLMHead(nn.Module):
     def vram_bytes(self) -> int:
         hot_b = self.hot_linear.vram_bytes() if hasattr(self.hot_linear, "vram_bytes") else 0
         sk_b = (
-            self.cold_scale.numel() * self.cold_scale.element_size()
+            self.hot_vocab_ids.numel() * self.hot_vocab_ids.element_size()
+            + self.cold_vocab_ids.numel() * self.cold_vocab_ids.element_size()
+            + self.cold_scale.numel() * self.cold_scale.element_size()
             + self.cold_U.numel() * self.cold_U.element_size()
             + self.cold_V.numel() * self.cold_V.element_size()
             + (self.cold_bias.numel() * self.cold_bias.element_size() if self.cold_bias is not None else 0)
@@ -241,6 +322,7 @@ class HotVocabLMHead(nn.Module):
         hot_size: int = 32768,
         sketch_rank: int = 32,
         cold_topk: int = 256,
+        tokenizer: Optional[object] = None,
     ) -> "HotVocabLMHead":
         from runtime.quant_linear_phase_c import PhaseCQuantLinear
 
@@ -250,24 +332,23 @@ class HotVocabLMHead(nn.Module):
         V = int(qlm.out_features)
         K = int(qlm.in_features)
         dev = qlm.q_weight.device
-        hot_hi = min(256, V // 4)
-        hot_lo = max(256, min(int(hot_size) - hot_hi, V - hot_hi - 256))
-        cold_start = hot_lo
-        cold_end = V - hot_hi
-        cold_count = cold_end - cold_start
+        hot_ids_cpu, cold_ids_cpu = select_tokenizer_hot_vocab_ids(V, hot_size, tokenizer=tokenizer)
+        hot_ids_gpu = hot_ids_cpu.to(device=dev)
+        cold_ids_gpu = cold_ids_cpu.to(device=dev)
+        cold_count = int(cold_ids_cpu.numel())
         if cold_count <= 0:
             raise ValueError(f"hot_size={hot_size} leaves no cold rows for V={V}")
 
-        # 1. Build hot VRAM PhaseCQuantLinear ([hot_lo + hot_hi, K])
+        # 1. Build hot VRAM PhaseCQuantLinear ([H, K])
         q_w = qlm.q_weight
         sc = qlm.scale
         bi = qlm.bias
-        hot_q = torch.cat([q_w[:hot_lo], q_w[cold_end:]], dim=0).contiguous()
-        hot_s = torch.cat([sc[:hot_lo], sc[cold_end:]], dim=0).contiguous()
-        hot_b = torch.cat([bi[:hot_lo], bi[cold_end:]], dim=0).contiguous() if bi is not None else None
+        hot_q = q_w.index_select(0, hot_ids_gpu).contiguous()
+        hot_s = sc.index_select(0, hot_ids_gpu).contiguous()
+        hot_b = bi.index_select(0, hot_ids_gpu).contiguous() if bi is not None else None
         hot_linear = PhaseCQuantLinear(
             in_features=K,
-            out_features=hot_lo + hot_hi,
+            out_features=int(hot_ids_cpu.numel()),
             quant_mode=qlm.quant_mode,
             q_weight=hot_q,
             scale=hot_s,
@@ -278,13 +359,13 @@ class HotVocabLMHead(nn.Module):
 
         # 2. Allocate Zero-Copy pinned host RAM for cold rows (`0 B` VRAM!)
         cold_q_zc = alloc_zero_copy_host_buffer(cold_count, K, dev)
-        cold_q_gpu = q_w[cold_start:cold_end]
-        cold_s_gpu = sc[cold_start:cold_end].reshape(-1).to(dtype=torch.bfloat16).contiguous()
-        cold_b_gpu = bi[cold_start:cold_end].reshape(-1).to(dtype=torch.bfloat16).contiguous() if bi is not None else None
+        cold_s_gpu = sc.index_select(0, cold_ids_gpu).reshape(-1).to(dtype=torch.bfloat16).contiguous()
+        cold_b_gpu = bi.index_select(0, cold_ids_gpu).reshape(-1).to(dtype=torch.bfloat16).contiguous() if bi is not None else None
         chunk_rows = 8192
         for r0 in range(0, cold_count, chunk_rows):
             r1 = min(cold_count, r0 + chunk_rows)
-            cold_q_zc.tensor[r0:r1].copy_(cold_q_gpu[r0:r1].view(torch.uint8).cpu())
+            idx_blk = cold_ids_gpu[r0:r1]
+            cold_q_zc.tensor[r0:r1].copy_(q_w.index_select(0, idx_blk).view(torch.uint8).cpu())
 
         # 3. Chunked HMT Randomized SVD of `W_cold` (`< 150 MiB` peak VRAM, `< 1s` on GPU)
         R = max(8, min(int(sketch_rank), K, cold_count))
@@ -296,7 +377,8 @@ class HotVocabLMHead(nn.Module):
 
         is_fp8_mode = (qlm.quant_mode == "fp8")
 
-        def _dequant_chunk(q_blk: torch.Tensor, s_blk: torch.Tensor) -> torch.Tensor:
+        def _dequant_chunk(idx_blk: torch.Tensor, s_blk: torch.Tensor) -> torch.Tensor:
+            q_blk = q_w.index_select(0, idx_blk)
             q_f = q_blk.view(torch.float8_e4m3fn).float() if is_fp8_mode else q_blk.float()
             return q_f * s_blk.float().unsqueeze(1)
 
@@ -305,7 +387,7 @@ class HotVocabLMHead(nn.Module):
             Z = torch.zeros((K, q_dim), dtype=torch.float32, device=dev)
             for r0 in range(0, cold_count, chunk_rows):
                 r1 = min(cold_count, r0 + chunk_rows)
-                w_blk = _dequant_chunk(cold_q_gpu[r0:r1], cold_s_gpu[r0:r1])
+                w_blk = _dequant_chunk(cold_ids_gpu[r0:r1], cold_s_gpu[r0:r1])
                 y_blk = torch.matmul(w_blk, Q)          # [chunk, q_dim]
                 Z.add_(torch.matmul(w_blk.T, y_blk))    # [K, q_dim]
             Q, _ = torch.linalg.qr(Z, mode="reduced")
@@ -314,7 +396,7 @@ class HotVocabLMHead(nn.Module):
         cold_U = torch.empty((cold_count, R), dtype=torch.bfloat16, device=dev)
         for r0 in range(0, cold_count, chunk_rows):
             r1 = min(cold_count, r0 + chunk_rows)
-            w_blk = _dequant_chunk(cold_q_gpu[r0:r1], cold_s_gpu[r0:r1])
+            w_blk = _dequant_chunk(cold_ids_gpu[r0:r1], cold_s_gpu[r0:r1])
             cold_U[r0:r1].copy_(torch.matmul(w_blk, Q[:, :R]).to(torch.bfloat16))
 
         return cls(
@@ -324,10 +406,10 @@ class HotVocabLMHead(nn.Module):
             cold_U=cold_U,
             cold_V=cold_V,
             cold_bias=cold_b_gpu,
+            hot_vocab_ids=hot_ids_gpu,
+            cold_vocab_ids=cold_ids_gpu.to(torch.int32),
             in_features=K,
             out_features=V,
-            hot_lo=hot_lo,
-            hot_hi=hot_hi,
             quant_mode=qlm.quant_mode,
             cold_topk=cold_topk,
         )
@@ -340,7 +422,7 @@ class HotVocabLMHead(nn.Module):
         M = int(x_2d.shape[0])
         dev = x_2d.device
 
-        # Phase 1: Hot VRAM GEMM (`[M, hot_lo + hot_hi]`)
+        # Phase 1: Hot VRAM GEMM (`[M, H]`)
         hot_logits = self.hot_linear(x_2d)
         if hot_logits.dtype != torch.bfloat16:
             hot_logits = hot_logits.to(torch.bfloat16)
@@ -352,8 +434,7 @@ class HotVocabLMHead(nn.Module):
         top_cold_i32 = top_cold_idx.to(torch.int32).contiguous()
 
         out = torch.full((M, self.out_features), -10000.0, dtype=torch.bfloat16, device=dev)
-        out[:, : self.hot_lo].copy_(hot_logits[:, : self.hot_lo])
-        out[:, self.out_features - self.hot_hi :].copy_(hot_logits[:, self.hot_lo :])
+        out.index_copy_(1, self.hot_vocab_ids, hot_logits)
 
         # Phase 3: Exact Zero-Copy PCIe Refinement of ONLY `cold_topk` cold rows per token
         dev_idx = dev.index or 0
@@ -362,12 +443,12 @@ class HotVocabLMHead(nn.Module):
 
         p_x = ctypes.c_void_p(x_2d.data_ptr())
         p_idx = ctypes.c_void_p(top_cold_i32.data_ptr())
+        p_cv = ctypes.c_void_p(self.cold_vocab_ids.data_ptr())
         p_cq = ctypes.c_void_p(self._cold_q_zc.dev_ptr)
         p_cs = ctypes.c_void_p(self.cold_scale.data_ptr())
         p_cb = ctypes.c_void_p(self.cold_bias.data_ptr() if self.cold_bias is not None else 0)
         p_out = ctypes.c_void_p(out.data_ptr())
         c_kref = ctypes.c_int(self.cold_topk)
-        c_off = ctypes.c_int(self.hot_lo)
         c_cnt = ctypes.c_int(self.cold_count)
         c_V = ctypes.c_int(self.out_features)
         c_K = ctypes.c_int(self.in_features)
@@ -375,12 +456,12 @@ class HotVocabLMHead(nn.Module):
         args = (ctypes.c_void_p * 12)(
             ctypes.addressof(p_x),
             ctypes.addressof(p_idx),
+            ctypes.addressof(p_cv),
             ctypes.addressof(p_cq),
             ctypes.addressof(p_cs),
             ctypes.addressof(p_cb),
             ctypes.addressof(p_out),
             ctypes.addressof(c_kref),
-            ctypes.addressof(c_off),
             ctypes.addressof(c_cnt),
             ctypes.addressof(c_V),
             ctypes.addressof(c_K),
@@ -394,8 +475,12 @@ class HotVocabLMHead(nn.Module):
         return out.reshape(*orig_shape[:-1], self.out_features)
 
 
-def maybe_wrap_hot_vocab_lm_head(model: nn.Module) -> bool:
-    """Opt-in (`TMMU_HOT_VOCAB_SIZE > 0`): wraps `PhaseCQuantLinear` `model.lm_head` in `HotVocabLMHead` v2."""
+def maybe_wrap_hot_vocab_lm_head(
+    model: nn.Module,
+    tokenizer: Optional[object] = None,
+    tokenizer_dir: Optional[str] = None,
+) -> bool:
+    """Opt-in (`TMMU_HOT_VOCAB_SIZE > 0`): wraps `PhaseCQuantLinear` `model.lm_head` in `HotVocabLMHead` v3."""
     hot_sz = get_hot_vocab_size()
     if hot_sz <= 0:
         return False
@@ -408,19 +493,27 @@ def maybe_wrap_hot_vocab_lm_head(model: nn.Module) -> bool:
         return False
     if int(lm.out_features) <= hot_sz + 256:
         return False
+    tok_obj = tokenizer
+    if tok_obj is None and tokenizer_dir:
+        try:
+            from transformers import AutoTokenizer
+
+            tok_obj = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True, trust_remote_code=True)
+        except Exception:
+            tok_obj = None
     old_mb = lm.vram_bytes() / (1024 ** 2)
     rank = get_hot_vocab_rank()
     cold_topk = get_hot_vocab_cold_topk()
     wrapped = HotVocabLMHead.from_phase_c_quant_linear(
-        lm, hot_size=hot_sz, sketch_rank=rank, cold_topk=cold_topk
+        lm, hot_size=hot_sz, sketch_rank=rank, cold_topk=cold_topk, tokenizer=tok_obj
     )
     model.lm_head = wrapped
     del lm
     torch.cuda.empty_cache()
     new_mb = wrapped.vram_bytes() / (1024 ** 2)
     print(
-        f"[TensorMMU] Hot-Vocab lm_head v2 ({wrapped.quant_mode.upper()}, hot={hot_sz:,}/{wrapped.out_features:,}, "
-        f"rank={rank}, cold_topk={cold_topk}): {old_mb:.1f} MiB -> {new_mb:.1f} MiB VRAM "
+        f"[TensorMMU] Hot-Vocab lm_head v3 ({wrapped.quant_mode.upper()}, hot={wrapped.hot_count:,}/{wrapped.out_features:,}, "
+        f"tokenizer_aware={tok_obj is not None}, rank={rank}, cold_topk={cold_topk}): {old_mb:.1f} MiB -> {new_mb:.1f} MiB VRAM "
         f"(saved {old_mb - new_mb:.1f} MiB).",
         flush=True,
     )

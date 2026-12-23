@@ -294,7 +294,8 @@ class RadixPrefixMatch:
     pinned_system: bool
 
     def materialize_pkv(self, target_dev: torch.device) -> Any:
-        return self.node.materialize_pkv(target_dev)
+        sl = self.matched_len if self.matched_len < self.node.depth else None
+        return self.node.materialize_pkv(target_dev, slice_len=sl)
 
 
 class RadixPrefixNode:
@@ -411,10 +412,46 @@ class RadixPrefixNode:
             out.extend(anc.edge_tokens)
         return out
 
-    def materialize_pkv(self, target_dev: torch.device) -> Any:
+    def can_slice_prefix(self, target_len: int) -> bool:
+        """Returns True iff this node's KV checkpoint can be sliced bit-exact to `target_len < self.depth`."""
+        if not self.has_checkpoint or self.pkv_shell_cpu is None or self.h_tail_cpu is None:
+            return False
+        if not (0 < target_len < self.depth):
+            return False
+        pkv = self.pkv_shell_cpu
+        for attr in ("conv_states", "recurrent_states", "ssm_states"):
+            st = getattr(pkv, attr, None)
+            if isinstance(st, (list, tuple)) and any(x is not None for x in st):
+                return False
+            if isinstance(st, torch.Tensor) and st.numel() > 0:
+                return False
+        layers = getattr(pkv, "layers", None)
+        if not layers:
+            return False
+        sliced_set = set(self.sliced_layer_indices)
+        for l_idx, c_layer in enumerate(layers):
+            for r_attr in ("conv_state", "recurrent_state", "ssm_state"):
+                if getattr(c_layer, r_attr, None) is not None:
+                    return False
+            if l_idx in sliced_set:
+                continue
+            k_obj = getattr(c_layer, "keys", None)
+            v_obj = getattr(c_layer, "values", None)
+            if k_obj is None and v_obj is None:
+                continue
+            if k_obj is None or v_obj is None:
+                return False
+            if _kv_obj_seq_len(k_obj) != self.depth or _kv_obj_seq_len(v_obj) != self.depth:
+                return False
+        return True
+
+    def materialize_pkv(self, target_dev: torch.device, slice_len: Optional[int] = None) -> Any:
         assert self.has_checkpoint and self.pkv_shell_cpu is not None
+        eff_len = int(slice_len) if (slice_len is not None and 0 < int(slice_len) < self.depth) else self.depth
+        do_slice = eff_len < self.depth
         pkv_out = clone_cache_tree_to_device(self.pkv_shell_cpu, target_dev)
         layers = getattr(pkv_out, "layers", None)
+        sliced_set = set(self.sliced_layer_indices)
         if layers and self.sliced_layer_indices:
             chain = self.ancestor_chain()
             for l_idx in self.sliced_layer_indices:
@@ -426,11 +463,28 @@ class RadixPrefixNode:
                     raise RuntimeError(
                         f"Radix KV slice length mismatch on layer {l_idx}: got {k_full.shape[2]}, expected {self.depth}."
                     )
+                if do_slice:
+                    k_full = k_full[:, :, :eff_len, :].contiguous()
+                    v_full = v_full[:, :, :eff_len, :].contiguous()
                 c_layer = layers[l_idx]
                 c_layer.keys = k_full
                 c_layer.values = v_full
                 if hasattr(c_layer, "is_initialized"):
                     c_layer.is_initialized = True
+                if do_slice and hasattr(c_layer, "cumulative_length"):
+                    c_layer.cumulative_length = eff_len
+        if layers and do_slice:
+            for l_idx, c_layer in enumerate(layers):
+                if l_idx in sliced_set:
+                    continue
+                k_sw = getattr(c_layer, "keys", None)
+                v_sw = getattr(c_layer, "values", None)
+                if k_sw is not None and _kv_obj_seq_len(k_sw) > eff_len:
+                    c_layer.keys = _kv_obj_slice(k_sw, 0, eff_len)
+                if v_sw is not None and _kv_obj_seq_len(v_sw) > eff_len:
+                    c_layer.values = _kv_obj_slice(v_sw, 0, eff_len)
+                if hasattr(c_layer, "cumulative_length"):
+                    c_layer.cumulative_length = eff_len
         if layers:
             # Enforce HF `DynamicSlidingWindowLayer` invariant (`keys.shape[2] <= sliding_window - 1` when `sw > 1`)
             for c_layer in layers:
@@ -444,7 +498,7 @@ class RadixPrefixNode:
                     if isinstance(v_sw, torch.Tensor) and v_sw.ndim == 4 and int(v_sw.shape[2]) > max_sw:
                         c_layer.values = v_sw[:, :, -max_sw:, :].contiguous()
         if hasattr(pkv_out, "_seen_tokens"):
-            pkv_out._seen_tokens = self.depth
+            pkv_out._seen_tokens = eff_len
         return pkv_out
 
 
@@ -550,6 +604,8 @@ class RadixPrefixCache:
         cur = self.root
         pos = 0
         best_node: Optional[RadixPrefixNode] = None
+        best_len: int = 0
+        best_df_override: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None
 
         while pos < max_p:
             first_tok = int(prompt_tokens[pos])
@@ -559,10 +615,33 @@ class RadixPrefixCache:
             edge = child.edge_tokens
             e_len = len(edge)
             rem = max_p - pos
-            if e_len > rem:
-                break
-            # Fast tuple/list slice equality check
-            if tuple(prompt_tokens[pos : pos + e_len]) != edge:
+            full_edge_match = (e_len <= rem) and (tuple(prompt_tokens[pos : pos + e_len]) == edge)
+            if not full_edge_match:
+                # Arbitrary-length exact KV prefix slicing on pure-attention checkpoints (no recurrent state)
+                if not require_mtp:
+                    lim_c = min(e_len, rem)
+                    common = self._common_prefix_len(prompt_tokens[pos : pos + lim_c], edge)
+                    cand_len = pos + common
+                    if cand_len >= self.min_tokens and cand_len > best_len and child.can_slice_prefix(cand_len):
+                        df_ok = True
+                        df_sliced: Optional[Tuple[int, int, torch.Tensor, torch.Tensor]] = None
+                        if child.dflash_kv_cpu is not None:
+                            s0, L_df, k_df, v_df = child.dflash_kv_cpu
+                            if s0 == 0 and cand_len <= L_df:
+                                df_sliced = (
+                                    0,
+                                    cand_len,
+                                    k_df[:, :, :, :cand_len, :].contiguous(),
+                                    v_df[:, :, :, :cand_len, :].contiguous(),
+                                )
+                            else:
+                                df_ok = False
+                        elif require_dflash:
+                            df_ok = False
+                        if df_ok:
+                            best_node = child
+                            best_len = cand_len
+                            best_df_override = df_sliced
                 break
             pos += e_len
             cur = child
@@ -572,6 +651,8 @@ class RadixPrefixCache:
                 if require_mtp and cur.mtp_kv_cpu is None:
                     continue
                 best_node = cur
+                best_len = cur.depth
+                best_df_override = None
 
         if best_node is None or best_node.h_tail_cpu is None:
             return None
@@ -580,14 +661,21 @@ class RadixPrefixCache:
         for anc in best_node.ancestor_chain():
             anc.last_access_tick = tick
         self.hits += 1
-        self.reused_tokens_total += best_node.depth
+        self.reused_tokens_total += best_len
+        eff_df = best_df_override if best_len < best_node.depth else best_node.dflash_kv_cpu
+        eff_htail = best_node.h_tail_cpu
+        if best_len < best_node.depth:
+            t_len = int(eff_htail.shape[1]) if eff_htail.ndim >= 2 else 1
+            tail_start = best_node.depth - t_len
+            if best_len > tail_start:
+                eff_htail = eff_htail[:, : best_len - tail_start, :].contiguous()
         return RadixPrefixMatch(
             node=best_node,
-            matched_len=best_node.depth,
-            token_ids=list(prompt_tokens[: best_node.depth]),
-            h_tail_cpu=best_node.h_tail_cpu,
-            mtp_kv_cpu=best_node.mtp_kv_cpu,
-            dflash_kv_cpu=best_node.dflash_kv_cpu,
+            matched_len=best_len,
+            token_ids=list(prompt_tokens[:best_len]),
+            h_tail_cpu=eff_htail,
+            mtp_kv_cpu=(None if best_len < best_node.depth else best_node.mtp_kv_cpu),
+            dflash_kv_cpu=eff_df,
             pinned_system=best_node.pinned_system,
         )
 
