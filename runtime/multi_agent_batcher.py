@@ -217,6 +217,26 @@ def _find_mmap_ple_embeddings(model: Any) -> List[Tuple[Any, Any]]:
     return pairs
 
 
+def _suspend_dynamic_rope_updates(model: Any) -> List[Tuple[Any, Any]]:
+    """Temporarily unwraps `@dynamic_rope_update` on `rotary_emb.forward` during CUDA Graph capture (no `.item()` sync)."""
+    saved: List[Tuple[Any, Any]] = []
+    for mod in model.modules():
+        if "RotaryEmbedding" in mod.__class__.__name__:
+            fwd = getattr(mod, "forward", None)
+            wrapped = getattr(fwd, "__wrapped__", None)
+            if wrapped is not None:
+                import types
+
+                saved.append((mod, fwd))
+                mod.forward = types.MethodType(wrapped, mod)
+    return saved
+
+
+def _restore_dynamic_rope_updates(saved: List[Tuple[Any, Any]]) -> None:
+    for mod, orig_fwd in saved:
+        mod.forward = orig_fwd
+
+
 def _can_capture_batched_cuda_graph(engine: Any) -> bool:
     """Returns True when `engine.model` can capture a zero-sync full-model `[B, 1]` CUDA Graph."""
     if os.environ.get("TMMU_DISABLE_BATCH_CUDA_GRAPH", "").strip() == "1":
@@ -887,16 +907,20 @@ def run_batched_generation_sync(
                         _restore_static_cache_at_pos(batched_pkv, snap)
 
                         g_b = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(g_b, stream=cap_stream):
-                            out_c = engine.model(
-                                input_ids=static_toks,
-                                attention_mask=attn_mask_buf,
-                                position_ids=static_pos,
-                                past_key_values=batched_pkv,
-                                use_cache=True,
-                            )
-                            static_logits.copy_(out_c.logits[:, -1, :])
-                            del out_c
+                        saved_rope = _suspend_dynamic_rope_updates(engine.model)
+                        try:
+                            with torch.cuda.graph(g_b, stream=cap_stream):
+                                out_c = engine.model(
+                                    input_ids=static_toks,
+                                    attention_mask=attn_mask_buf,
+                                    position_ids=static_pos,
+                                    past_key_values=batched_pkv,
+                                    use_cache=True,
+                                )
+                                static_logits.copy_(out_c.logits[:, -1, :])
+                                del out_c
+                        finally:
+                            _restore_dynamic_rope_updates(saved_rope)
                         cap_stream.synchronize()
                         _restore_static_cache_at_pos(batched_pkv, snap)
                         torch.cuda.current_stream(dev).wait_stream(cap_stream)
@@ -934,6 +958,12 @@ def run_batched_generation_sync(
                     del out
 
                 keep_local_indices: List[int] = []
+                # Single batched GPU->CPU argmax transfer for all greedy slots instead of `B_now` separate `.item()` syncs!
+                all_greedy_ids: Optional[List[int]] = (
+                    logits_b.argmax(dim=-1).tolist()
+                    if any(s_obj.use_fast_greedy for s_obj in grp_slots)
+                    else None
+                )
                 for b_i, s_obj in enumerate(grp_slots):
                     s_obj.forward_steps += 1
                     tk = s_obj.ticket
@@ -955,8 +985,8 @@ def run_batched_generation_sync(
                             if (s_obj.grammar_tracker is not None and not s_obj.still_thinking)
                             else None
                         )
-                        if s_obj.use_fast_greedy and bm_b is None:
-                            next_tok = int(logits_b[b_i].argmax(dim=-1).item())
+                        if s_obj.use_fast_greedy and bm_b is None and all_greedy_ids is not None:
+                            next_tok = int(all_greedy_ids[b_i])
                         else:
                             next_tok = sample_single_token_with_bitmask(
                                 logits_b[b_i],

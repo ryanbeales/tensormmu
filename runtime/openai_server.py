@@ -2251,6 +2251,8 @@ class TensorMMUEngine:
             eagle_accepted = 0
             dflash_proposed = 0
             dflash_accepted = 0
+            dflash_tree_steps = 0
+            dflash_tree_hits = 0
             use_dflash_adaptive = bool(
                 self.dflash_adaptive
                 and dflash_active
@@ -2663,13 +2665,17 @@ class TensorMMUEngine:
                         cand_alts = [int(t) for t in raw_alts if int(t) != int(draft_toks[0]) and int(t) >= 0][:req_alts]
                         if cand_alts:
                             max_m_tree = min(16, int(getattr(runner, "max_m", 16) or 16))
-                            main_k = min(K, max_m_tree - 1 - len(cand_alts))
-                            if main_k >= 2 and runner.can_run_step(1 + main_k + len(cand_alts)):
-                                draft_toks = draft_toks[:main_k]
-                                K = main_k
-                                tree_alts = cand_alts
-                                tree_main_len = 1 + main_k
-                                M = tree_main_len + len(tree_alts)
+                            # Opportunistic zero-shrink root-branch tree verification: pack root alternatives
+                            # into the ALREADY-FREE slots of the m16 tile (`free_slots = max_m_tree - 1 - K`)
+                            # without ever shrinking high-acceptance main chains (`K = 15`)!
+                            free_slots = max_m_tree - 1 - K
+                            if free_slots > 0:
+                                eff_alts = cand_alts[:free_slots]
+                                if eff_alts and runner.can_run_step(1 + K + len(eff_alts)):
+                                    tree_alts = eff_alts
+                                    tree_main_len = 1 + K
+                                    M = tree_main_len + len(tree_alts)
+                                    dflash_tree_steps += 1
                 step_logits_gpu: Optional[torch.Tensor] = None
                 eager_aux_step: Optional[torch.Tensor] = None
                 if use_graph_step:
@@ -2800,6 +2806,7 @@ class TensorMMUEngine:
                                 runner.copy_kv_slot(cur_kv_pos + alt_slot, cur_kv_pos + 1)
                                 runner.copy_aux_slot(alt_slot, 1)
                                 bonus2 = int(pred_ids[alt_slot])
+                                dflash_tree_hits += 1
                                 n_acc += 1
                                 valid_kv_added += 1
                                 if bonus2 in eos_ids:
@@ -3074,6 +3081,8 @@ class TensorMMUEngine:
             dflash_adaptive=use_dflash_adaptive,
             dflash_block_hist=(dict(sorted(dflash_ctrl.step_hist.items())) if dflash_ctrl is not None else None),
             prefill_profile=prefill_profile,
+            dflash_tree_steps=dflash_tree_steps,
+            dflash_tree_hits=dflash_tree_hits,
         )
         if dev.type == "cuda":
             torch.cuda.empty_cache()
@@ -3087,6 +3096,8 @@ class TensorMMUEngine:
         dflash_adaptive: Optional[bool] = None,
         dflash_block_hist: Optional[Dict[int, int]] = None,
         prefill_profile: Optional[Dict[str, Any]] = None,
+        dflash_tree_steps: int = 0,
+        dflash_tree_hits: int = 0,
     ) -> Dict[str, Any]:
         alloc_mb = float(torch.cuda.memory_allocated() / (1024 ** 2)) if torch.cuda.is_available() else 0.0
         out_tel: Dict[str, Any] = {
@@ -3125,6 +3136,9 @@ class TensorMMUEngine:
             out_tel["ttft_ms"] = round(ttft_ms, 1)
         if prefill_profile:
             out_tel["prefill_profile"] = prefill_profile
+        if dflash_tree_steps > 0:
+            out_tel["dflash_tree_steps"] = int(dflash_tree_steps)
+            out_tel["dflash_tree_hits"] = int(dflash_tree_hits)
         return out_tel
 
 
