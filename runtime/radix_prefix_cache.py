@@ -179,11 +179,15 @@ def clone_cache_tree_to_device(
             k: (
                 v
                 if k in ("config", "_config")
-                else clone_cache_tree_to_device(
-                    v,
-                    target_dev,
-                    quantize_kv=quantize_kv,
-                    _attr_name=(k if k in _KV_QUANT_ATTRS else ""),
+                else (
+                    target_dev
+                    if (k == "device" and isinstance(v, torch.device))
+                    else clone_cache_tree_to_device(
+                        v,
+                        target_dev,
+                        quantize_kv=quantize_kv,
+                        _attr_name=(k if k in _KV_QUANT_ATTRS else ""),
+                    )
                 )
             )
             for k, v in obj.__dict__.items()
@@ -427,6 +431,18 @@ class RadixPrefixNode:
                 c_layer.values = v_full
                 if hasattr(c_layer, "is_initialized"):
                     c_layer.is_initialized = True
+        if layers:
+            # Enforce HF `DynamicSlidingWindowLayer` invariant (`keys.shape[2] <= sliding_window - 1` when `sw > 1`)
+            for c_layer in layers:
+                sw = getattr(c_layer, "sliding_window", None)
+                if sw not in (None, 0) and int(sw) > 1:
+                    max_sw = int(sw) - 1
+                    k_sw = getattr(c_layer, "keys", None)
+                    v_sw = getattr(c_layer, "values", None)
+                    if isinstance(k_sw, torch.Tensor) and k_sw.ndim == 4 and int(k_sw.shape[2]) > max_sw:
+                        c_layer.keys = k_sw[:, :, -max_sw:, :].contiguous()
+                    if isinstance(v_sw, torch.Tensor) and v_sw.ndim == 4 and int(v_sw.shape[2]) > max_sw:
+                        c_layer.values = v_sw[:, :, -max_sw:, :].contiguous()
         if hasattr(pkv_out, "_seen_tokens"):
             pkv_out._seen_tokens = self.depth
         return pkv_out

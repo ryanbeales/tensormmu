@@ -111,7 +111,8 @@ def _stack_dynamic_caches_left_padded(
         if getattr(src_layers[0], "keys", None) is not None and src_layers[0].keys.numel() > 0:
             sw = getattr(dst_l, "sliding_window", None)
             is_sw = sw not in (None, 0) and int(sw) > 0
-            target_l = min(p_max, int(sw)) if is_sw else p_max
+            max_sw_cached = (max(0, int(sw) - 1) if int(sw) > 1 else int(sw)) if is_sw else p_max
+            target_l = min(p_max, max_sw_cached) if is_sw else p_max
             k_list: List[torch.Tensor] = []
             v_list: List[torch.Tensor] = []
             for b in range(B):

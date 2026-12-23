@@ -3664,9 +3664,10 @@ class CUDAGraphDecodeRunner:
         if self._pkv_skeleton_cpu is None or self.cur_seq_len <= 0 or not self.k_bufs:
             return False
         skel_layers = getattr(self._pkv_skeleton_cpu, "layers", None)
-        if not skel_layers or len(skel_layers) < self.num_layers:
+        req_pkv_layers = max((i for i in range(self.num_layers) if i not in self.kv_shared_src_layer), default=-1) + 1
+        if not skel_layers or len(skel_layers) < req_pkv_layers:
             return False
-        for l_idx in range(self.num_layers):
+        for l_idx in range(min(self.num_layers, len(skel_layers))):
             if hasattr(skel_layers[l_idx], "indexer_keys") and not isinstance(
                 getattr(skel_layers[l_idx], "compressed_states", None), dict
             ):
@@ -3696,7 +3697,12 @@ class CUDAGraphDecodeRunner:
             c_layer = out_layers[idx]
             sw = getattr(c_layer, "sliding_window", None)
             if sw not in (None, 0) and int(sw) > 0:
-                s0 = max(0, L - int(sw))
+                # HF `DynamicSlidingWindowLayer` retains at most `sliding_window - 1` cached tokens
+                # (`self.keys = full[:, :, -sw + 1 :, :]`) and `get_mask_sizes(q)` sizes the mask to `(sw - 1) + q`
+                # whenever `cumulative_length >= sw`. Exporting `sw` tokens instead of `sw - 1` causes an off-by-one
+                # SDPA/eager mask shape mismatch (`sw + q` vs `sw - 1 + q`, e.g. 550 vs 549 on Gemma-4-E4B sw=512).
+                max_sw_cached = max(0, int(sw) - 1) if int(sw) > 1 else int(sw)
+                s0 = max(0, L - max_sw_cached)
                 if hasattr(c_layer, "cumulative_length"):
                     c_layer.cumulative_length = L
             else:

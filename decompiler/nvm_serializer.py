@@ -435,13 +435,21 @@ def _create_empty_skeleton(
 
     # Default skeleton attention to PyTorch SDPA (Flash/Memory-Efficient) instead of `None` (which falls back
     # to O(T^2) eager FP32 softmax and causes mid-prefill OOMs at long context on 16 GB GPUs).
+    # Keep `audio_config` on `"eager"` unless explicitly overridden because `Gemma4AudioModel._supports_sdpa` is False.
     pref_attn = os.environ.get("TMMU_ATTN_IMPL", "sdpa").strip() or "sdpa"
-    for _cfg_obj in (config, getattr(config, "text_config", None)):
+    for _cfg_obj in (config, getattr(config, "text_config", None), getattr(config, "vision_config", None)):
         if _cfg_obj is not None and getattr(_cfg_obj, "_attn_implementation", None) in (None, "eager"):
             try:
                 _cfg_obj._attn_implementation = pref_attn
             except Exception:
                 pass
+    aud_cfg_obj = getattr(config, "audio_config", None)
+    if aud_cfg_obj is not None:
+        aud_attn = os.environ.get("TMMU_AUDIO_ATTN_IMPL", "eager").strip() or "eager"
+        try:
+            aud_cfg_obj._attn_implementation = aud_attn
+        except Exception:
+            pass
 
     archs = getattr(config, "architectures", None) or []
     is_cond_gen = any("ForConditionalGeneration" in str(a) for a in archs)

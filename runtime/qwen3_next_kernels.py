@@ -1610,7 +1610,9 @@ def prepare_hybrid_cache_for_speculative_step(past_key_values: Any, num_draft_to
         return
     for layer in layers:
         if hasattr(layer, "activate_past_recording") and (
-            hasattr(layer, "recurrent_states") or hasattr(layer, "compressed_states")
+            hasattr(layer, "recurrent_states")
+            or hasattr(layer, "compressed_states")
+            or bool(getattr(layer, "is_sliding", False))
         ):
             layer.activate_past_recording()
 
@@ -1680,7 +1682,8 @@ def finalize_or_rollback_hybrid_cache(past_key_values: Any, total_step_tokens: i
                     layer.keys = layer.keys[..., :-n_reject, :]
                     layer.values = layer.values[..., :-n_reject, :]
         else:
-            if n_reject > 0 and hasattr(layer, "crop"):
+            is_sliding_recorded = bool(getattr(layer, "is_sliding", False)) and bool(getattr(layer, "record_past", False))
+            if (n_reject > 0 or is_sliding_recorded) and hasattr(layer, "crop"):
                 layer.crop(-n_reject)
             if hasattr(layer, "compression_history"):
                 layer.compression_history.clear()

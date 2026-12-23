@@ -947,6 +947,11 @@ class VisionSidecar:
                     aud_cls = getattr(modeling_mod, "Gemma4AudioModel")
                     emb_cls = getattr(modeling_mod, "Gemma4MultimodalEmbedder", None)
                     if emb_cls is not None and aud_tower_sd and aud_embed_sd:
+                        if getattr(a_cfg, "_attn_implementation", None) not in (None, "eager"):
+                            try:
+                                a_cfg._attn_implementation = "eager"
+                            except Exception:
+                                pass
                         audio_tower_mod = aud_cls._from_config(a_cfg)
                         am_miss, am_unexp = audio_tower_mod.load_state_dict(aud_tower_sd, strict=False)
                         if am_miss:
