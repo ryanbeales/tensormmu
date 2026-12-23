@@ -2648,14 +2648,7 @@ class TensorMMUEngine:
                 tree_alts: List[int] = []
                 tree_main_len = 0
                 _runner_arch = getattr(runner, "arch_kind", "") if runner is not None else ""
-                _tree_arch_ok = (
-                    _runner_arch in ("gemma4", "qwen3_next")
-                    or (
-                        _runner_arch == "qwen4_exp"
-                        and getattr(runner, "ple_layer_idx", None) is None
-                        and not getattr(runner, "qsa_layer_pos", None)
-                    )
-                )
+                _tree_arch_ok = _runner_arch in ("gemma4", "qwen3_next", "qwen4_exp")
                 if (
                     use_graph_step
                     and step_fast_greedy

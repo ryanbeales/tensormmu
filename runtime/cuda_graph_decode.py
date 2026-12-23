@@ -833,7 +833,8 @@ extern "C" __global__ void qsa_score_blocks_kernel(
     int D_idx,
     int C,
     int max_blocks,
-    float inv_sqrt_d
+    float inv_sqrt_d,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     __shared__ float s_q[32][256];
     const int tid = threadIdx.x;
@@ -879,8 +880,9 @@ extern "C" __global__ void qsa_score_blocks_kernel(
         }
     }
 
+    const int tml = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
     for (int m = 0; m < M; ++m) {
-        const int complete_m = (past_len + m + 1) / C;
+        const int complete_m = (tml > 0 && m >= tml) ? (past_len / C) : ((past_len + m + 1) / C);
         if (b >= complete_m) {
             if (lane == 0) {
                 scores_out[(long long)m * max_blocks + b] = neg_inf;
@@ -940,7 +942,8 @@ extern "C" __global__ void static_qsa_gqa_decode_split_kernel(
     int num_splits,
     int C,
     int K_grp,
-    float scaling
+    float scaling,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int qm_idx = blockIdx.x;
     const int split_id = blockIdx.y;
@@ -955,8 +958,10 @@ extern "C" __global__ void static_qsa_gqa_decode_split_kernel(
     const int e_per_lane = D >> 5;
 
     const int past_len = *past_len_ptr;
-    const int end_k = past_len + m + 1;
-    const int complete_groups = end_k / C;
+    const int tml = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
+    const bool is_tree_alt = (tml > 0 && m >= tml);
+    const int end_k = is_tree_alt ? (past_len + 2) : (past_len + m + 1);
+    const int complete_groups = is_tree_alt ? (past_len / C) : (end_k / C);
     const int tail_start = complete_groups * C;
     const int tail_len = end_k - tail_start;
     const int grp_tokens = K_grp * C;
@@ -1007,6 +1012,9 @@ extern "C" __global__ void static_qsa_gqa_decode_split_kernel(
             kp = (int)g * C + c_off;
         } else {
             kp = tail_start + (v - grp_tokens);
+        }
+        if (is_tree_alt && kp == past_len + 1) {
+            kp = past_len + m;
         }
         if (kp < 0 || kp >= max_seq) continue;
 
@@ -1113,7 +1121,8 @@ extern "C" __global__ void static_qsa_gqa_decode_split_int8_kernel(
     int num_splits,
     int C,
     int K_grp,
-    float scaling
+    float scaling,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int qm_idx = blockIdx.x;
     const int split_id = blockIdx.y;
@@ -1128,8 +1137,10 @@ extern "C" __global__ void static_qsa_gqa_decode_split_int8_kernel(
     const int e_per_lane = D >> 5;
 
     const int past_len = *past_len_ptr;
-    const int end_k = past_len + m + 1;
-    const int complete_groups = end_k / C;
+    const int tml = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
+    const bool is_tree_alt = (tml > 0 && m >= tml);
+    const int end_k = is_tree_alt ? (past_len + 2) : (past_len + m + 1);
+    const int complete_groups = is_tree_alt ? (past_len / C) : (end_k / C);
     const int tail_start = complete_groups * C;
     const int tail_len = end_k - tail_start;
     const int grp_tokens = K_grp * C;
@@ -1181,6 +1192,9 @@ extern "C" __global__ void static_qsa_gqa_decode_split_int8_kernel(
             kp = (int)g * C + c_off;
         } else {
             kp = tail_start + (v - grp_tokens);
+        }
+        if (is_tree_alt && kp == past_len + 1) {
+            kp = past_len + m;
         }
         if (kp < 0 || kp >= max_seq) continue;
 
@@ -1666,7 +1680,8 @@ extern "C" __global__ void static_qsa_gqa_decode_split_int4_wht_kernel(
     int num_splits,
     int C,
     int K_grp,
-    float scaling
+    float scaling,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int qm_idx = blockIdx.x;
     const int split_id = blockIdx.y;
@@ -1683,8 +1698,10 @@ extern "C" __global__ void static_qsa_gqa_decode_split_int4_wht_kernel(
     const int D_half = D >> 1;
 
     const int past_len = *past_len_ptr;
-    const int end_k = past_len + m + 1;
-    const int complete_groups = end_k / C;
+    const int tml = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
+    const bool is_tree_alt = (tml > 0 && m >= tml);
+    const int end_k = is_tree_alt ? (past_len + 2) : (past_len + m + 1);
+    const int complete_groups = is_tree_alt ? (past_len / C) : (end_k / C);
     const int tail_start = complete_groups * C;
     const int tail_len = end_k - tail_start;
     const int grp_tokens = K_grp * C;
@@ -1753,6 +1770,9 @@ extern "C" __global__ void static_qsa_gqa_decode_split_int4_wht_kernel(
             kp = (int)g * C + c_off;
         } else {
             kp = tail_start + (v - grp_tokens);
+        }
+        if (is_tree_alt && kp == past_len + 1) {
+            kp = past_len + m;
         }
         if (kp < 0 || kp >= max_seq) continue;
 
@@ -2297,6 +2317,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
     scaling: float,
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
+    tree_main_len_gpu_i32: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """CUDA-Graph-safe QSA (`Qwen4MoeTextQSAIndexer`) sparse KV write + top-2048 block selection + Split-K GQA."""
     dev = query_states.device
@@ -2449,7 +2470,8 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
     # 3. Score all completed compressed blocks (`sum_h relu(q_h . k_blk) / sqrt(D_idx)`) + top-K group selection
     p_scores = ctypes.c_void_p(scores_buf.data_ptr())
     c_isqrtd = ctypes.c_float(float(1.0 / math.sqrt(D_idx)))
-    sc_args = (ctypes.c_void_p * 10)(
+    p_tml = ctypes.c_void_p(tree_main_len_gpu_i32.data_ptr() if tree_main_len_gpu_i32 is not None else 0)
+    sc_args = (ctypes.c_void_p * 11)(
         ctypes.cast(ctypes.byref(p_qrot), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_bkeys), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_pl), ctypes.c_void_p),
@@ -2460,6 +2482,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
         ctypes.cast(ctypes.byref(c_C), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_mblk), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_isqrtd), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_tml), ctypes.c_void_p),
     )
     res = libcuda.cuLaunchKernel(
         kd["qsa_score_blocks_kernel"].func,
@@ -2487,7 +2510,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
     c_sc = ctypes.c_float(float(scaling))
 
     if use_int8 or use_int4:
-        s_args = (ctypes.c_void_p * 19)(
+        s_args = (ctypes.c_void_p * 20)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
@@ -2507,6 +2530,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
             ctypes.cast(ctypes.byref(c_C), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_Kgrp), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tml), ctypes.c_void_p),
         )
         qsk_name = "static_qsa_gqa_decode_split_int4_wht_kernel" if use_int4 else "static_qsa_gqa_decode_split_int8_kernel"
         res = libcuda.cuLaunchKernel(
@@ -2521,7 +2545,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
         if res != 0:
             raise RuntimeError(f"{qsk_name} failed with CUDA error {res}")
     else:
-        s_args = (ctypes.c_void_p * 17)(
+        s_args = (ctypes.c_void_p * 18)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_kb), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_vb), ctypes.c_void_p),
@@ -2539,6 +2563,7 @@ def static_qsa_kv_write_and_gqa_decode_cuda(
             ctypes.cast(ctypes.byref(c_C), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_Kgrp), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_sc), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tml), ctypes.c_void_p),
         )
         res = libcuda.cuLaunchKernel(
             kd["static_qsa_gqa_decode_split_kernel"].func,
@@ -3840,6 +3865,18 @@ class CUDAGraphDecodeRunner:
                 self.ple_step_conv_buf[:, :, :s_len].copy_(self.ple_conv_state)
                 self.ple_step_conv_buf[:, :, s_len : s_len + M].copy_(gated_value_normed.transpose(1, 2))
                 conv_out = F.silu(ple_mod.conv1d(self.ple_step_conv_buf[:, :, : s_len + M])).transpose(1, 2)
+                if M > 1 and self._tree_main_len_gpu is not None:
+                    w_c = ple_mod.conv1d.weight.squeeze(1)
+                    b_c = ple_mod.conv1d.bias
+                    alt_pre = (self.ple_step_conv_buf[:, :, 1 : 1 + s_len] * w_c[:, :s_len].unsqueeze(0)).sum(dim=-1, keepdim=True)
+                    if b_c is not None:
+                        alt_pre = alt_pre + b_c.view(1, -1, 1)
+                    alt_conv = F.silu(
+                        alt_pre + self.ple_step_conv_buf[:, :, s_len : s_len + M] * w_c[:, s_len : s_len + 1].unsqueeze(0)
+                    ).transpose(1, 2)
+                    m_idx = torch.arange(M, device=self.device, dtype=torch.int32).view(1, M, 1)
+                    is_alt = (self._tree_main_len_gpu > 0) & (m_idx >= self._tree_main_len_gpu)
+                    conv_out = torch.where(is_alt, alt_conv, conv_out)
                 if M == 1:
                     self.ple_conv_state.copy_(self.ple_step_conv_buf[:, :, 1 : 1 + s_len])
                 hidden_states = hidden_states + gated_value + conv_out
@@ -3916,6 +3953,7 @@ class CUDAGraphDecodeRunner:
                         scaling=float(sa.scaling),
                         k_scale=self.k_scales.get(layer_idx),
                         v_scale=self.v_scales.get(layer_idx),
+                        tree_main_len_gpu_i32=self._tree_main_len_gpu,
                     )
                 else:
                     attn_raw = static_kv_write_and_gqa_decode_cuda(
@@ -4221,14 +4259,33 @@ class CUDAGraphDecodeRunner:
             hist = self.ple_token_history.to(ids_dev) if self.ple_token_history is not None else None
 
             class _ReadOnlyPleHistCache:
+                def __init__(self_c, h_t: Optional[torch.Tensor]) -> None:
+                    self_c._h = h_t
+
                 def get_conv_state(self_c, _l_idx: int, state_idx: int = 2):
-                    return hist
+                    return self_c._h
 
                 def update_conv_state(self_c, x, _l_idx: int, state_idx: int = 2, conv_kernel_size: int = 2):
                     return x
 
-            ids_t = torch.tensor([self._last_step_tokens], dtype=torch.long, device=ids_dev)
-            emb_out = ple_emb_mod(ids_t, _ReadOnlyPleHistCache())
+            if tree_main_len > 0 and tree_main_len < M:
+                ids_main = torch.tensor([self._last_step_tokens[:tree_main_len]], dtype=torch.long, device=ids_dev)
+                emb_main = ple_emb_mod(ids_main, _ReadOnlyPleHistCache(hist))
+                tok0 = int(self._last_step_tokens[0])
+                ctx_len = int(ple_emb_mod.context_len)
+                prev_list = hist[0].tolist() if hist is not None else [int(ple_emb_mod.eos_token_id)] * ctx_len
+                alt_hist = torch.tensor([(prev_list + [tok0])[-ctx_len:]], dtype=torch.long, device=ids_dev)
+                alt_embs = [
+                    ple_emb_mod(
+                        torch.tensor([[int(t_alt)]], dtype=torch.long, device=ids_dev),
+                        _ReadOnlyPleHistCache(alt_hist),
+                    )
+                    for t_alt in self._last_step_tokens[tree_main_len:]
+                ]
+                emb_out = torch.cat([emb_main, *alt_embs], dim=1)
+            else:
+                ids_t = torch.tensor([self._last_step_tokens], dtype=torch.long, device=ids_dev)
+                emb_out = ple_emb_mod(ids_t, _ReadOnlyPleHistCache(hist))
             plan.ple_embed_gpu.copy_(emb_out.to(device=self.device, dtype=torch.bfloat16), non_blocking=True)
             self._active_ple_embed_gpu = plan.ple_embed_gpu
 
@@ -4636,7 +4693,7 @@ class CUDAGraphDecodeRunner:
 
     @torch.no_grad()
     def copy_gdn_slot(self, src_slot: int, dst_slot: int) -> None:
-        """Copies 1 verified GDN recurrent + conv1d snapshot (`src_slot -> dst_slot`) on a hybrid root-branch tree hit."""
+        """Copies 1 verified GDN + PLE + QSA state snapshot (`src_slot -> dst_slot`) on a hybrid root-branch tree hit."""
         if src_slot == dst_slot:
             return
         if (
@@ -4649,16 +4706,48 @@ class CUDAGraphDecodeRunner:
             ck = int(self.conv_slab.shape[-1])
             if (ck + src_slot) < int(self.step_conv_slab.shape[-1]) and (ck + dst_slot) < int(self.step_conv_slab.shape[-1]):
                 self.step_conv_slab[..., ck + dst_slot].copy_(self.step_conv_slab[..., ck + src_slot])
-            return
-        if self.gdn_cache_proxy is None:
-            return
-        for lyr in self.gdn_cache_proxy.layers:
-            rb = getattr(lyr, "_nvm_step_recurrent_states", None)
-            if rb is not None and src_slot < int(rb.shape[0]) and dst_slot < int(rb.shape[0]):
-                rb[dst_slot].copy_(rb[src_slot])
-            cb = getattr(lyr, "_nvm_step_conv_states", None)
-            if cb is not None and (4 + src_slot) < int(cb.shape[-1]) and (4 + dst_slot) < int(cb.shape[-1]):
-                cb[..., 4 + dst_slot].copy_(cb[..., 4 + src_slot])
+        elif self.gdn_cache_proxy is not None:
+            for lyr in self.gdn_cache_proxy.layers:
+                rb = getattr(lyr, "_nvm_step_recurrent_states", None)
+                if rb is not None and src_slot < int(rb.shape[0]) and dst_slot < int(rb.shape[0]):
+                    rb[dst_slot].copy_(rb[src_slot])
+                cb = getattr(lyr, "_nvm_step_conv_states", None)
+                if cb is not None and (4 + src_slot) < int(cb.shape[-1]) and (4 + dst_slot) < int(cb.shape[-1]):
+                    cb[..., 4 + dst_slot].copy_(cb[..., 4 + src_slot])
+
+        # Qwen4Exp PLE conv state + token history fixup for rescued alt token
+        if self.arch_kind == "qwen4_exp":
+            if self.ple_conv_state is not None and self.ple_step_conv_buf is not None:
+                s_len = int(self.ple_conv_state.shape[-1])
+                if (s_len + src_slot) < int(self.ple_step_conv_buf.shape[-1]) and (s_len + dst_slot) < int(self.ple_step_conv_buf.shape[-1]):
+                    self.ple_step_conv_buf[..., s_len + dst_slot].copy_(self.ple_step_conv_buf[..., s_len + src_slot])
+            if self._last_step_tokens and src_slot < len(self._last_step_tokens) and dst_slot < len(self._last_step_tokens):
+                self._last_step_tokens[dst_slot] = self._last_step_tokens[src_slot]
+            # Qwen4Exp QSA step window + completed-block key fixup
+            if self.qsa_step_window_slab is not None and self.qsa_layer_pos:
+                c_rat = max(1, int(self.qsa_compress_ratio))
+                tail_len = int(self.cur_seq_len) % c_rat
+                w_src = tail_len + src_slot
+                w_dst = tail_len + dst_slot
+                if w_src < int(self.qsa_step_window_slab.shape[1]) and w_dst < int(self.qsa_step_window_slab.shape[1]):
+                    self.qsa_step_window_slab[:, w_dst, :].copy_(self.qsa_step_window_slab[:, w_src, :])
+                    if tail_len + dst_slot + 1 == c_rat:
+                        blk_idx = int(self.cur_seq_len) // c_rat
+                        d_idx = int(self.qsa_head_dim)
+                        r_dim = int(self.qsa_rope_dim)
+                        half_r = r_dim // 2
+                        for l_idx, q_pos in self.qsa_layer_pos.items():
+                            if l_idx in self.qsa_block_keys and blk_idx < int(self.qsa_block_keys[l_idx].shape[0]):
+                                idxr = self.layers[l_idx].self_attn.indexer
+                                win = self.qsa_step_window_slab[q_pos, :c_rat]
+                                k_mean = win[:, :d_idx].float().mean(dim=0).to(torch.bfloat16)
+                                k_norm = idxr.k_layernorm(k_mean.view(1, 1, d_idx)).view(d_idx).float()
+                                c0 = win[0, d_idx : d_idx + r_dim].float()
+                                s0 = win[0, d_idx + r_dim : d_idx + 2 * r_dim].float()
+                                k_rot = k_norm.clone()
+                                k_rot[:half_r] = k_norm[:half_r] * c0[:half_r] - k_norm[half_r:r_dim] * s0[:half_r]
+                                k_rot[half_r:r_dim] = k_norm[half_r:r_dim] * c0[half_r:r_dim] + k_norm[:half_r] * s0[half_r:r_dim]
+                                self.qsa_block_keys[l_idx][blk_idx].copy_(k_rot.to(torch.bfloat16))
 
     @torch.no_grad()
     def step(
