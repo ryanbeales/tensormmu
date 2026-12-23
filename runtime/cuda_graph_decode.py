@@ -3866,14 +3866,17 @@ class CUDAGraphDecodeRunner:
                 self.ple_step_conv_buf[:, :, s_len : s_len + M].copy_(gated_value_normed.transpose(1, 2))
                 conv_out = F.silu(ple_mod.conv1d(self.ple_step_conv_buf[:, :, : s_len + M])).transpose(1, 2)
                 if M > 1 and self._tree_main_len_gpu is not None:
-                    w_c = ple_mod.conv1d.weight.squeeze(1)
+                    w_c = ple_mod.conv1d.weight.squeeze(1).float()
                     b_c = ple_mod.conv1d.bias
-                    alt_pre = (self.ple_step_conv_buf[:, :, 1 : 1 + s_len] * w_c[:, :s_len].unsqueeze(0)).sum(dim=-1, keepdim=True)
+                    k_c = int(w_c.shape[-1])
+                    d_c = int(ple_mod.conv1d.dilation[0]) if isinstance(ple_mod.conv1d.dilation, tuple) else int(ple_mod.conv1d.dilation)
+                    alt_pre = (self.ple_step_conv_buf[:, :, 1 : 1 + s_len : d_c].float() * w_c[:, : k_c - 1].unsqueeze(0)).sum(dim=-1, keepdim=True)
                     if b_c is not None:
-                        alt_pre = alt_pre + b_c.view(1, -1, 1)
-                    alt_conv = F.silu(
-                        alt_pre + self.ple_step_conv_buf[:, :, s_len : s_len + M] * w_c[:, s_len : s_len + 1].unsqueeze(0)
-                    ).transpose(1, 2)
+                        alt_pre = alt_pre + b_c.float().view(1, -1, 1)
+                    alt_lin = (
+                        alt_pre + self.ple_step_conv_buf[:, :, s_len : s_len + M].float() * w_c[:, k_c - 1 : k_c].unsqueeze(0)
+                    ).to(conv_out.dtype)
+                    alt_conv = F.silu(alt_lin).transpose(1, 2)
                     m_idx = torch.arange(M, device=self.device, dtype=torch.int32).view(1, M, 1)
                     is_alt = (self._tree_main_len_gpu > 0) & (m_idx >= self._tree_main_len_gpu)
                     conv_out = torch.where(is_alt, alt_conv, conv_out)
