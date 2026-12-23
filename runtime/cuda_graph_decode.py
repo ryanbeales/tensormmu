@@ -3942,6 +3942,7 @@ class CUDAGraphDecodeRunner:
             if lyr.block_type == "linear_attn" or lyr.block_type == "linear_attention":
                 assert self.gdn_cache_proxy is not None
                 self.gdn_cache_proxy.record_past_flag = M > 1
+                self.gdn_cache_proxy.tree_main_len_gpu = self._tree_main_len_gpu
                 attn_out = lyr.linear_attn(
                     hidden_states=normed,
                     cache_params=self.gdn_cache_proxy,
@@ -3974,6 +3975,7 @@ class CUDAGraphDecodeRunner:
                     sliding_window=0,
                     k_scale=self.k_scales.get(layer_idx),
                     v_scale=self.v_scales.get(layer_idx),
+                    tree_main_len_gpu_i32=self._tree_main_len_gpu,
                 )
                 attn_raw = attn_raw.reshape(*in_shape, -1)
                 attn_out = sa.o_proj(attn_raw * torch.sigmoid(gate))
@@ -4629,6 +4631,19 @@ class CUDAGraphDecodeRunner:
         """Copies 1 auxiliary hidden slot (`src_slot -> dst_slot`) in `last_aux_hidden_gpu` for DFlash commit."""
         if self.last_aux_hidden_gpu is not None and src_slot != dst_slot:
             self.last_aux_hidden_gpu[:, dst_slot, :].copy_(self.last_aux_hidden_gpu[:, src_slot, :])
+
+    @torch.no_grad()
+    def copy_gdn_slot(self, src_slot: int, dst_slot: int) -> None:
+        """Copies 1 verified GDN recurrent + conv1d snapshot (`src_slot -> dst_slot`) on a hybrid root-branch tree hit."""
+        if self.gdn_cache_proxy is None or src_slot == dst_slot:
+            return
+        for lyr in self.gdn_cache_proxy.layers:
+            rb = getattr(lyr, "_nvm_step_recurrent_states", None)
+            if rb is not None and src_slot < int(rb.shape[0]) and dst_slot < int(rb.shape[0]):
+                rb[dst_slot].copy_(rb[src_slot])
+            cb = getattr(lyr, "_nvm_step_conv_states", None)
+            if cb is not None and (4 + src_slot) < int(cb.shape[-1]) and (4 + dst_slot) < int(cb.shape[-1]):
+                cb[..., 4 + dst_slot].copy_(cb[..., 4 + src_slot])
 
     @torch.no_grad()
     def step(

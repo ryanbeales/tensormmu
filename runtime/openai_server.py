@@ -2652,7 +2652,7 @@ class TensorMMUEngine:
                     and step_fast_greedy
                     and draft_source == "dflash"
                     and runner is not None
-                    and getattr(runner, "arch_kind", "") == "gemma4"
+                    and getattr(runner, "arch_kind", "") in ("gemma4", "qwen3_next")
                     and self.dflash_drafter is not None
                     and K >= 4
                 ):
@@ -2804,6 +2804,7 @@ class TensorMMUEngine:
                                 alt_slot = tree_main_len + alt_i
                                 cur_kv_pos = int(runner.cur_seq_len)
                                 runner.copy_kv_slot(cur_kv_pos + alt_slot, cur_kv_pos + 1)
+                                runner.copy_gdn_slot(alt_slot, 1)
                                 runner.copy_aux_slot(alt_slot, 1)
                                 bonus2 = int(pred_ids[alt_slot])
                                 dflash_tree_hits += 1

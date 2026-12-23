@@ -76,7 +76,8 @@ extern "C" __global__ void qwen3_next_gated_delta_rule_kernel(
     int use_qk_l2norm,
     float inv_sqrt_k,
     float norm_eps,
-    int gate_act_kind
+    int gate_act_kind,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int bh = blockIdx.x;
     if (bh >= B * H) return;
@@ -114,8 +115,22 @@ extern "C" __global__ void qwen3_next_gated_delta_rule_kernel(
     const int num_warps = (blockDim.x + 31) >> 5;
     const int fuse_gated_norm = (z_bf16 != nullptr && norm_w_bf16 != nullptr) ? 1 : 0;
     const float nw_val = (fuse_gated_norm && tid < V) ? bf16_to_f32(norm_w_bf16[tid]) : 1.0f;
+    const int tree_main_len = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
 
     for (int t = 0; t < S; ++t) {
+        if (tree_main_len > 0 && t >= tree_main_len && step_states_f32 != nullptr && tid < V) {
+            const long long step0_base = (long long)bh * (long long)(K * V);
+            if (K == 128) {
+                #pragma unroll
+                for (int d = 0; d < 128; ++d) {
+                    s_col[d] = step_states_f32[step0_base + (long long)d * V + tid];
+                }
+            } else {
+                for (int d = 0; d < K; ++d) {
+                    s_col[d] = step_states_f32[step0_base + (long long)d * V + tid];
+                }
+            }
+        }
         const long long bth = ((long long)b * S + t) * H + h;
         const long long btkh = ((long long)b * S + t) * H_k + kh;
         const long long qk_base = btkh * K;
@@ -286,7 +301,8 @@ extern "C" __global__ void qwen3_next_gdn_splitv_prefill_kernel(
     int V,
     int has_init_state,
     int use_qk_l2norm,
-    float inv_sqrt_k
+    float inv_sqrt_k,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int bh = blockIdx.x;
     const int v_blk = blockIdx.y;
@@ -317,7 +333,15 @@ extern "C" __global__ void qwen3_next_gdn_splitv_prefill_kernel(
     }
 
     const int base4 = lane << 2;
+    const int tree_main_len = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
     for (int t = 0; t < S; ++t) {
+        if (tree_main_len > 0 && t >= tree_main_len && step_states_f32 != nullptr) {
+            const long long step0_base = (long long)bh * 128LL * (long long)V;
+            #pragma unroll
+            for (int d = 0; d < 128; ++d) {
+                s_col[d] = step_states_f32[step0_base + (long long)d * V + v_col];
+            }
+        }
         const long long bth = ((long long)b * S + t) * H + h;
         const long long qk_base = (((long long)b * S + t) * H_k + kh) * 128LL;
         const long long v_base = bth * (long long)V;
@@ -424,7 +448,8 @@ extern "C" __global__ void qwen3_next_gdn_prep_conv_kernel(
     int step_conv_stride,
     int flat_layout,
     int qkvz_row_stride,
-    int ba_row_stride
+    int ba_row_stride,
+    const int* __restrict__ tree_main_len_ptr
 ) {
     const int key_dim = H_k * K;
     const int value_dim = H_v * V;
@@ -511,12 +536,23 @@ extern "C" __global__ void qwen3_next_gdn_prep_conv_kernel(
     const float w3 = bf16_to_f32(conv_w[cw_base + 3]);
     const float bias_f = (conv_bias != nullptr) ? bf16_to_f32(conv_bias[c]) : 0.0f;
 
+    const int tree_main_len = (tree_main_len_ptr != nullptr) ? (*tree_main_len_ptr) : 0;
     for (int t = 0; t < S; ++t) {
-        float acc = bias_f
-            + bf16_to_f32(x_win[t + 1]) * w0
-            + bf16_to_f32(x_win[t + 2]) * w1
-            + bf16_to_f32(x_win[t + 3]) * w2
-            + bf16_to_f32(x_win[t + 4]) * w3;
+        float acc;
+        if (tree_main_len > 0 && t >= tree_main_len) {
+            // Root-branch alt token directly follows token 0 (`last_tok` = x_win[4])!
+            acc = bias_f
+                + bf16_to_f32(x_win[2]) * w0
+                + bf16_to_f32(x_win[3]) * w1
+                + bf16_to_f32(x_win[4]) * w2
+                + bf16_to_f32(x_win[4 + t]) * w3;
+        } else {
+            acc = bias_f
+                + bf16_to_f32(x_win[t + 1]) * w0
+                + bf16_to_f32(x_win[t + 2]) * w1
+                + bf16_to_f32(x_win[t + 3]) * w2
+                + bf16_to_f32(x_win[t + 4]) * w3;
+        }
         float conv_rounded = bf16_to_f32(f32_to_bf16(acc));
         bf16_t act_bf = f32_to_bf16(silu_f32(conv_rounded));
         const long long bt = (long long)b * S + t;
@@ -1232,6 +1268,7 @@ def qwen3_next_gated_delta_rule_cuda(
     norm_eps: float = 1e-6,
     inplace_initial_state: bool = False,
     gate_act_kind: int = 0,
+    tree_main_len_gpu_i32: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Executes `Qwen3NextGatedDeltaNet` recurrence on CUDA in FP32 registers (`K <= 128, V <= 256`).
 
@@ -1305,10 +1342,11 @@ def qwen3_next_gated_delta_rule_cuda(
     c_scale = ctypes.c_float(float(K) ** -0.5)
     c_neps = ctypes.c_float(float(norm_eps))
     c_gact = ctypes.c_int(int(gate_act_kind))
+    p_tml = ctypes.c_void_p(tree_main_len_gpu_i32.data_ptr() if tree_main_len_gpu_i32 is not None else 0)
 
     # Multi-SM Split-V Fastpath (`S >= 2, K == 128, V % 32 == 0`): 128 CTAs x 1 warp (100% SM occupancy, zero barriers, optional speculative `step_states_out`!)
     if S >= 2 and K == 128 and (V % 32) == 0:
-        args_sv = (ctypes.c_void_p * 17)(
+        args_sv = (ctypes.c_void_p * 18)(
             ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_k), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(p_v), ctypes.c_void_p),
@@ -1326,6 +1364,7 @@ def qwen3_next_gated_delta_rule_cuda(
             ctypes.cast(ctypes.byref(c_has_init), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_l2), ctypes.c_void_p),
             ctypes.cast(ctypes.byref(c_scale), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(p_tml), ctypes.c_void_p),
         )
         res_sv = libcuda.cuLaunchKernel(
             kd["qwen3_next_gdn_splitv_prefill_kernel"].func,
@@ -1345,7 +1384,7 @@ def qwen3_next_gated_delta_rule_cuda(
         out = out_bf if orig_dtype == torch.bfloat16 else out_bf.to(orig_dtype)
         return out, final_f32
 
-    args = (ctypes.c_void_p * 22)(
+    args = (ctypes.c_void_p * 23)(
         ctypes.cast(ctypes.byref(p_q), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_k), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_v), ctypes.c_void_p),
@@ -1368,6 +1407,7 @@ def qwen3_next_gated_delta_rule_cuda(
         ctypes.cast(ctypes.byref(c_scale), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_neps), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_gact), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_tml), ctypes.c_void_p),
     )
 
     threads = ((max(K, V) + 31) // 32) * 32
@@ -1411,6 +1451,7 @@ def _launch_gdn_prep_conv_cuda(
     V: int,
     is_rec_past: bool,
     flat_layout: bool = False,
+    tree_main_len_gpu_i32: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dev = proj_qkvz.device
     B, S, _ = proj_qkvz.shape
@@ -1456,8 +1497,9 @@ def _launch_gdn_prep_conv_cuda(
     c_flat = ctypes.c_int(1 if flat_layout else 0)
     c_qkvz_st = ctypes.c_int(qkvz_st)
     c_ba_st = ctypes.c_int(ba_st)
+    p_tml = ctypes.c_void_p(tree_main_len_gpu_i32.data_ptr() if tree_main_len_gpu_i32 is not None else 0)
 
-    args = (ctypes.c_void_p * 25)(
+    args = (ctypes.c_void_p * 26)(
         ctypes.cast(ctypes.byref(p_qkvz), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_ba), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(p_cs), ctypes.c_void_p),
@@ -1483,6 +1525,7 @@ def _launch_gdn_prep_conv_cuda(
         ctypes.cast(ctypes.byref(c_flat), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_qkvz_st), ctypes.c_void_p),
         ctypes.cast(ctypes.byref(c_ba_st), ctypes.c_void_p),
+        ctypes.cast(ctypes.byref(p_tml), ctypes.c_void_p),
     )
 
     conv_dim = 2 * H_k * K + H_v * V
@@ -1917,6 +1960,7 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
                     step_rec_buf = existing_rb[:seq_len]
                     cache_layer._nvm_step_recurrent_len = seq_len
 
+            tree_ml_gpu = getattr(cache_params, "tree_main_len_gpu", None)
             q_c, k_c, v_c, z_c, g_c, beta_c = _launch_gdn_prep_conv_cuda(
                 proj_qkvz=projected_states_qkvz,
                 proj_ba=projected_states_ba,
@@ -1931,6 +1975,7 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
                 K=self.head_k_dim,
                 V=self.head_v_dim,
                 is_rec_past=is_rec_past,
+                tree_main_len_gpu_i32=tree_ml_gpu,
             )
 
             normed_attn_out, last_recurrent_state = qwen3_next_gated_delta_rule_cuda(
@@ -1947,6 +1992,7 @@ def install_qwen3_next_fast_gdn(model: nn.Module) -> int:
                 norm_weight=self.norm.weight,
                 norm_eps=self.norm.variance_epsilon,
                 inplace_initial_state=True,
+                tree_main_len_gpu_i32=tree_ml_gpu,
             )
             if (
                 cache_params is not None
