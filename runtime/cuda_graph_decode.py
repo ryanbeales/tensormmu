@@ -3861,6 +3861,7 @@ class CUDAGraphDecodeRunner:
             if lyr.layer_type == "linear_attention":
                 assert self.gdn_cache_proxy is not None
                 self.gdn_cache_proxy.record_past_flag = M > 1
+                self.gdn_cache_proxy.tree_main_len_gpu = self._tree_main_len_gpu
                 attn_out = lyr.linear_attn(
                     hidden_states=x_in,
                     cache=self.gdn_cache_proxy,
@@ -3928,6 +3929,7 @@ class CUDAGraphDecodeRunner:
                         sliding_window=0,
                         k_scale=self.k_scales.get(layer_idx),
                         v_scale=self.v_scales.get(layer_idx),
+                        tree_main_len_gpu_i32=self._tree_main_len_gpu,
                     )
                 attn_raw = attn_raw.reshape(*in_shape, -1)
                 attn_out = sa.o_proj(attn_raw * torch.sigmoid(gate))
@@ -4635,7 +4637,20 @@ class CUDAGraphDecodeRunner:
     @torch.no_grad()
     def copy_gdn_slot(self, src_slot: int, dst_slot: int) -> None:
         """Copies 1 verified GDN recurrent + conv1d snapshot (`src_slot -> dst_slot`) on a hybrid root-branch tree hit."""
-        if self.gdn_cache_proxy is None or src_slot == dst_slot:
+        if src_slot == dst_slot:
+            return
+        if (
+            self.step_rec_slab is not None
+            and src_slot < int(self.step_rec_slab.shape[1])
+            and dst_slot < int(self.step_rec_slab.shape[1])
+        ):
+            self.step_rec_slab[:, dst_slot].copy_(self.step_rec_slab[:, src_slot])
+        if self.step_conv_slab is not None and self.conv_slab is not None:
+            ck = int(self.conv_slab.shape[-1])
+            if (ck + src_slot) < int(self.step_conv_slab.shape[-1]) and (ck + dst_slot) < int(self.step_conv_slab.shape[-1]):
+                self.step_conv_slab[..., ck + dst_slot].copy_(self.step_conv_slab[..., ck + src_slot])
+            return
+        if self.gdn_cache_proxy is None:
             return
         for lyr in self.gdn_cache_proxy.layers:
             rb = getattr(lyr, "_nvm_step_recurrent_states", None)

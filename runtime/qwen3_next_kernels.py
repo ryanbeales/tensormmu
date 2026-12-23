@@ -2592,6 +2592,7 @@ def install_qwen4_exp_fast_gdn(model: nn.Module, gdn_in_proj_dtype: Optional[str
                     step_rec_buf_q4 = existing_rb[:seq_len]
                     cache_layer._nvm_step_recurrent_len = seq_len
 
+            tree_ml_gpu = getattr(cache, "tree_main_len_gpu", None) if (cache is not None and is_rec_past) else None
             q_c, k_c, v_c, z_c, g_c, beta_c = _launch_gdn_prep_conv_cuda(
                 proj_qkvz=proj_qkvz_flat,
                 proj_ba=proj_ba_flat,
@@ -2607,6 +2608,7 @@ def install_qwen4_exp_fast_gdn(model: nn.Module, gdn_in_proj_dtype: Optional[str
                 V=int(self.head_v_dim),
                 is_rec_past=is_rec_past,
                 flat_layout=True,
+                tree_main_len_gpu_i32=tree_ml_gpu,
             )
 
             g_act_kind = 1 if getattr(self.norm, "activation", "silu") == "sigmoid" else 0
@@ -2625,6 +2627,7 @@ def install_qwen4_exp_fast_gdn(model: nn.Module, gdn_in_proj_dtype: Optional[str
                 norm_eps=float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6))),
                 inplace_initial_state=True,
                 gate_act_kind=g_act_kind,
+                tree_main_len_gpu_i32=tree_ml_gpu,
             )
             if (
                 cache is not None
