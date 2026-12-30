@@ -162,6 +162,38 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
         return 1
 
 
+def _cmd_patch(args: argparse.Namespace) -> int:
+    from decompiler.cartridge_patcher import patch_cartridge
+
+    existing = find_existing_cartridge(args.base_cartridge, checkpoints_dir=args.checkpoints_dir)
+    base_dir = existing or args.base_cartridge
+    try:
+        res = patch_cartridge(
+            base_cartridge_dir=base_dir,
+            patch_spec=args.patch,
+            out_dir=args.out,
+            subfolder=args.subfolder,
+            revision=args.revision,
+            scale=args.scale,
+            layers=args.layers,
+            target_modules=args.target_modules,
+            in_place=args.in_place,
+            allow_missing=args.allow_missing,
+            force=args.force,
+            device=args.device,
+        )
+        print(
+            f"\n[TensorMMU] Patched cartridge ready ({res.num_tensors_patched} tensors, "
+            f"mode={res.mode}, clone={res.clone_strategy}):\n"
+            f"  tmmu serve --model \"{res.out_dir}\"",
+            flush=True,
+        )
+        return 0
+    except Exception as exc:
+        print(f"[TensorMMU ERROR] {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
 def _cmd_calibrate_sensitivity(args: argparse.Namespace) -> int:
     from runtime.layer_sensitivity import calibrate_layer_sensitivity
 
@@ -268,6 +300,28 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                     force=args.force,
                     on_progress=lambda st, msg, pct: engine.set_bootstrap_state(st, detail=msg, progress_pct=pct),
                 )
+            if getattr(args, "patch", None) and cart_to_load is not None:
+                from decompiler.cartridge_patcher import patch_cartridge
+
+                engine.set_bootstrap_state(
+                    "patching",
+                    detail=f"Applying cartridge patch `{args.patch}`...",
+                    progress_pct=10.0,
+                )
+                patch_res = patch_cartridge(
+                    base_cartridge_dir=cart_to_load,
+                    patch_spec=str(args.patch).strip(),
+                    out_dir=getattr(args, "patch_out", None) or None,
+                    subfolder=getattr(args, "patch_subfolder", None) or None,
+                    revision=getattr(args, "patch_revision", None) or None,
+                    scale=float(getattr(args, "patch_scale", 1.0)),
+                    layers=getattr(args, "patch_layers", None) or None,
+                    target_modules=getattr(args, "patch_modules", None) or None,
+                    in_place=False,
+                    allow_missing=bool(getattr(args, "patch_allow_missing", False)),
+                    progress_cb=lambda st, msg, pct: engine.set_bootstrap_state(st, detail=msg, progress_pct=pct),
+                )
+                cart_to_load = patch_res.out_dir
             if args.auto_calibrate_sensitivity and cart_to_load is not None:
                 from runtime.layer_sensitivity import (
                     SENSITIVITY_PROFILE_FILENAME,
@@ -329,6 +383,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print("=" * 78, flush=True)
     print(f"  TensorMMU v{__version__} — HTTP/SSE Server Starting on http://{args.host}:{args.port}", flush=True)
     print(f"  Target Model : {existing_cart or model_spec}", flush=True)
+    if getattr(args, "patch", None):
+        print(f"  Patch Source : {args.patch} (scale={args.patch_scale})", flush=True)
     print("  Readiness    : /livez=200 immediately; /readyz & /v1/messages return 503 until model is loaded", flush=True)
     print("=" * 78, flush=True)
 
@@ -536,6 +592,54 @@ def build_parser() -> argparse.ArgumentParser:
         default=_env_bool("TMMU_AUTO_CALIBRATE_SENSITIVITY"),
         help="Automatically run per-layer UINT4/UINT3/UINT2 sensitivity calibration once on startup if `layer_sensitivity.json` is missing.",
     )
+    p_srv.add_argument(
+        "--patch",
+        type=str,
+        default=os.environ.get("TMMU_PATCH") or None,
+        help="Optional HF repo or local path (PEFT LoRA, GGUF LoRA, or selective BF16 safetensors repo) to apply onto the cartridge before serving.",
+    )
+    p_srv.add_argument(
+        "--patch-scale",
+        type=float,
+        default=float(os.environ.get("TMMU_PATCH_SCALE", "1.0")),
+        help="Scaling factor for `--patch` (default: 1.0).",
+    )
+    p_srv.add_argument(
+        "--patch-subfolder",
+        type=str,
+        default=os.environ.get("TMMU_PATCH_SUBFOLDER") or None,
+        help="Optional subfolder or file path inside `--patch` (e.g. `lora` or `lora/model-LoRA.gguf`).",
+    )
+    p_srv.add_argument(
+        "--patch-revision",
+        type=str,
+        default=os.environ.get("TMMU_PATCH_REVISION") or None,
+        help="Optional Git revision/branch/commit for remote HF `--patch` repo.",
+    )
+    p_srv.add_argument(
+        "--patch-layers",
+        type=str,
+        default=os.environ.get("TMMU_PATCH_LAYERS") or None,
+        help="Optional layer filter for `--patch` (e.g. `18-39`).",
+    )
+    p_srv.add_argument(
+        "--patch-modules",
+        type=str,
+        default=os.environ.get("TMMU_PATCH_MODULES") or None,
+        help="Optional comma-separated module filter for `--patch` (e.g. `linear_attn.out_proj,self_attn.o_proj,mlp.shared_expert.down_proj`).",
+    )
+    p_srv.add_argument(
+        "--patch-out",
+        type=str,
+        default=os.environ.get("TMMU_PATCH_OUT") or None,
+        help="Optional explicit output directory for the cached patched cartridge (defaults to deterministic sibling next to base cartridge).",
+    )
+    p_srv.add_argument(
+        "--patch-allow-missing",
+        action="store_true",
+        default=_env_bool("TMMU_PATCH_ALLOW_MISSING"),
+        help="Warn and skip unmatched or routed-expert patch targets instead of failing.",
+    )
     p_srv.add_argument("--fail-livez-on-error", action="store_true", default=_env_bool("TMMU_FAIL_LIVEZ_ON_ERROR"), help="Return HTTP 500 on `/livez` if bootstrap fails so K8s restarts the pod.")
     p_srv.add_argument("--fail-fast", action="store_true", default=_env_bool("TMMU_FAIL_FAST"), help="Exit process immediately if bootstrap/safety check fails.")
     p_srv.add_argument("--force", action="store_true", default=_env_bool("TMMU_FORCE"), help="Override GPU/disk pre-flight safety block.")
@@ -573,6 +677,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("TMMU_PAGE_STORAGE") or "nvme_mmap",
         choices=["nvme_mmap", "pinned_ram", "pageable_ram"],
     )
+    # 6. `tmmu patch`
+    p_pat = sub.add_parser(
+        "patch",
+        help="Apply a lightweight LoRA (PEFT/GGUF) or selective BF16 safetensors override onto an existing `.tmmu` cartridge via zero-copy hardlink cloning.",
+    )
+    p_pat.add_argument("base_cartridge", type=str, help="Path or name of the base `.tmmu`/`.nvm` cartridge directory.")
+    p_pat.add_argument("--patch", required=True, type=str, help="HF repo ID or local path to PEFT LoRA, GGUF LoRA, or BF16 safetensors repo.")
+    p_pat.add_argument("--out", "-o", type=str, default=None, help="Output patched cartridge directory (default: deterministic sibling dir).")
+    p_pat.add_argument("--checkpoints-dir", type=str, default=os.environ.get("TMMU_CHECKPOINTS_DIR", "checkpoints"))
+    p_pat.add_argument("--subfolder", type=str, default=None, help="Optional subfolder or file inside `--patch` (e.g. `lora` or `lora/adapter.gguf`).")
+    p_pat.add_argument("--revision", type=str, default=None, help="Optional HF repo revision/branch/commit.")
+    p_pat.add_argument("--scale", type=float, default=1.0, help="LoRA scale or BF16 blend factor (default: 1.0).")
+    p_pat.add_argument("--layers", type=str, default=None, help="Optional layer range filter (e.g. `18-39` or `0,2,18-39`).")
+    p_pat.add_argument(
+        "--target-modules",
+        type=str,
+        default=None,
+        help="Optional comma-separated module filter (e.g. `linear_attn.out_proj,self_attn.o_proj,mlp.shared_expert.down_proj`).",
+    )
+    p_pat.add_argument("--in-place", action="store_true", help="Mutate `base_cartridge` in-place instead of cloning into `--out`.")
+    p_pat.add_argument("--allow-missing", action="store_true", help="Warn and skip unmatched or routed-expert targets instead of raising an error.")
+    p_pat.add_argument("--force", action="store_true", help="Re-apply patch even if `--out` already has matching patch provenance.")
+    p_pat.add_argument("--device", type=str, default="cpu", help="Device used for requantization (`cpu` default, zero VRAM needed).")
     return parser
 
 
@@ -589,6 +716,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_sanitize(args)
     if args.subcommand == "calibrate-sensitivity":
         return _cmd_calibrate_sensitivity(args)
+    if args.subcommand == "patch":
+        return _cmd_patch(args)
     parser.print_help()
     return 0
 

@@ -909,7 +909,7 @@ def run_batched_generation_sync(
                         g_b = torch.cuda.CUDAGraph()
                         saved_rope = _suspend_dynamic_rope_updates(engine.model)
                         try:
-                            with torch.cuda.graph(g_b, stream=cap_stream):
+                            with torch.cuda.graph(g_b, stream=cap_stream, capture_error_mode="thread_local"):
                                 out_c = engine.model(
                                     input_ids=static_toks,
                                     attention_mask=attn_mask_buf,

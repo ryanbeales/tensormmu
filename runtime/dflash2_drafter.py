@@ -1369,7 +1369,7 @@ class DFlash2DraftModule(nn.Module):
         torch.cuda.synchronize(self.device)
         g_c = torch.cuda.CUDAGraph()
         try:
-            with torch.cuda.graph(g_c, pool=self._graph_pool, stream=cap_stream):
+            with torch.cuda.graph(g_c, pool=self._graph_pool, stream=cap_stream, capture_error_mode="thread_local"):
                 _run_commit()
         except RuntimeError:
             # Stale CUDA graph pool handle (e.g. PyTorch CUDACachingAllocator use_count==0 after cache trim);
@@ -1377,7 +1377,7 @@ class DFlash2DraftModule(nn.Module):
             torch.cuda.synchronize(self.device)
             g_c = torch.cuda.CUDAGraph()
             fresh_pool = torch.cuda.graph_pool_handle()
-            with torch.cuda.graph(g_c, pool=fresh_pool, stream=cap_stream):
+            with torch.cuda.graph(g_c, pool=fresh_pool, stream=cap_stream, capture_error_mode="thread_local"):
                 _run_commit()
             if not self._commit_plans and not getattr(self, "_draft_plans", {}):
                 self._graph_pool = fresh_pool
@@ -1825,8 +1825,22 @@ class DFlash2DraftModule(nn.Module):
         cap_stream.synchronize()
 
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, pool=self._graph_pool, stream=cap_stream):
-            self._run_width_plan_forward(plan)
+        try:
+            with torch.cuda.graph(g, pool=self._graph_pool, stream=cap_stream, capture_error_mode="thread_local"):
+                self._run_width_plan_forward(plan)
+        except RuntimeError:
+            torch.cuda.synchronize(self.device)
+            cap_stream = torch.cuda.Stream(device=self.device)
+            cap_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(cap_stream):
+                self._run_width_plan_forward(plan)
+            cap_stream.synchronize()
+            g = torch.cuda.CUDAGraph()
+            fresh_pool = torch.cuda.graph_pool_handle()
+            with torch.cuda.graph(g, pool=fresh_pool, stream=cap_stream, capture_error_mode="thread_local"):
+                self._run_width_plan_forward(plan)
+            if not self._width_plans and not getattr(self, "_commit_plans", {}):
+                self._graph_pool = fresh_pool
         torch.cuda.current_stream(self.device).wait_stream(cap_stream)
 
         for i, (ks, vs) in enumerate(kv_snaps):

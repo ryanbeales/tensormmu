@@ -980,6 +980,9 @@ def compress_model_bf16_linears(
         leaf = full_name.split(".")[-1]
         if eff_mode == "lm_head" and leaf != "lm_head":
             continue
+        if leaf == "input_proj" or "patch_embedder" in full_name:
+            # Gemma4VisionPatchEmbedder.forward reads `self.input_proj.weight.dtype` directly.
+            continue
         if eff_mode == "core" and leaf in ("gate", "router", "shared_expert_gate"):
             continue
 

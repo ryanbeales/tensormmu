@@ -118,6 +118,15 @@ def sanitize_cartridge_manifest(
                     "`ple_host.safetensors`. Recompile with `save_standalone_ple=True` before publishing."
                 )
 
+    patches = manifest.get("patches")
+    if isinstance(patches, list):
+        for p_entry in patches:
+            if not isinstance(p_entry, dict):
+                continue
+            p_src = str(p_entry.get("source") or "")
+            if p_src and (os.path.isabs(p_src) or "\\" in p_src or ":" in p_src):
+                p_entry["source"] = sanitize_source_model_label(p_src)
+
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
     return manifest

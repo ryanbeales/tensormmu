@@ -688,7 +688,7 @@ class NativeMTPModule(nn.Module):
         torch.cuda.synchronize(self.device)
 
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(g, capture_error_mode="thread_local"):
             nh, pt, cf = self._forward_step_body(
                 self._stat_tok_id, self._stat_hidden, self._stat_pos_id, self._stat_past_len,
                 emb_override=self._stat_tok_emb,
@@ -789,7 +789,7 @@ class NativeMTPModule(nn.Module):
         torch.cuda.synchronize(self.device)
 
         g_k = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g_k):
+        with torch.cuda.graph(g_k, capture_error_mode="thread_local"):
             _run_chain()
             self._stat_toks_pin[:K].copy_(self._stat_out_toks_gpu[:K], non_blocking=True)
             self._stat_confs_pin[:K].copy_(self._stat_out_confs_gpu[:K], non_blocking=True)

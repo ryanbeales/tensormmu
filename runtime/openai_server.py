@@ -1407,6 +1407,7 @@ class TensorMMUEngine:
             "nvm_dir": self.active_nvm_dir,
             "format_version": self.manifest.get("format_version", "unknown"),
             "source_model": self.manifest.get("source_model", ""),
+            "patches": self.manifest.get("patches", []),
             "device": self.device,
             "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
             "cuda_allocated_mb": round(alloc_mb, 2),
@@ -1491,8 +1492,8 @@ class TensorMMUEngine:
             )
             if sys_prefix_len >= _PREFIX_CACHE_MIN_TOKENS and len(tok_ids) > sys_prefix_len:
                 self._last_shared_prefix_len = sys_prefix_len
-            prompt_ids_gpu = torch.tensor([tok_ids], dtype=torch.long, device=self.device)
-            return prompt_ids_gpu, bool(norm_tools)
+            prompt_ids_cpu = torch.tensor([tok_ids], dtype=torch.long)
+            return prompt_ids_cpu, bool(norm_tools)
 
         if hasattr(self.tokenizer, "apply_chat_template") and getattr(self.tokenizer, "chat_template", None):
             tpl_kwargs: Dict[str, Any] = {
@@ -1516,24 +1517,22 @@ class TensorMMUEngine:
             if norm_tools:
                 prompt_str = inject_post_tools_format_guard(prompt_str)
 
-            prompt_ids_gpu = self.tokenizer(prompt_str, return_tensors="pt", add_special_tokens=False).input_ids.to(
-                self.device
-            )
+            prompt_ids_cpu = self.tokenizer(prompt_str, return_tensors="pt", add_special_tokens=False).input_ids
 
             u_pos = prompt_str.find("<|im_start|>user")
             if u_pos == -1:
                 u_pos = prompt_str.find("<|turn>user")
             if u_pos > 0:
                 sys_ids = self.tokenizer(prompt_str[:u_pos], add_special_tokens=False).input_ids
-                if len(sys_ids) >= _PREFIX_CACHE_MIN_TOKENS and int(prompt_ids_gpu.shape[1]) > len(sys_ids):
-                    if prompt_ids_gpu[0, : len(sys_ids)].tolist() == sys_ids:
+                if len(sys_ids) >= _PREFIX_CACHE_MIN_TOKENS and int(prompt_ids_cpu.shape[1]) > len(sys_ids):
+                    if prompt_ids_cpu[0, : len(sys_ids)].tolist() == sys_ids:
                         self._last_shared_prefix_len = len(sys_ids)
 
-            return prompt_ids_gpu, bool(norm_tools)
+            return prompt_ids_cpu, bool(norm_tools)
 
         lines = [f"{m['role'].capitalize()}: {m.get('content', '')}" for m in norm_msgs]
         lines.append("Assistant:")
-        return self.tokenizer("\n".join(lines), return_tensors="pt").input_ids.to(self.device), False
+        return self.tokenizer("\n".join(lines), return_tensors="pt").input_ids, False
 
     def prepare_chat_prompt(
         self,
@@ -1671,9 +1670,11 @@ class TensorMMUEngine:
         """Executes lossless greedy (`temperature == 0`) or stochastic (`temperature > 0`) speculative VM generation."""
         assert self.model is not None and self.tokenizer is not None
         self.model.eval()
-        dev = prompt_ids.device
+        dev = torch.device(self.device)
         if prompt_ids.ndim == 1:
             prompt_ids = prompt_ids.unsqueeze(0)
+        if prompt_ids.device != dev:
+            prompt_ids = prompt_ids.to(dev)
 
         eos_ids, _ = resolve_eos_token_ids(self.tokenizer)
         eos_ids = set(eos_ids) | self._resolve_tool_stop_token_ids(tools_active)
@@ -3016,6 +3017,16 @@ class TensorMMUEngine:
                     if hasattr(mlp.tlb_cache, "set_freeze_l1_promotion"):
                         mlp.tlb_cache.set_freeze_l1_promotion(False)
             hook.close()
+            # Release large transient caching-allocator blocks (e.g. after long prefills) so WDDM/WSL2
+            # does not stay pinned in Shared GPU Memory over PCIe.
+            if torch.cuda.is_available() and dev.type == "cuda":
+                try:
+                    cached_slack = int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev))
+                    slack_thresh = (256 if os.path.exists("/dev/dxg") else 512) * (1024 ** 2)
+                    if cached_slack >= slack_thresh:
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
         tot_pcie_bytes = 0.0
         tot_hits = 0.0
@@ -4806,7 +4817,7 @@ def create_openai_web_app(
         try:
             if not stream:
                 model_id = await _resolve_or_swap_model(req_model, priority=1)
-                prompt_ids = engine.tokenizer(prompt_str, return_tensors="pt").input_ids.to(engine.device)
+                prompt_ids = engine.tokenizer(prompt_str, return_tensors="pt").input_ids
                 prompt_tok_cnt = int(prompt_ids.shape[-1])
                 stats, finish_reason = await batch_scheduler.submit(
                     BatchGenTicket(
@@ -4865,7 +4876,7 @@ def create_openai_web_app(
             await resp.prepare(request)
 
             model_id = await _resolve_or_swap_model(req_model, priority=0)
-            prompt_ids = engine.tokenizer(prompt_str, return_tensors="pt").input_ids.to(engine.device)
+            prompt_ids = engine.tokenizer(prompt_str, return_tensors="pt").input_ids
             loop = asyncio.get_running_loop()
             tok_queue: asyncio.Queue[Optional[List[int]]] = asyncio.Queue()
             cancel_ev = threading.Event()

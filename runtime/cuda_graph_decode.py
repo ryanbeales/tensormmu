@@ -4428,8 +4428,34 @@ class CUDAGraphDecodeRunner:
             capture_stream.synchronize()
 
             g_full = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_full, pool=self._graph_pool, stream=capture_stream):
-                _run_full()
+            try:
+                with torch.cuda.graph(
+                    g_full,
+                    pool=self._graph_pool,
+                    stream=capture_stream,
+                    capture_error_mode="thread_local",
+                ):
+                    _run_full()
+            except RuntimeError:
+                # Recover cleanly if the shared graph pool handle was invalidated or left recording
+                # by an aborted prior capture (`beginAllocateToPool: already recording to mempool_id`).
+                torch.cuda.synchronize(self.device)
+                capture_stream = torch.cuda.Stream(device=self.device)
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(capture_stream):
+                    _run_full()
+                capture_stream.synchronize()
+                fresh_pool = torch.cuda.graph_pool_handle()
+                g_full = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(
+                    g_full,
+                    pool=fresh_pool,
+                    stream=capture_stream,
+                    capture_error_mode="thread_local",
+                ):
+                    _run_full()
+                if not self._plans:
+                    self._graph_pool = fresh_pool
             plan.full_graph = g_full
 
         else:
@@ -4597,21 +4623,43 @@ class CUDAGraphDecodeRunner:
                     moe_next_fns[r_i]()
             capture_stream.synchronize()
 
-            g_entry = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_entry, pool=self._graph_pool, stream=capture_stream):
-                _run_entry()
+            def _capture_piecewise(pool_handle: Any, cap_s: torch.cuda.Stream) -> Tuple[torch.cuda.CUDAGraph, List[torch.cuda.CUDAGraph], List[torch.cuda.CUDAGraph]]:
+                ge = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(ge, pool=pool_handle, stream=cap_s, capture_error_mode="thread_local"):
+                    _run_entry()
+                sh_list: List[torch.cuda.CUDAGraph] = []
+                mn_list: List[torch.cuda.CUDAGraph] = []
+                for r_i in range(R):
+                    g_sh = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_sh, pool=pool_handle, stream=cap_s, capture_error_mode="thread_local"):
+                        shared_fns[r_i]()
+                    sh_list.append(g_sh)
+
+                    g_mn = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_mn, pool=pool_handle, stream=cap_s, capture_error_mode="thread_local"):
+                        moe_next_fns[r_i]()
+                    mn_list.append(g_mn)
+                return ge, sh_list, mn_list
+
+            try:
+                g_entry, sh_graphs, mn_graphs = _capture_piecewise(self._graph_pool, capture_stream)
+            except RuntimeError:
+                torch.cuda.synchronize(self.device)
+                capture_stream = torch.cuda.Stream(device=self.device)
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(capture_stream):
+                    _run_entry()
+                    for r_i in range(R):
+                        shared_fns[r_i]()
+                        moe_next_fns[r_i]()
+                capture_stream.synchronize()
+                fresh_pool = torch.cuda.graph_pool_handle()
+                g_entry, sh_graphs, mn_graphs = _capture_piecewise(fresh_pool, capture_stream)
+                if not self._plans:
+                    self._graph_pool = fresh_pool
             plan.entry_graph = g_entry
-
-            for r_i in range(R):
-                g_sh = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_sh, pool=self._graph_pool, stream=capture_stream):
-                    shared_fns[r_i]()
-                plan.shared_graphs.append(g_sh)
-
-                g_mn = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_mn, pool=self._graph_pool, stream=capture_stream):
-                    moe_next_fns[r_i]()
-                plan.moe_and_next_graphs.append(g_mn)
+            plan.shared_graphs.extend(sh_graphs)
+            plan.moe_and_next_graphs.extend(mn_graphs)
 
         torch.cuda.current_stream(self.device).wait_stream(capture_stream)
 
