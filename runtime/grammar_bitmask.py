@@ -1140,10 +1140,13 @@ def _build_filtered_scores_2d(
     seq_ids: Sequence[int],
     draft_toks: Sequence[int],
     repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    generated_ids: Optional[Sequence[int]] = None,
     bitmasks_gpu: Optional[torch.Tensor] = None,
     vocab_size: Optional[int] = None,
 ) -> torch.Tensor:
-    """Applies vocabulary bitmasks and exact per-position `repetition_penalty` to `[M, V]` logits in FP32."""
+    """Applies vocabulary bitmasks and exact per-position repetition/presence/frequency penalties in FP32."""
     scores = logits_2d.clone() if logits_2d.dtype == torch.float32 else logits_2d.float()
     M, V_stride = int(scores.shape[0]), int(scores.shape[1])
     if vocab_size is not None and int(vocab_size) < V_stride:
@@ -1170,6 +1173,34 @@ def _build_filtered_scores_2d(
             r_idx, c_idx = pair_gpu[0], pair_gpu[1]
             vals = scores[r_idx, c_idx]
             scores[r_idx, c_idx] = torch.where(vals < 0, vals * repetition_penalty, vals / repetition_penalty)
+
+    pres_p = float(presence_penalty or 0.0)
+    freq_p = float(frequency_penalty or 0.0)
+    if pres_p != 0.0 or freq_p != 0.0:
+        gen_src = seq_ids if generated_ids is None else generated_ids
+        gen_tail = list(gen_src[-1024:])
+        p_rows: List[int] = []
+        p_cols: List[int] = []
+        p_vals: List[float] = []
+        for j in range(M):
+            g_ctx_j = (gen_tail + list(draft_toks[:j]))[-1024:]
+            if not g_ctx_j:
+                continue
+            counts: Dict[int, int] = {}
+            for tok in g_ctx_j:
+                ti = int(tok)
+                if 0 <= ti < V_stride:
+                    counts[ti] = counts.get(ti, 0) + 1
+            for ti, cnt in counts.items():
+                pen = pres_p + freq_p * float(cnt)
+                if pen != 0.0:
+                    p_rows.append(j)
+                    p_cols.append(ti)
+                    p_vals.append(pen)
+        if p_rows:
+            p_pair = torch.tensor([p_rows, p_cols], dtype=torch.long, device=scores.device)
+            p_sub = torch.tensor(p_vals, dtype=torch.float32, device=scores.device)
+            scores[p_pair[0], p_pair[1]] = scores[p_pair[0], p_pair[1]] - p_sub
     return scores
 
 
@@ -1232,16 +1263,22 @@ def sample_single_token_with_bitmask(
     top_p: float = 1.0,
     top_k: int = 0,
     repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    generated_ids: Optional[Sequence[int]] = None,
     gen_rng: Optional[torch.Generator] = None,
     bitmask_gpu: Optional[torch.Tensor] = None,
     vocab_size: Optional[int] = None,
 ) -> int:
-    """Samples 1 token from `[V]` logits with optional `bitmask_gpu`, `repetition_penalty`, `top_k`, and `top_p`."""
+    """Samples 1 token from `[V]` logits with optional `bitmask_gpu`, penalties, `top_k`, and `top_p`."""
     scores = _build_filtered_scores_2d(
         logits_1d.unsqueeze(0),
         seq_ids=seen_ids,
         draft_toks=(),
         repetition_penalty=repetition_penalty,
+        presence_penalty=presence_penalty,
+        frequency_penalty=frequency_penalty,
+        generated_ids=generated_ids,
         bitmasks_gpu=bitmask_gpu,
         vocab_size=vocab_size,
     )
@@ -1265,6 +1302,9 @@ def verify_stochastic_speculative_step(
     top_p: float = 1.0,
     top_k: int = 0,
     repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    generated_ids: Optional[Sequence[int]] = None,
     gen_rng: Optional[torch.Generator] = None,
     bitmasks_gpu: Optional[torch.Tensor] = None,
     vocab_size: Optional[int] = None,
@@ -1291,6 +1331,9 @@ def verify_stochastic_speculative_step(
         seq_ids=seq_ids,
         draft_toks=draft_toks,
         repetition_penalty=repetition_penalty,
+        presence_penalty=presence_penalty,
+        frequency_penalty=frequency_penalty,
+        generated_ids=generated_ids,
         bitmasks_gpu=bitmasks_gpu,
         vocab_size=vocab_size,
     )

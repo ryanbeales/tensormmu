@@ -44,6 +44,8 @@ class BatchGenTicket:
     top_p: float = 1.0
     top_k: int = 0
     repetition_penalty: float = 1.0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
     stop_strings: Optional[Sequence[str]] = None
     seed: Optional[int] = None
     enable_thinking: bool = False
@@ -532,6 +534,8 @@ def run_batched_generation_sync(
             top_p=t0.top_p,
             top_k=t0.top_k,
             repetition_penalty=t0.repetition_penalty,
+            presence_penalty=t0.presence_penalty,
+            frequency_penalty=t0.frequency_penalty,
             stop_strings=t0.stop_strings,
             seed=t0.seed,
             enable_thinking=t0.enable_thinking,
@@ -564,6 +568,8 @@ def run_batched_generation_sync(
                 top_p=tk.top_p,
                 top_k=tk.top_k,
                 repetition_penalty=tk.repetition_penalty,
+                presence_penalty=tk.presence_penalty,
+                frequency_penalty=tk.frequency_penalty,
                 stop_strings=tk.stop_strings,
                 seed=tk.seed,
                 enable_thinking=tk.enable_thinking,
@@ -609,6 +615,8 @@ def run_batched_generation_sync(
                         top_p=tk.top_p,
                         top_k=tk.top_k,
                         repetition_penalty=tk.repetition_penalty,
+                        presence_penalty=tk.presence_penalty,
+                        frequency_penalty=tk.frequency_penalty,
                         stop_strings=tk.stop_strings,
                         seed=tk.seed,
                         enable_thinking=tk.enable_thinking,
@@ -679,7 +687,12 @@ def run_batched_generation_sync(
         if tk.seed is not None:
             rng = torch.Generator(device=dev)
             rng.manual_seed(int(tk.seed))
-        fast_greedy = (float(tk.temperature) <= 1e-5) and (float(tk.repetition_penalty) == 1.0)
+        fast_greedy = (
+            (float(tk.temperature) <= 1e-5)
+            and (float(tk.repetition_penalty) == 1.0)
+            and (float(tk.presence_penalty) == 0.0)
+            and (float(tk.frequency_penalty) == 0.0)
+        )
         stop_l = [s for s in (tk.stop_strings or []) if s]
         max_new = max(1, int(tk.max_new_tokens))
 
@@ -746,6 +759,9 @@ def run_batched_generation_sync(
                 top_p=tk.top_p,
                 top_k=tk.top_k,
                 repetition_penalty=tk.repetition_penalty,
+                presence_penalty=tk.presence_penalty,
+                frequency_penalty=tk.frequency_penalty,
+                generated_ids=(),
                 gen_rng=rng,
                 bitmask_gpu=first_bm,
                 vocab_size=model_vocab_sz,
@@ -995,6 +1011,9 @@ def run_batched_generation_sync(
                                 top_p=tk.top_p,
                                 top_k=tk.top_k,
                                 repetition_penalty=tk.repetition_penalty,
+                                presence_penalty=tk.presence_penalty,
+                                frequency_penalty=tk.frequency_penalty,
+                                generated_ids=s_obj.gen_ids,
                                 gen_rng=s_obj.gen_rng,
                                 bitmask_gpu=bm_b,
                                 vocab_size=model_vocab_sz,

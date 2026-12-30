@@ -251,6 +251,88 @@ def _discover_nvm_cartridges(checkpoints_dir: str, active_nvm_dir: str) -> Dict[
     return mapping
 
 
+def resolve_sampling_params(body: Dict[str, Any]) -> Tuple[float, float, int, float, float, float]:
+    """Resolves `(temperature, top_p, top_k, repetition_penalty, presence_penalty, frequency_penalty)`.
+
+    When a client omits sampling parameters (or passes `None`), falls back to optional server env defaults
+    (`TMMU_DEFAULT_TEMPERATURE`, `TMMU_DEFAULT_TOP_P`, `TMMU_DEFAULT_TOP_K`, `TMMU_DEFAULT_REPETITION_PENALTY`,
+    `TMMU_DEFAULT_PRESENCE_PENALTY`, `TMMU_DEFAULT_FREQUENCY_PENALTY`). Explicit `temperature=0.0` stays pure
+    greedy (default penalties are not forced unless explicitly passed by the client).
+    """
+    def _env_f(name: str, default: float) -> float:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            return float(raw)
+        except ValueError:
+            return default
+
+    def _env_i(name: str, default: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+
+    explicit_temp = body.get("temperature") is not None
+    temperature = float(body["temperature"]) if explicit_temp else _env_f("TMMU_DEFAULT_TEMPERATURE", 0.0)
+    explicit_greedy = explicit_temp and temperature <= 1e-5
+
+    top_p = (
+        float(body["top_p"])
+        if body.get("top_p") is not None
+        else (1.0 if explicit_greedy else _env_f("TMMU_DEFAULT_TOP_P", 1.0))
+    )
+    top_k = (
+        int(body["top_k"])
+        if body.get("top_k") is not None
+        else (0 if explicit_greedy else _env_i("TMMU_DEFAULT_TOP_K", 0))
+    )
+    repetition_penalty = (
+        float(body["repetition_penalty"])
+        if body.get("repetition_penalty") is not None
+        else (1.0 if explicit_greedy else _env_f("TMMU_DEFAULT_REPETITION_PENALTY", 1.0))
+    )
+    presence_penalty = (
+        float(body["presence_penalty"])
+        if body.get("presence_penalty") is not None
+        else (0.0 if explicit_greedy else _env_f("TMMU_DEFAULT_PRESENCE_PENALTY", 0.0))
+    )
+    frequency_penalty = (
+        float(body["frequency_penalty"])
+        if body.get("frequency_penalty") is not None
+        else (0.0 if explicit_greedy else _env_f("TMMU_DEFAULT_FREQUENCY_PENALTY", 0.0))
+    )
+    return temperature, top_p, top_k, repetition_penalty, presence_penalty, frequency_penalty
+
+
+def detect_repetition_loop(
+    gen_ids: Sequence[int],
+    min_period: int = 1,
+    max_period: int = 64,
+) -> Optional[int]:
+    """Detects an exact runaway periodic repetition loop at the tail of `gen_ids`.
+
+    Returns the detected loop period `p` if the tail repeats identically for at least
+    `max(48, p * min_reps)` tokens (`min_reps = 16` for `p <= 3`, `8` for `p <= 8`, `6` for `p > 8`),
+    else `None`. Runs in microseconds via C-level list slice equality.
+    """
+    n = len(gen_ids)
+    if n < 48:
+        return None
+    for p in range(max(1, int(min_period)), int(max_period) + 1):
+        min_reps = 16 if p <= 3 else (8 if p <= 8 else 6)
+        span = max(48, p * min_reps)
+        if n < span:
+            continue
+        if gen_ids[-span : -p] == gen_ids[-span + p :]:
+            return p
+    return None
+
+
 def _sample_next_token(
     logits_1d: torch.Tensor,
     seen_ids: Sequence[int],
@@ -258,15 +340,40 @@ def _sample_next_token(
     top_p: float = 1.0,
     top_k: int = 0,
     repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    generated_ids: Optional[Sequence[int]] = None,
     gen_rng: Optional[torch.Generator] = None,
 ) -> int:
     """Samples a single token from `logits_1d` (`[V]`) on GPU."""
     scores = logits_1d.float().clone()
+    V = int(scores.shape[-1])
     if repetition_penalty != 1.0 and repetition_penalty > 0.0 and seen_ids:
-        uniq_ids = torch.tensor(list(set(seen_ids[-512:])), dtype=torch.long, device=scores.device)
-        vals = scores.index_select(0, uniq_ids)
-        vals = torch.where(vals < 0, vals * repetition_penalty, vals / repetition_penalty)
-        scores.index_copy_(0, uniq_ids, vals)
+        uniq_ids = torch.tensor([int(u) for u in set(seen_ids[-512:]) if 0 <= int(u) < V], dtype=torch.long, device=scores.device)
+        if uniq_ids.numel() > 0:
+            vals = scores.index_select(0, uniq_ids)
+            vals = torch.where(vals < 0, vals * repetition_penalty, vals / repetition_penalty)
+            scores.index_copy_(0, uniq_ids, vals)
+
+    pres_p = float(presence_penalty or 0.0)
+    freq_p = float(frequency_penalty or 0.0)
+    if pres_p != 0.0 or freq_p != 0.0:
+        gen_src = seen_ids if generated_ids is None else generated_ids
+        g_tail = list(gen_src[-1024:])
+        if g_tail:
+            counts: Dict[int, int] = {}
+            for tok in g_tail:
+                ti = int(tok)
+                if 0 <= ti < V:
+                    counts[ti] = counts.get(ti, 0) + 1
+            if counts:
+                c_idx = torch.tensor(list(counts.keys()), dtype=torch.long, device=scores.device)
+                c_pen = torch.tensor(
+                    [pres_p + freq_p * float(cnt) for cnt in counts.values()],
+                    dtype=torch.float32,
+                    device=scores.device,
+                )
+                scores.index_add_(0, c_idx, -c_pen)
 
     if temperature <= 1e-5:
         return int(scores.argmax(dim=-1).item())
@@ -1652,6 +1759,8 @@ class TensorMMUEngine:
         top_p: float = 1.0,
         top_k: int = 0,
         repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
         stop_strings: Optional[Sequence[str]] = None,
         seed: Optional[int] = None,
         enable_thinking: bool = False,
@@ -1694,7 +1803,15 @@ class TensorMMUEngine:
             and self._prompt_opens_thought_block(prompt_ids)
         )
 
-        use_fast_greedy_spec = (float(temperature) <= 1e-5) and (float(repetition_penalty) == 1.0)
+        use_fast_greedy_spec = (
+            (float(temperature) <= 1e-5)
+            and (float(repetition_penalty) == 1.0)
+            and (float(presence_penalty) == 0.0)
+            and (float(frequency_penalty) == 0.0)
+        )
+        loop_guard_enabled = os.environ.get("TMMU_LOOP_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
+        loop_forced_close = False
+        loop_force_close_now = False
         allow_stochastic_spec = os.environ.get("TMMU_DISABLE_STOCHASTIC_SPEC", "").strip() != "1"
         spec_enabled = (self.draft_mode != "none") and (use_fast_greedy_spec or allow_stochastic_spec)
         eff_draft_mode = self.draft_mode if spec_enabled else "none"
@@ -2163,6 +2280,9 @@ class TensorMMUEngine:
                     top_p=top_p,
                     top_k=top_k,
                     repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
+                    generated_ids=(),
                     gen_rng=gen_rng,
                     bitmask_gpu=first_bm_gpu,
                     vocab_size=model_vocab_sz,
@@ -2351,9 +2471,10 @@ class TensorMMUEngine:
                     finish_reason = "cancelled"
                     break
 
-                # Enforce separate `thinking_token_budget` (`doug.sh`) so reasoning never starves file writes!
-                if still_thinking and len(gen_ids) >= eff_think_budget and force_close_ids:
+                # Enforce separate `thinking_token_budget` (`doug.sh`) or thinking loop guard so reasoning never starves answers!
+                if still_thinking and force_close_ids and (len(gen_ids) >= eff_think_budget or loop_force_close_now):
                     still_thinking = False
+                    loop_force_close_now = False
                     if dflash_ctrl is not None:
                         dflash_ctrl.on_exit_thinking()
                     if len(gen_ids) + len(force_close_ids) < max_new_tokens:
@@ -2830,6 +2951,9 @@ class TensorMMUEngine:
                         top_p=top_p,
                         top_k=top_k,
                         repetition_penalty=repetition_penalty,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
+                        generated_ids=gen_ids,
                         gen_rng=gen_rng,
                         bitmasks_gpu=step_bitmasks_gpu,
                         vocab_size=model_vocab_sz,
@@ -2934,6 +3058,16 @@ class TensorMMUEngine:
                         if any(st in cur_txt for st in stop_list):
                             finish_reason = "stop"
                             break
+
+                    if loop_guard_enabled and len(gen_ids) >= 48:
+                        loop_p = detect_repetition_loop(gen_ids)
+                        if loop_p is not None:
+                            if still_thinking and force_close_ids and not loop_forced_close:
+                                loop_forced_close = True
+                                loop_force_close_now = True
+                            else:
+                                finish_reason = "stop"
+                                break
 
                 if hit_eos:
                     break
@@ -3739,10 +3873,7 @@ def create_openai_web_app(
 
         req_model = body.get("model")
         stream = bool(body.get("stream", False))
-        temperature = float(body.get("temperature", 0.0) or 0.0)
-        top_p = float(body.get("top_p", 1.0) if body.get("top_p") is not None else 1.0)
-        top_k = int(body.get("top_k", 0) or 0)
-        repetition_penalty = float(body.get("repetition_penalty", 1.0) or 1.0)
+        temperature, top_p, top_k, repetition_penalty, presence_penalty, frequency_penalty = resolve_sampling_params(body)
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or engine.default_max_tokens)
         seed = body.get("seed")
         raw_stop = body.get("stop")
@@ -3801,6 +3932,8 @@ def create_openai_web_app(
                                 top_p=top_p,
                                 top_k=top_k,
                                 repetition_penalty=repetition_penalty,
+                                presence_penalty=presence_penalty,
+                                frequency_penalty=frequency_penalty,
                                 stop_strings=stop_strings,
                                 seed=seed,
                                 enable_thinking=enable_thinking,
@@ -3834,6 +3967,8 @@ def create_openai_web_app(
                             top_p=top_p,
                             top_k=top_k,
                             repetition_penalty=repetition_penalty,
+                            presence_penalty=presence_penalty,
+                            frequency_penalty=frequency_penalty,
                             stop_strings=stop_strings,
                             seed=seed,
                             enable_thinking=enable_thinking,
@@ -4020,6 +4155,8 @@ def create_openai_web_app(
                             top_p=top_p,
                             top_k=top_k,
                             repetition_penalty=repetition_penalty,
+                            presence_penalty=presence_penalty,
+                            frequency_penalty=frequency_penalty,
                             stop_strings=stop_strings,
                             seed=seed,
                             enable_thinking=enable_thinking,
@@ -4244,9 +4381,7 @@ def create_openai_web_app(
 
         req_model = body.get("model")
         stream = bool(body.get("stream", False))
-        temperature = float(body.get("temperature", 0.0) or 0.0)
-        top_p = float(body.get("top_p", 1.0) if body.get("top_p") is not None else 1.0)
-        top_k = int(body.get("top_k", 0) or 0)
+        temperature, top_p, top_k, repetition_penalty, presence_penalty, frequency_penalty = resolve_sampling_params(body)
         max_tokens = int(body.get("max_tokens") or engine.default_max_tokens)
         stop_strings = list(body.get("stop_sequences") or [])
         raw_tools = body.get("tools")
@@ -4305,6 +4440,9 @@ def create_openai_web_app(
                         temperature=temperature,
                         top_p=top_p,
                         top_k=top_k,
+                        repetition_penalty=repetition_penalty,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
                         stop_strings=stop_strings,
                         enable_thinking=enable_thinking,
                         thinking_token_budget=thinking_budget,
@@ -4484,6 +4622,9 @@ def create_openai_web_app(
                         temperature=temperature,
                         top_p=top_p,
                         top_k=top_k,
+                        repetition_penalty=repetition_penalty,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
                         stop_strings=stop_strings,
                         enable_thinking=enable_thinking,
                         thinking_token_budget=thinking_budget,
@@ -4801,10 +4942,7 @@ def create_openai_web_app(
         prompt_str = prompt_raw[0] if isinstance(prompt_raw, list) and prompt_raw else str(prompt_raw)
         req_model = body.get("model")
         stream = bool(body.get("stream", False))
-        temperature = float(body.get("temperature", 0.0) or 0.0)
-        top_p = float(body.get("top_p", 1.0) if body.get("top_p") is not None else 1.0)
-        top_k = int(body.get("top_k", 0) or 0)
-        repetition_penalty = float(body.get("repetition_penalty", 1.0) or 1.0)
+        temperature, top_p, top_k, repetition_penalty, presence_penalty, frequency_penalty = resolve_sampling_params(body)
         max_tokens = int(body.get("max_tokens") or 1024)
         seed = body.get("seed")
         raw_stop = body.get("stop")
@@ -4895,6 +5033,8 @@ def create_openai_web_app(
                             top_p=top_p,
                             top_k=top_k,
                             repetition_penalty=repetition_penalty,
+                            presence_penalty=presence_penalty,
+                            frequency_penalty=frequency_penalty,
                             stop_strings=stop_strings,
                             seed=seed,
                             shared_prefix_len=0,
